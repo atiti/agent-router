@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Translate Codex collaboration messages, retained tool declarations and reasoning updates
+  before Grok requests. Continued and delegated histories no longer send unsupported envelope
+  types that Grok rejects with HTTP 422; opaque checkpoints remain subject to native ownership
+  checks, and historical tools are not added to the active callable tool set.
+
 ## 0.5.92 — 2026-11-29
 
 - Pin the Codex runtime that respects provider image limits (v74). Screenshot-heavy threads no longer
@@ -7,6 +14,7 @@
   summarized during compaction while the saved transcript keeps the originals.
 - Set `max_input_images = 50` for Azure-backed providers, including proxied routes, and allow a
   per-backend `max_input_images` override.
+
 
 ## 0.5.91 — 2026-11-28
 

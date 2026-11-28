@@ -766,6 +766,11 @@ and SMART/MAX to `grok-4.7`, with a conservative 256,000-token context window.
 time; stats and analytics include configurable Grok token-rate estimates.
 See [Grok setup, monitoring, pricing and troubleshooting](docs/grok-bridge.md).
 
+The bridge translates plaintext Codex collaboration and retained tool-history envelopes into
+ordinary messages, preserving their content and attribution without making historical tools
+callable. The latest retained reasoning update becomes Grok's request-level effort. Opaque
+collaboration content is rejected; checkpoint ownership remains the native runtime's responsibility.
+
 The separate `@grok-api` backend can use public xAI API keys with explicit credential import
 and `agentroute grok serve --credential api-key` on port 8093. `@grok` retains the
 flat-rate CLI subscription on port 8092. API mode keeps upstream and local
