@@ -393,3 +393,53 @@ def test_bridge_model_update_is_explicit_and_preserves_automatic_routes(tmp_path
     assert config.backends["fable"].tiers["yolo"].reasoning_effort == "ultra"
     assert config.routing.backend_by_tier == routes
     assert config.backends["fable"].review_model == "claude-haiku-5-5"
+
+
+def _rendered_capabilities(config, backend_name):
+    import tomllib
+
+    from agentroute.providers import _provider_block
+
+    rendered = tomllib.loads(_provider_block(config, preserve_reasoning_compatibility=True))
+    provider = config.backends[backend_name].codex_provider
+    return rendered["model_providers"][provider].get("capabilities", {})
+
+
+def test_azure_backends_cap_images_per_request_by_name_or_host():
+    config = default_config()
+    proxied = config.backends["azure"].model_copy(
+        update={"enabled": True, "base_url": "http://127.0.0.1:4000/v1"}
+    )
+    config.backends["azure"] = proxied
+    assert _rendered_capabilities(config, "azure")["max_input_images"] == 50
+    hosted = ExecutionBackendConfig(
+        enabled=True,
+        codex_provider="team-deployments",
+        display_name="Team deployments",
+        base_url="https://example-resource.openai.azure.com/openai/v1",
+        tiers={
+            "fast": ModelTarget(model="deployment-a"),
+            "normal": ModelTarget(model="deployment-a"),
+        },
+    )
+    config.backends["team"] = hosted
+    assert _rendered_capabilities(config, "team")["max_input_images"] == 50
+
+
+def test_image_cap_is_explicit_or_absent_for_other_providers():
+    config = default_config()
+    config.backends["custom"] = ExecutionBackendConfig(
+        enabled=True,
+        codex_provider="custom-responses",
+        display_name="Custom",
+        base_url="https://llm.example.test/v1",
+        tiers={"fast": ModelTarget(model="model-a"), "normal": ModelTarget(model="model-a")},
+    )
+    assert "max_input_images" not in _rendered_capabilities(config, "custom")
+    config.backends["custom"].max_input_images = 0
+    assert _rendered_capabilities(config, "custom")["max_input_images"] == 0
+    azure = config.backends["azure"].model_copy(
+        update={"enabled": True, "base_url": "http://127.0.0.1:4000/v1", "max_input_images": 80}
+    )
+    config.backends["azure"] = azure
+    assert _rendered_capabilities(config, "azure")["max_input_images"] == 80

@@ -5,12 +5,15 @@ import os
 import re
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlparse
 
 import yaml
 from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
 from .claude_models import MODERN_CLAUDE_MODELS
 from .models import Tier
+
+AZURE_MAX_INPUT_IMAGES = 50
 
 
 class TierUnavailableError(KeyError):
@@ -44,11 +47,26 @@ class ExecutionBackendConfig(BaseModel):
     daily_budget_usd: float | None = Field(default=None, gt=0)
     monthly_budget_usd: float | None = Field(default=None, gt=0)
     fallback_backend: str | None = None
+    # Maximum images Codex may send in one request to this provider. None means
+    # "use the provider default": Azure-hosted backends reject more than 50.
+    max_input_images: int | None = Field(default=None, ge=0)
     tiers: dict[str, ModelTarget]
     models: dict[str, ModelTarget] = Field(default_factory=dict)
     # The bundled YOLO target merged in memory. It is never written by save_config
     # unless the operator changed it, so older releases can still read the file.
     _bundled_yolo: ModelTarget | None = PrivateAttr(default=None)
+
+    def effective_max_input_images(self, name: str = "") -> int | None:
+        """Explicit setting, else Azure's documented per-request image limit."""
+        if self.max_input_images is not None:
+            return self.max_input_images
+        host = urlparse(self.base_url or "").hostname or ""
+        azure_host = host.endswith(
+            (".openai.azure.com", ".cognitiveservices.azure.com", ".services.ai.azure.com")
+        )
+        if azure_host or name.lower().startswith("azure") or "azure" in self.codex_provider.lower():
+            return AZURE_MAX_INPUT_IMAGES
+        return None
 
     def target(self, tier: Tier) -> ModelTarget:
         try:
