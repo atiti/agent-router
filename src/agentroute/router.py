@@ -584,14 +584,24 @@ class Router:
         ) and not provider_lock
         if ranked_selection and not yolo_route:
             backend_name = self.config.routing.backend_by_tier.get(str(proposed), "gpt")
+        recovery_policy = context.quota_recovery_policy
+        selection_task_type = (
+            str(recovery_policy.get("task_type", "other")) if recovery_policy
+            else classifier_task_type or inferred_task_type(context, reason_codes(contributions))
+        )
+        selection_risk_codes = (
+            [ReasonCode(code) for code in recovery_policy.get("risk_codes", [])]
+            if recovery_policy else reason_codes(contributions)
+        )
         selected_provider, provider_selection = select_provider(
             self.config, context, proposed,
-            classifier_task_type or inferred_task_type(context, reason_codes(contributions)),
+            selection_task_type,
             backend_name,
             # A blocked YOLO request is not ranked: it must not look like a selection.
             locked_by=provider_lock or ("yolo_not_admitted" if yolo_block else None),
             gpt_profile_selector=self.gpt_profile_selector,
-            risk_codes=reason_codes(contributions), enforce_risk_floors=not manual,
+            risk_codes=selection_risk_codes,
+            enforce_risk_floors=not (recovery_policy.get("manual") if recovery_policy else manual),
         )
         if yolo_block:
             ranked_selection = False

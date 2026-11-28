@@ -862,6 +862,17 @@ signed-in account:
 ◆ ACCOUNT FAILOVER · work → default · current subscription exhausted · continuing this thread on the next turn
 ```
 
+With a native runtime that supports quota recovery, a confirmed sampling quota error also
+re-evaluates routing inside the active turn. Only AgentRoute's explicitly opted-in routing
+hook runs again. The original tier and explicit provider/model/account constraints remain
+binding, failed routes are excluded, and unknown destination capacity fails closed. Recovery
+runs after tools settle and retains their recorded outputs; it never resubmits the user's
+prompt. Cancellation still stops the turn, and at most eight route changes are attempted.
+Opaque checkpoints, missing original routing policy, or no eligible alternative stop recovery.
+Older native runtimes keep next-turn fallback behavior. The hook advertises the optional
+`recoverOnQuota` capability only while capacity routing is enabled; rollback disables capacity
+routing or restores the previous published release.
+
 The transcript and thread remain in the canonical home. When a switch is admitted, foreign
 provider-bound reasoning, encrypted function arguments, and response item IDs are removed from
 the outgoing request. If the latest checkpoint is opaque or unverified, AgentRoute keeps the

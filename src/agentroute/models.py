@@ -145,6 +145,7 @@ class RouteContext(BaseModel):
     backend_monthly_spend: dict[str, float] = Field(default_factory=dict)
     previous_capacity_status: str | None = None
     previous_capacity_backend: str | None = None
+    quota_recovery_policy: dict[str, object] | None = None
 
 
 class RouteDecision(BaseModel):

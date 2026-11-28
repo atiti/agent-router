@@ -75,6 +75,8 @@ def invoke(
     spawn_model_explicit=False,
     turn_id="turn-1",
     goal_id=None,
+    quota_recovery=None,
+    quota_recovery_supported=True,
 ):
     if transcript_path is None:
         transcript_path = store.path.parent / "portable-hook-test-rollout.jsonl"
@@ -86,6 +88,8 @@ def invoke(
             {
                 "session_id": "same-thread",
                 "goal_id": goal_id,
+                "quota_recovery": quota_recovery,
+                "quota_recovery_supported": quota_recovery_supported,
                 "turn_id": turn_id,
                 "model": model,
                 "model_provider": model_provider,

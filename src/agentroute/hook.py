@@ -436,6 +436,8 @@ def codex_user_prompt_submit(
 ) -> int:
     """Handle Codex's UserPromptSubmit JSON protocol, failing open on errors."""
     explicit_intent = False
+    recovery_policy = None
+    excluded_account_ids = frozenset()
     try:
         payload: dict[str, Any] = json.load(source)
         route_scope, agent_id = _subagent_identity(payload)
@@ -450,6 +452,17 @@ def codex_user_prompt_submit(
             )
         )
         config = config or load_config()
+        store = store or AuditStore()
+        recovering = payload.get("quota_recovery") is not None
+        if recovering:
+            explicit_intent = True  # Recovery never fails open to the exhausted route.
+            from .quota_recovery import prepare_recovery
+
+            config, prompt, excluded_account_ids, recovery_policy = prepare_recovery(
+                payload, config, store, route_scope, agent_id,
+            )
+            payload["prompt"] = prompt
+
         current_model, current_claude_profile = split_profile_model(str(payload.get("model", "")))
         store = store or AuditStore()
         session_id = str(payload["session_id"])
@@ -472,6 +485,8 @@ def codex_user_prompt_submit(
             # route override, including explicit tags, rather than blocking valid
             # same-owner turns or inferring account ownership from audit records.
             # Never clear strip state or rewrite history to manufacture admission.
+            if recovering:
+                raise ValueError("Quota recovery cannot cross an opaque compaction checkpoint")
             _abstain(
                 sink,
                 prompt,
@@ -699,6 +714,14 @@ def codex_user_prompt_submit(
             rate_limits,
             current_account_id,
         )
+        if recovering:
+            if context_provider := config.backends.get("gpt"):
+                if context_provider.codex_provider == payload.get("model_provider"):
+                    rate_limits["ordinary_usage_allowed"] = False
+                else:
+                    rate_limits = {}
+                    current_account_id = None
+            current_subscription = subscription_state(config, rate_limits, current_account_id)
         sticky_profile = store.subscription_profile_affinity(session_id)
         from .supervisor_inbox import routing_context
 
@@ -750,8 +773,19 @@ def codex_user_prompt_submit(
             backend_monthly_spend=monthly_spend,
             previous_capacity_status=previous_capacity_status,
             previous_capacity_backend=previous_capacity_backend,
+            quota_recovery_policy=recovery_policy if recovering else None,
         )
+        if recovering:
+            context.previous_response_usage = recovery_policy.get("previous_response_usage", {})
+            context.coordination_role = recovery_policy.get("coordination_role")
         route_config = config
+        recovery_policy = recovery_policy or {
+            "tier": str(current_tier),
+            "backend": backend_override or requested_backend or sticky_backend,
+            "model": requested_model,
+            "effort": reasoning_effort_override,
+            "claude_profile": claude_profile,
+        }
         explicit_profile_selection = None
         direct_backend = (
             backend_override
@@ -769,6 +803,7 @@ def codex_user_prompt_submit(
                 current_account_id=current_account_id,
                 sticky_profile=sticky_profile,
                 requested_model=requested_model,
+                excluded_account_ids=excluded_account_ids,
             )
             if (
                 explicit_profile_selection is not None
@@ -785,6 +820,7 @@ def codex_user_prompt_submit(
                 adaptive_profiles[tier] = select_turn_profile(
                     config, current_subscription, current_account_id=current_account_id,
                     sticky_profile=sticky_profile, tier=tier, requested_model=requested_model,
+                    excluded_account_ids=excluded_account_ids,
                 )
             return adaptive_profiles[tier]
 
@@ -801,6 +837,7 @@ def codex_user_prompt_submit(
                 sticky_profile=sticky_profile,
                 tier=decision.tier,
                 requested_model=requested_model,
+                excluded_account_ids=excluded_account_ids,
             )
             if decision.capacity_requested_backend == "gpt"
             and decision.capacity_trigger != "provider_selection"
@@ -925,6 +962,32 @@ def codex_user_prompt_submit(
                     decision.selection_receipt, sort_keys=True, separators=(",", ":")
                 ).encode("utf-8")
             ).hexdigest()
+        if recovering and decision.backend == "gpt" and not decision.capacity_blocked:
+            if (profile_selection is None or profile_selection.selected is None
+                    or profile_selection.selected.capacity.status not in {"healthy", "warning"}):
+                raise ValueError("No GPT destination has verified available capacity")
+        if recovering and not config.backends[decision.backend].enabled:
+            raise ValueError("No eligible backend remains after confirmed quota failures")
+        if not recovering:
+            recovery_policy["tier"] = str(decision.tier)
+            recovery_policy["model"] = decision.requested_model
+            recovery_policy["effort"] = decision.reasoning_effort
+            recovery_policy["manual"] = decision.manual_override
+            recovery_policy["task_type"] = decision.selection_receipt.get(
+                "provider_selection", {}
+            ).get("task_type", "other")
+            recovery_policy["risk_codes"] = [code.value for code in decision.reason_codes]
+            recovery_policy["previous_response_usage"] = context.previous_response_usage
+            recovery_policy["coordination_role"] = context.coordination_role
+            if spawn_model_explicit:
+                recovery_policy["backend"] = decision.backend
+                recovery_policy["model"] = decision.model
+        decision.selection_receipt["quota_recovery_policy"] = recovery_policy
+        if recovering:
+            decision.selection_receipt["quota_recovery_attempt"] = len(payload["quota_recovery"])
+            decision.manual_override = bool(recovery_policy["manual"])
+            decision.classification_source = "quota_recovery"
+            decision.reason_codes = [ReasonCode(code) for code in recovery_policy["risk_codes"]]
         decision.strip_provider_state = (
             store.provider_state_is_mixed(session_id, route_scope, agent_id)
             or decision.model_provider != context.current_model_provider
@@ -1041,19 +1104,23 @@ def codex_user_prompt_submit(
                 ),
             },
         }
-        if routed_prompt != prompt:
+        if not recovering and routed_prompt != prompt:
             output["hookSpecificOutput"]["stripPromptPrefixBytes"] = len(
                 prompt.encode("utf-8")
             ) - len(routed_prompt.encode("utf-8"))
         if config.enabled:
             specific = output["hookSpecificOutput"]
+            if payload.get("quota_recovery_supported") is True:
+                specific["recoverOnQuota"] = (
+                    config.capacity.enabled and not decision.capacity_blocked
+                )
             specific["model"] = (
                 model_for_profile(decision.model, claude_profile)
                 if claude_profile is not None and decision.backend == "claude"
                 else decision.model
             )
             specific["modelProvider"] = decision.model_provider
-            if decision.requested_model:
+            if decision.requested_model or recovering:
                 specific["requireAppliedRoute"] = True
             if (
                 profile_selection is not None

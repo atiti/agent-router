@@ -1,0 +1,250 @@
+import json
+
+import pytest
+from test_hook import invoke
+
+from agentroute.audit import AuditStore
+from agentroute.capacity import CapacityState
+from agentroute.config import default_config
+
+
+@pytest.fixture
+def routing(tmp_path, monkeypatch):
+    config = default_config()
+    config.enabled = True
+    config.capacity.enabled = True
+    config.capacity.profiles = {}
+    config.routing.classifier.enabled = False
+    config.routing.mode = "heuristic"
+    config.backends["gpt"].fallback_backend = "azure"
+    config.backends["azure"].enabled = True
+    config.backends["azure"].base_url = "https://example.invalid/v1"
+    monkeypatch.setattr("agentroute.router.backend_readiness", lambda *_: (True, []))
+    monkeypatch.setattr("agentroute.hook.select_turn_profile", lambda *a, **kw: None)
+    return config, AuditStore(tmp_path / "audit.db")
+
+
+def recover(config, store, output, *, failed=None, **kwargs):
+    route = output["hookSpecificOutput"]
+    failed = failed or [{
+        "model_provider": route["modelProvider"], "model": route["model"],
+        "account_id": "account-a",
+    }]
+    return invoke(
+        config, store, "continue", model=route["model"],
+        model_provider=route["modelProvider"], account_id="account-a",
+        quota_recovery=failed, **kwargs,
+    )
+
+
+def test_quota_recovery_retains_tier_and_effort(routing):
+    config, store = routing
+    first = invoke(config, store, "@max @high implement the feature")
+    second = recover(config, store, first)
+    assert second["continue"]
+    specific = second["hookSpecificOutput"]
+    assert specific["modelProvider"] == config.backends["azure"].codex_provider
+    assert specific["model"] == config.backends["azure"].tiers["max"].model
+    assert specific["reasoningEffort"] == "high"
+    assert specific["requireAppliedRoute"]
+    receipt = json.loads(store.latest()["selection_receipt"])
+    policy = receipt["quota_recovery_policy"]
+    assert {key: policy[key] for key in ("tier", "backend", "model", "effort")} == {
+        "tier": "max", "backend": None, "model": None, "effort": "high",
+    }
+
+
+@pytest.mark.parametrize("tags", ["@gpt @max", "@gpt @model:gpt-6.2-astra"])
+def test_quota_recovery_preserves_explicit_provider_constraint(routing, tags):
+    config, store = routing
+    first = invoke(config, store, tags + " implement the feature")
+    assert first["continue"]
+    second = recover(config, store, first)
+    assert not second["continue"]
+
+
+def test_quota_recovery_rejects_stale_turn_and_missing_original_policy(routing):
+    config, store = routing
+    first = invoke(config, store, "@smart implement the feature")
+    assert not recover(config, store, first, turn_id="different-turn")["continue"]
+    with store.connection() as db:
+        db.execute("UPDATE routing_decisions SET selection_receipt='{}'")
+    assert not recover(config, store, first)["continue"]
+
+
+def test_quota_recovery_rejects_unknown_destination_capacity(routing, monkeypatch):
+    config, store = routing
+    first = invoke(config, store, "@smart implement the feature")
+    monkeypatch.setattr(
+        "agentroute.quota_recovery.candidate_capacity",
+        lambda *args: CapacityState("azure", "unknown", "no quota data"),
+    )
+    assert not recover(config, store, first)["continue"]
+
+
+def test_quota_recovery_exhausted_destination_stops(routing):
+    config, store = routing
+    first = invoke(config, store, "@smart implement the feature")
+    second = recover(config, store, first)
+    assert second["continue"]
+    failed = [{
+        "model_provider": output["hookSpecificOutput"]["modelProvider"],
+        "model": output["hookSpecificOutput"]["model"], "account_id": "account-a",
+    } for output in (first, second)]
+    assert not recover(config, store, second, failed=failed)["continue"]
+
+
+def test_quota_recovery_refuses_opaque_checkpoint(routing, tmp_path):
+    config, store = routing
+    first = invoke(config, store, "@smart implement the feature")
+    transcript = tmp_path / "checkpoint.jsonl"
+    transcript.write_text(json.dumps({
+        "type": "compacted", "payload": {"message": "", "replacement_history": [
+            {"type": "compaction", "encrypted_content": "opaque"}
+        ]}
+    }) + "\n")
+    assert not recover(config, store, first, transcript_path=transcript)["continue"]
+
+
+def test_quota_recovery_excludes_failed_account_even_after_healthy_probe(tmp_path, monkeypatch):
+    from agentroute.config import SubscriptionProfileConfig
+    from agentroute.profiles import ProfileStatus, account_hash, select_turn_profile
+
+    config = default_config()
+    config.capacity.enabled = True
+    config.capacity.auto_select_profile = True
+    config.capacity.active_profile = "exhausted"
+    config.capacity.profiles = {
+        name: SubscriptionProfileConfig(credential_home=str(tmp_path / name), priority=priority)
+        for name, priority in [("exhausted", 0), ("alias", 1), ("eligible", 2)]
+    }
+    identities = {"exhausted": "account-a", "alias": "account-a", "eligible": "account-b"}
+    statuses = tuple(ProfileStatus(
+        name, str(tmp_path / name), profile.priority, True, True, account_hash(identities[name]),
+        CapacityState("gpt", "healthy", "stale healthy probe", used_percent=0),
+    ) for name, profile in config.capacity.profiles.items())
+    monkeypatch.setattr("agentroute.profiles.profile_name_for_home", lambda _: None)
+    monkeypatch.setattr("agentroute.profiles.profile_name_for_account", lambda *_: "exhausted")
+    monkeypatch.setattr(
+        "agentroute.profiles.profile_account_hash", lambda name, _: account_hash(identities[name]),
+    )
+    monkeypatch.setattr("agentroute.profiles.profile_model_support", lambda *_: True)
+    monkeypatch.setattr("agentroute.profiles.probe_profiles", lambda *a, **kw: statuses)
+    monkeypatch.setattr(
+        "agentroute.profiles.probe_profile",
+        lambda name, *a, **kw: next(row for row in statuses if row.name == name),
+    )
+    result = select_turn_profile(
+        config, CapacityState("gpt", "exhausted", "confirmed quota"),
+        current_account_id="account-a", sticky_profile="exhausted",
+        excluded_account_ids=frozenset({"account-a"}),
+    )
+    assert result.selected.name == "eligible"
+    assert result.selected.account_hash == account_hash("account-b")
+
+
+def test_failed_account_without_eligible_profile_still_uses_provider_fallback(
+    routing, monkeypatch,
+):
+    from agentroute.profiles import ProfileStatus, TurnProfileSelection
+
+    config, store = routing
+    first = invoke(config, store, "@smart implement the feature")
+    current = ProfileStatus(
+        "failed", "/synthetic/account", 0, True, True, "hash",
+        CapacityState("gpt", "exhausted", "confirmed quota"),
+    )
+    monkeypatch.setattr("agentroute.hook.select_turn_profile", lambda *a, **kw:
+                        TurnProfileSelection("failed", current, None, False, "unavailable", False))
+    assert recover(config, store, first)["hookSpecificOutput"]["modelProvider"] == (
+        config.backends["azure"].codex_provider
+    )
+
+
+@pytest.mark.parametrize("supported", [False, None, True])
+def test_recovery_capability_is_negotiated_for_older_native_schemas(routing, supported):
+    config, store = routing
+    result = invoke(config, store, "@smart implement", quota_recovery_supported=supported)
+    assert ("recoverOnQuota" in result["hookSpecificOutput"]) is (supported is True)
+
+
+def test_explicit_child_model_keeps_its_resolved_provider_on_quota(routing, monkeypatch):
+    from agentroute.config import ModelTarget
+
+    config, store = routing
+    config.backends["azure"].tiers["smart"] = ModelTarget(
+        model="gpt-5.6-sol", reasoning_effort="high",
+    )
+    config.backends["azure"].fallback_backend = "deepseek"
+    config.backends["deepseek"].enabled = True
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    first = invoke(
+        config, store, "Review the implementation", model="gpt-5.6-sol",
+        model_provider="agentroute-azure", spawn_model_explicit=True,
+        flat_agent_id="child-azure",
+    )
+    assert first["continue"]
+    assert not recover(config, store, first, flat_agent_id="child-azure")["continue"]
+
+
+def test_automatic_task_retains_original_provider_risk_admission(routing, monkeypatch):
+    config, store = routing
+    config.routing.provider_selection.mode = "adaptive"
+    config.routing.provider_selection.candidates = ["gpt", "deepseek"]
+    config.backends["deepseek"].enabled = True
+    config.policy.risk_floors["security"] = "smart"
+    config.policy.backend_risk_floors["deepseek"] = {"security": "max"}
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    monkeypatch.setattr("agentroute.provider_selection.backend_readiness", lambda *_: (True, []))
+    first = invoke(config, store, "Inspect a security bug", model="gpt-6.2-sol")
+    assert first["continue"]
+    assert store.latest()["selected_tier"] == "smart"
+    second = recover(config, store, first)
+    assert not second["continue"]
+    receipt = json.loads(store.latest()["selection_receipt"])
+    selection = receipt["provider_selection"]
+    assert selection["task_type"] == "security"
+    assert "backend_risk_floor:max" in next(
+        row for row in selection["candidates"] if row["backend"] == "deepseek"
+    )["exclusions"]
+
+
+def test_non_gpt_failure_does_not_attribute_its_quota_to_gpt(routing, monkeypatch):
+    config, store = routing
+    config.routing.backend_by_tier["smart"] = "azure"
+    config.backends["azure"].fallback_backend = "gpt"
+    first = invoke(config, store, "@smart implement the feature")
+    assert first["hookSpecificOutput"]["modelProvider"] == "agentroute-azure"
+    observed = []
+
+    def capture(_config, capacity, **kwargs):
+        observed.append((capacity.status, kwargs["current_account_id"]))
+        return None
+
+    monkeypatch.setattr("agentroute.hook.select_turn_profile", capture)
+    second = recover(config, store, first)
+    assert not second["continue"]  # No independent GPT profile/capacity proof.
+    assert all(status == "unknown" and account is None for status, account in observed)
+
+
+def test_recovery_rejects_unknown_sticky_gpt_destination(routing, monkeypatch, tmp_path):
+    from agentroute.config import SubscriptionProfileConfig
+    from agentroute.profiles import ProfileStatus, TurnProfileSelection
+
+    config, store = routing
+    config.routing.backend_by_tier["smart"] = "azure"
+    config.backends["azure"].fallback_backend = "gpt"
+    first = invoke(config, store, "@smart implement the feature")
+    config.capacity.profiles["p"] = SubscriptionProfileConfig(
+        credential_home=str(tmp_path / "profile"),
+    )
+    profile = ProfileStatus("p", str(tmp_path / "profile"), 0, True, True, "account-b",
+                            CapacityState("gpt", "unknown", "no telemetry"))
+    monkeypatch.setattr(
+        "agentroute.hook.select_turn_profile",
+        lambda *a, **kw: TurnProfileSelection(
+            "p", profile, profile, False, "session_affinity", True,
+        ),
+    )
+    assert not recover(config, store, first)["continue"]

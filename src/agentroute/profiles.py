@@ -5,7 +5,7 @@ import json
 import os
 import tempfile
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -405,6 +405,7 @@ def select_turn_profile(
     codex_binary: Path | None = None,
     tier: Tier | None = None,
     requested_model: str | None = None,
+    excluded_account_ids: frozenset[str] = frozenset(),
 ) -> TurnProfileSelection | None:
     """Select an authenticated profile without switching on unknown telemetry.
 
@@ -416,7 +417,12 @@ def select_turn_profile(
     if not profiles:
         return None
 
+    excluded_hashes = {account_hash(value) for value in excluded_account_ids}
+
     def compatible(name: str, *, destination: bool = False) -> bool:
+        if (excluded_hashes
+                and profile_account_hash(name, profiles[name]) in excluded_hashes):
+            return False
         support = profile_model_support(config, name, tier, requested_model)
         if support is None and destination:
             refresh_profile_catalog(config, name)
@@ -672,6 +678,10 @@ def select_turn_profile(
         None,
     )
     if candidate is None:
+        if current is not None and current.account_hash in excluded_hashes:
+            current = replace(current, capacity=CapacityState(
+                "gpt", "exhausted", "confirmed quota failure in this turn", "subscription",
+            ))
         return TurnProfileSelection(current_name, current, None, False, "unavailable", False)
     return TurnProfileSelection(
         current_name,
