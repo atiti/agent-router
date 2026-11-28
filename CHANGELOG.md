@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.92 — 2026-11-29
 
 - Pin the Codex runtime that respects provider image limits (v74). Screenshot-heavy threads no longer
   stop on Azure's 50-image request limit: requests are checked before sending and older images are
