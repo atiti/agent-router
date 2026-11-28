@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Translate Codex collaboration messages, retained tool declarations and reasoning updates
+  before Grok requests. Continued and delegated histories no longer send unsupported envelope
+  types that Grok rejects with HTTP 422; opaque checkpoints remain subject to native ownership
+  checks, and historical tools are not added to the active callable tool set.
+
 ## 0.5.91 — 2026-11-28
 
 - Identify the shared server's runtime by its build id instead of the binary's mtime and size, so
