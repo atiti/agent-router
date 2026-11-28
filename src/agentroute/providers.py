@@ -612,9 +612,15 @@ def _provider_block(
         review_target = effective_review_model(config, name)
         lines.append(f"approval_review_model = {_toml_string(review_target)}")
         windows = _provider_context_windows(config, name)
+        capability_parts = []
         if windows:
             entries = ", ".join(f"{_toml_string(m)} = {w}" for m, w in sorted(windows.items()))
-            lines.append(f"capabilities = {{ context_windows = {{ {entries} }} }}")
+            capability_parts.append(f"context_windows = {{ {entries} }}")
+        max_images = backend.effective_max_input_images(name)
+        if max_images is not None:
+            capability_parts.append(f"max_input_images = {max_images}")
+        if capability_parts:
+            lines.append(f"capabilities = {{ {', '.join(capability_parts)} }}")
         tool_compatibility = backend.tool_compatibility
         if (
             tool_compatibility == "functions_and_apply_patch_preserve_reasoning"
