@@ -6,20 +6,41 @@ checkpoint admission and the retry; this module only narrows routing candidates.
 from __future__ import annotations
 
 import json
+import uuid
 
 from .capacity import backend_spend
 from .claude_profiles import split_profile_model
 from .models import RouteContext, Tier
+from .profiles import account_hash
 from .provider_selection import candidate_capacity
+
+
+def routing_invocation_id(value: object) -> str | None:
+    if not isinstance(value, str) or len(value) != 36:
+        return None
+    try:
+        parsed = uuid.UUID(value)
+    except ValueError:
+        return None
+    return value if parsed.version == 4 and str(parsed) == value else None
 
 
 def prepare_recovery(payload, config, store, scope, agent_id):
     failed = payload.get("quota_recovery")
     if not isinstance(failed, list) or not 1 <= len(failed) <= 8:
         raise ValueError("Invalid quota recovery attempt list")
-    previous = store.latest_route(str(payload["session_id"]), scope, agent_id)
-    if previous is None or previous["turn_id"] != payload.get("turn_id"):
-        raise ValueError("No routing decision belongs to this active turn")
+    policy_id = routing_invocation_id(payload.get("quota_recovery_policy_id"))
+    invocation_id = routing_invocation_id(payload.get("routing_invocation_id"))
+    turn_id = payload.get("turn_id")
+    if (payload.get("quota_recovery_supported") is not True or not policy_id
+            or not invocation_id or invocation_id == policy_id
+            or not isinstance(turn_id, str) or not turn_id):
+        raise ValueError("Accepted routing invocation is unavailable; submit a new turn")
+    previous = store.route_for_invocation(
+        str(payload["session_id"]), turn_id, scope, agent_id, policy_id,
+    )
+    if previous is None or previous["capacity_blocked"]:
+        raise ValueError("Accepted routing decision is unavailable for this active turn")
     receipt = json.loads(previous["selection_receipt"] or "{}")
     policy = receipt.get("quota_recovery_policy")
     if not isinstance(policy, dict):
@@ -27,9 +48,19 @@ def prepare_recovery(payload, config, store, scope, agent_id):
     active_model = payload.get("quota_recovery_active_model", payload.get("model", ""))
     if not isinstance(active_model, str) or not active_model:
         raise ValueError("Active recovery model identity is unavailable")
+    active_base_model, active_claude_profile = split_profile_model(active_model)
     if (previous["model_provider"] != payload.get("model_provider")
-            or previous["model"] != split_profile_model(active_model)[0]):
-        raise ValueError("Active route does not match the last routing decision")
+            or previous["model"] != active_base_model
+            or (previous["backend"] == "claude"
+                and policy.get("claude_profile") != active_claude_profile)
+            or (previous["reasoning_effort"] and previous["reasoning_effort"]
+                != payload.get("quota_recovery_active_reasoning_effort"))):
+        raise ValueError("Active route does not match the accepted routing decision")
+    selected_account = receipt.get("chatgpt_account") or receipt.get("subscription_profile") or {}
+    accepted_account_hash = selected_account.get("account_hash")
+    if (previous["backend"] == "gpt" and accepted_account_hash
+            and account_hash(payload.get("account_id")) != accepted_account_hash):
+        raise ValueError("Active ChatGPT account does not match the accepted routing decision")
     if not config.enabled or not config.capacity.enabled:
         raise ValueError("Automatic capacity routing is disabled")
     last = failed[-1]
@@ -76,4 +107,4 @@ def prepare_recovery(payload, config, store, scope, agent_id):
         tags.append(f"@{policy['effort']}")
     if policy.get("claude_profile"):
         tags.insert(0, f"@claude:{policy['claude_profile']}")
-    return adjusted, " ".join(tags) + " continue", frozenset(excluded), policy
+    return adjusted, " ".join(tags) + " continue", frozenset(excluded), policy, previous, receipt

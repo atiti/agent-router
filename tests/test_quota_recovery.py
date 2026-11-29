@@ -1,5 +1,6 @@
 import io
 import json
+import uuid
 
 import pytest
 from test_hook import invoke
@@ -32,11 +33,18 @@ def recover(config, store, output, *, failed=None, **kwargs):
         "model_provider": route["modelProvider"], "model": route["model"],
         "account_id": "account-a",
     }]
+    if "quota_recovery_policy_id" not in kwargs:
+        kwargs["quota_recovery_policy_id"] = latest_invocation(store)
+    kwargs.setdefault("quota_recovery_active_reasoning_effort", route.get("reasoningEffort"))
     return invoke(
         config, store, "continue", model=route["model"],
         model_provider=route["modelProvider"], account_id="account-a",
         quota_recovery=failed, **kwargs,
     )
+
+
+def latest_invocation(store):
+    return json.loads(store.latest()["selection_receipt"])["routing_invocation_id"]
 
 
 def test_quota_recovery_retains_tier_and_effort(routing):
@@ -68,10 +76,13 @@ def test_quota_recovery_preserves_explicit_provider_constraint(routing, tags):
 def test_quota_recovery_rejects_stale_turn_and_missing_original_policy(routing):
     config, store = routing
     first = invoke(config, store, "@smart implement the feature")
+    policy_id = latest_invocation(store)
     assert not recover(config, store, first, turn_id="different-turn")["continue"]
     with store.connection() as db:
-        db.execute("UPDATE routing_decisions SET selection_receipt='{}'")
-    assert not recover(config, store, first)["continue"]
+        db.execute("UPDATE routing_decisions SET selection_receipt=?", (
+            json.dumps({"routing_invocation_id": policy_id}),
+        ))
+    assert not recover(config, store, first, quota_recovery_policy_id=policy_id)["continue"]
 
 
 def test_quota_recovery_rejects_unknown_destination_capacity(routing, monkeypatch):
@@ -94,6 +105,114 @@ def test_quota_recovery_exhausted_destination_stops(routing):
         "model": output["hookSpecificOutput"]["model"], "account_id": "account-a",
     } for output in (first, second)]
     assert not recover(config, store, second, failed=failed)["continue"]
+
+
+def test_quota_recovery_ignores_same_model_rejected_steer(routing):
+    config, store = routing
+    first = invoke(config, store, "@max @high implement the feature")
+    accepted_id = latest_invocation(store)
+    rejected = invoke(config, store, "@gpt @max @high take over instead")
+    assert rejected["hookSpecificOutput"]["model"] == first["hookSpecificOutput"]["model"]
+    assert rejected["hookSpecificOutput"]["modelProvider"] == (
+        first["hookSpecificOutput"]["modelProvider"]
+    )
+    assert store.latest()["sticky_backend"] == "gpt"
+    assert latest_invocation(store) != accepted_id
+    result = recover(config, store, first, quota_recovery_policy_id=accepted_id)
+    assert result["continue"]
+    assert result["hookSpecificOutput"]["modelProvider"] == "agentroute-azure"
+
+
+def test_quota_recovery_checks_exact_accepted_invocation(routing):
+    config, store = routing
+    first = invoke(config, store, "@max @high implement the feature")
+    accepted_id = latest_invocation(store)
+    for kwargs in (
+        {"routing_invocation_id": accepted_id},
+        {"quota_recovery_policy_id": str(uuid.uuid4())},
+        {"flat_agent_id": "not-the-root"},
+        {"quota_recovery_active_reasoning_effort": "low"},
+    ):
+        assert not recover(config, store, first, **kwargs)["continue"]
+    invoke(config, store, "@max @high same invocation", routing_invocation_id=accepted_id)
+    assert not recover(config, store, first, quota_recovery_policy_id=accepted_id)["continue"]
+
+
+@pytest.mark.parametrize("account_id", [None, "selected-chatgpt-account"])
+def test_quota_recovery_binds_gpt_destination_and_uses_accepted_hops(
+    routing, monkeypatch, tmp_path, account_id,
+):
+    from agentroute.config import SubscriptionProfileConfig
+    from agentroute.profiles import ProfileStatus, TurnProfileSelection, account_hash
+
+    config, store = routing
+    config.routing.backend_by_tier["smart"] = "azure"
+    config.backends["azure"].fallback_backend = "gpt"
+    first = invoke(config, store, "@smart @high implement the feature")
+    first_id = latest_invocation(store)
+    first_route = first["hookSpecificOutput"]
+    assert first_route["modelProvider"] == "agentroute-azure"
+    home = str(tmp_path / "profile")
+    config.capacity.profiles["selected"] = SubscriptionProfileConfig(credential_home=home)
+    profile = ProfileStatus("selected", home, 0, True, True, account_hash(account_id),
+                            CapacityState("gpt", "healthy", "available", account_id=account_id))
+    monkeypatch.setattr(
+        "agentroute.hook.select_turn_profile",
+        lambda *a, **kw: TurnProfileSelection(
+            None, None, profile, True, "probe", True,
+        ) if account_id not in kw["excluded_account_ids"] else None,
+    )
+    failed_azure = {"model_provider": first_route["modelProvider"], "model": first_route["model"]}
+    second = invoke(
+        config, store, "continue", model=failed_azure["model"],
+        model_provider=failed_azure["model_provider"], quota_recovery=[failed_azure],
+        quota_recovery_policy_id=first_id,
+        quota_recovery_active_reasoning_effort=first_route["reasoningEffort"],
+    )
+    if account_id is None:
+        assert not second["continue"]
+        assert "verified account identity" in second["systemMessage"]
+        return
+
+    assert second["continue"]
+    second_route = second["hookSpecificOutput"]
+    assert second_route["quotaRecoveryExpectedAccountId"] == account_id
+    assert second_route["chatgptProfileHome"] == home
+    assert account_id not in store.latest()["selection_receipt"]
+    second_id = latest_invocation(store)
+    assert second_id != first_id
+    rejected = invoke(config, store, "@azure @smart @high supersede the probe")
+    assert rejected["continue"]
+    assert rejected["hookSpecificOutput"]["modelProvider"] == "agentroute-azure"
+    failed_gpt = {"model_provider": second_route["modelProvider"], "model": second_route["model"],
+                  "account_id": account_id}
+    config.capacity.profiles["another"] = SubscriptionProfileConfig(
+        credential_home=str(tmp_path / "another"),
+    )
+    next_profile = ProfileStatus(
+        "another", str(tmp_path / "another"), 0, True, True, account_hash("another-account"),
+        CapacityState("gpt", "healthy", "available", account_id="another-account"),
+    )
+    monkeypatch.setattr(
+        "agentroute.hook.select_turn_profile",
+        lambda *a, **kw: TurnProfileSelection(
+            "selected", profile, next_profile, True, "probe", True,
+        ),
+    )
+    # Select an admitted remaining backend on the next hop even after a rejected Azure steer.
+    config.routing.backend_by_tier["smart"] = "gpt"
+    for source_id, accepted in ((first_id, False), (second_id, True)):
+        third = invoke(
+            config, store, "continue", model=failed_gpt["model"],
+            model_provider=failed_gpt["model_provider"], account_id=account_id,
+            quota_recovery=[failed_azure, failed_gpt], quota_recovery_policy_id=source_id,
+            quota_recovery_active_reasoning_effort=second_route["reasoningEffort"],
+        )
+        assert third["continue"] is accepted
+        if accepted:
+            assert third["hookSpecificOutput"]["quotaRecoveryExpectedAccountId"] == (
+                "another-account"
+            )
 
 
 def test_quota_recovery_refuses_opaque_checkpoint(routing, tmp_path):
@@ -163,11 +282,14 @@ def test_failed_account_without_eligible_profile_still_uses_provider_fallback(
     )
 
 
-@pytest.mark.parametrize("supported", [False, None, True])
-def test_recovery_capability_is_negotiated_for_older_native_schemas(routing, supported):
+@pytest.mark.parametrize("supported,invocation", [
+    (False, "new"), (True, None), (True, "invalid"), (True, "new"),
+])
+def test_recovery_capability_is_negotiated_for_older_native_schemas(routing, supported, invocation):
     config, store = routing
-    result = invoke(config, store, "@smart implement", quota_recovery_supported=supported)
-    assert ("recoverOnQuota" in result["hookSpecificOutput"]) is (supported is True)
+    result = invoke(config, store, "@smart implement", quota_recovery_supported=supported,
+                    routing_invocation_id=invocation)
+    assert ("recoverOnQuota" in result["hookSpecificOutput"]) is (supported and invocation == "new")
 
 
 def test_explicit_child_model_keeps_its_resolved_provider_on_quota(routing, monkeypatch):
@@ -260,6 +382,8 @@ def test_previous_compactor_keeps_active_route_policy(routing):
         config, store, "continue", model="gpt-previous-compactor",
         model_provider=active["modelProvider"], account_id="account-a",
         quota_recovery_active_model=active["model"],
+        quota_recovery_active_reasoning_effort=active.get("reasoningEffort"),
+        quota_recovery_policy_id=latest_invocation(store),
         quota_recovery=[{"model_provider": active["modelProvider"],
                          "model": "gpt-previous-compactor", "account_id": "account-a"}],
     )
@@ -276,6 +400,8 @@ def test_previous_compactor_cannot_spoof_active_route(routing):
         config, store, "continue", model="gpt-previous-compactor",
         model_provider=active["modelProvider"], account_id="account-a",
         quota_recovery_active_model="different-active-model",
+        quota_recovery_active_reasoning_effort=active.get("reasoningEffort"),
+        quota_recovery_policy_id=latest_invocation(store),
         quota_recovery=[{"model_provider": active["modelProvider"],
                          "model": "gpt-previous-compactor", "account_id": "account-a"}],
     )
@@ -311,6 +437,9 @@ def test_native_ownerless_compaction_preserves_claude_route_policy(routing, pinn
         **failed,
         "quota_recovery": [failed],
         "quota_recovery_active_model": route["model"],
+        "quota_recovery_active_reasoning_effort": route["reasoningEffort"],
+        "routing_invocation_id": str(uuid.uuid4()),
+        "quota_recovery_policy_id": latest_invocation(store),
         "quota_recovery_supported": True,
         "permission_mode": "default",
         "prompt": "continue",

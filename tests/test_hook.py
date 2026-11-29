@@ -1,5 +1,6 @@
 import io
 import json
+import uuid
 from pathlib import Path
 from unittest.mock import patch
 
@@ -78,6 +79,9 @@ def invoke(
     quota_recovery=None,
     quota_recovery_supported=True,
     quota_recovery_active_model=None,
+    quota_recovery_active_reasoning_effort=None,
+    quota_recovery_policy_id=None,
+    routing_invocation_id="new",
 ):
     if transcript_path is None:
         transcript_path = store.path.parent / "portable-hook-test-rollout.jsonl"
@@ -93,6 +97,11 @@ def invoke(
                 **({"quota_recovery_active_model": quota_recovery_active_model}
                    if quota_recovery_active_model is not None else {}),
                 "quota_recovery_supported": quota_recovery_supported,
+                "quota_recovery_active_reasoning_effort": quota_recovery_active_reasoning_effort,
+                "quota_recovery_policy_id": quota_recovery_policy_id,
+                "routing_invocation_id": (
+                    str(uuid.uuid4()) if routing_invocation_id == "new" else routing_invocation_id
+                ),
                 "turn_id": turn_id,
                 "model": model,
                 "model_provider": model_provider,

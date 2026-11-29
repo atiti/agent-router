@@ -717,6 +717,22 @@ class AuditStore:
         """Return the latest decision for one root or subagent route."""
         return self._latest_for_route(session_id, route_scope, agent_id)
 
+    def route_for_invocation(
+        self, session_id: str, turn_id: str, route_scope: str,
+        agent_id: str | None, invocation_id: str,
+    ) -> sqlite3.Row | None:
+        """Resolve one native routing invocation even if later proposals were recorded."""
+        with self.connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM routing_decisions WHERE session_id = ? AND turn_id = ? "
+                "AND route_scope = ? AND agent_id IS ? "
+                "AND CASE WHEN json_valid(selection_receipt) "
+                "THEN json_extract(selection_receipt, '$.routing_invocation_id') END = ? "
+                "LIMIT 2",
+                (session_id, turn_id, route_scope, agent_id, invocation_id),
+            ).fetchall()
+        return rows[0] if len(rows) == 1 else None
+
     def history(self, session_id: str | None = None, limit: int = 20) -> list[sqlite3.Row]:
         query = "SELECT * FROM routing_decisions"
         params: tuple[object, ...]

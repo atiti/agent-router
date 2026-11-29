@@ -437,6 +437,8 @@ def codex_user_prompt_submit(
     """Handle Codex's UserPromptSubmit JSON protocol, failing open on errors."""
     explicit_intent = False
     recovery_policy = None
+    accepted_route = None
+    accepted_receipt = None
     excluded_account_ids = frozenset()
     try:
         payload: dict[str, Any] = json.load(source)
@@ -453,17 +455,22 @@ def codex_user_prompt_submit(
         )
         config = config or load_config()
         store = store or AuditStore()
+        from .quota_recovery import prepare_recovery, routing_invocation_id
+
+        invocation_id = routing_invocation_id(payload.get("routing_invocation_id"))
         recovering = payload.get("quota_recovery") is not None
         if recovering:
             explicit_intent = True  # Recovery never fails open to the exhausted route.
-            from .quota_recovery import prepare_recovery
-
-            config, prompt, excluded_account_ids, recovery_policy = prepare_recovery(
-                payload, config, store, route_scope, agent_id,
-            )
+            (
+                config, prompt, excluded_account_ids, recovery_policy,
+                accepted_route, accepted_receipt,
+            ) = prepare_recovery(payload, config, store, route_scope, agent_id)
             payload["prompt"] = prompt
 
-        current_model, current_claude_profile = split_profile_model(str(payload.get("model", "")))
+        active_model = payload.get("quota_recovery_active_model") if recovering else None
+        current_model, current_claude_profile = split_profile_model(
+            str(active_model or payload.get("model", ""))
+        )
         store = store or AuditStore()
         session_id = str(payload["session_id"])
         checkpoint_path = (
@@ -513,11 +520,38 @@ def codex_user_prompt_submit(
                 count=1,
                 flags=re.I,
             )
-        previous_route = store.latest_route(session_id, route_scope, agent_id)
-        current_tier, current_tier_source = _effective_current_tier(
-            config, current_model, str(payload.get("model_provider", "openai")), previous_route
-        )
-        previous_tier = store.previous_tier(session_id, route_scope, agent_id)
+        if accepted_route is not None:
+            previous_route = accepted_route
+            previous_tier = current_tier = Tier.parse(accepted_route["selected_tier"])
+            current_tier_source = "accepted_quota_recovery_route"
+            previous_reasoning_effort = accepted_route["reasoning_effort"]
+            sticky_backend = accepted_route["sticky_backend"]
+            previous_capacity_status = accepted_route["capacity_status"]
+            previous_capacity_backend = (
+                accepted_route["capacity_requested_backend"] or accepted_route["backend"]
+            )
+            accepted_profile = (
+                accepted_receipt.get("chatgpt_account")
+                or accepted_receipt.get("subscription_profile")
+                or {}
+            )
+            sticky_profile = accepted_profile.get("name")
+            downgrade_streak = 0
+        else:
+            previous_route = store.latest_route(session_id, route_scope, agent_id)
+            current_tier, current_tier_source = _effective_current_tier(
+                config, current_model, str(payload.get("model_provider", "openai")), previous_route
+            )
+            previous_tier = store.previous_tier(session_id, route_scope, agent_id)
+            previous_reasoning_effort = store.previous_reasoning_effort(
+                session_id, route_scope, agent_id,
+            )
+            sticky_backend = store.route_preference(session_id, route_scope, agent_id)
+            previous_capacity_status, previous_capacity_backend = store.previous_capacity(
+                session_id, route_scope, agent_id,
+            )
+            sticky_profile = store.subscription_profile_affinity(session_id)
+            downgrade_streak = store.downgrade_streak(session_id, route_scope, agent_id)
         previous_yolo_opt_in = previous_yolo_effort = previous_yolo_backend = None
         if previous_tier is Tier.YOLO and previous_route is not None:
             # Only a route that recorded an explicit opt-in can be continued as YOLO.
@@ -531,9 +565,6 @@ def codex_user_prompt_submit(
                 previous_yolo_opt_in = previous_yolo.get("opt_in_source")
                 previous_yolo_effort = previous_yolo.get("explicit_reasoning_effort")
                 previous_yolo_backend = previous_yolo.get("backend")
-        previous_reasoning_effort = store.previous_reasoning_effort(
-            session_id, route_scope, agent_id
-        )
         if previous_tier is Tier.YOLO and previous_yolo_opt_in is None:
             # A blocked @yolo attempt (audited with capacity_status yolo_blocked and
             # no opt-in source) never ran. It must not leave the thread in YOLO, so
@@ -541,7 +572,8 @@ def codex_user_prompt_submit(
             previous_tier = None
             previous_reasoning_effort = None
         if (
-            requested_model is None
+            not recovering
+            and requested_model is None
             and tier_override is None
             and backend_override is None
             and previous_route is not None
@@ -583,7 +615,7 @@ def codex_user_prompt_submit(
             backend_override = "claude"
         interrupted_route = (
             previous_route
-            if previous_route is not None
+            if not recovering and previous_route is not None
             and previous_route["turn_outcome"] == "interrupted"
             and tier_override != "auto"
             else None
@@ -627,7 +659,6 @@ def codex_user_prompt_submit(
             interrupted_route = None
             previous_tier = None
             previous_reasoning_effort = None
-        sticky_backend = store.route_preference(session_id, route_scope, agent_id)
         adaptive_provider = config.routing.provider_selection.mode == "adaptive"
         if goal_continuation and sticky_backend is None and not adaptive_provider:
             sticky_backend = store.previous_backend(session_id, route_scope, agent_id)
@@ -640,7 +671,7 @@ def codex_user_prompt_submit(
             route_scope == "subagent" and payload.get("spawn_model_explicit") is True
         )
         inherited_backend = None
-        if route_scope == "subagent" and sticky_backend is None:
+        if not recovering and route_scope == "subagent" and sticky_backend is None:
             inherited_backend = store.previous_backend(session_id, route_scope, agent_id)
             if inherited_backend is None and spawn_model_explicit:
                 inherited_backend = _unique_backend_for_model(config, current_model)
@@ -652,13 +683,11 @@ def codex_user_prompt_submit(
                         or payload.get("model_provider", "openai")
                     ),
                 )
-        previous_capacity_status, previous_capacity_backend = store.previous_capacity(
-            session_id, route_scope, agent_id
-        )
         opaque_subagent_followup = (
             route_scope == "subagent" and not routed_prompt.strip() and previous_tier is not None
         )
-        if opaque_subagent_followup and sticky_backend is None and not adaptive_provider:
+        if (not recovering and opaque_subagent_followup
+                and sticky_backend is None and not adaptive_provider):
             sticky_backend = store.previous_backend(session_id, route_scope, agent_id)
         if tier_override == "auto":
             sticky_backend = None
@@ -685,7 +714,7 @@ def codex_user_prompt_submit(
         )
         task_definition = (
             previous_assistant_task(payload.get("transcript_path"))
-            if not goal_id and (continuation or classifier_needs_context)
+            if not recovering and not goal_id and (continuation or classifier_needs_context)
             else None
         )
         agent_request = (
@@ -722,10 +751,11 @@ def codex_user_prompt_submit(
                     rate_limits = {}
                     current_account_id = None
             current_subscription = subscription_state(config, rate_limits, current_account_id)
-        sticky_profile = store.subscription_profile_affinity(session_id)
         from .supervisor_inbox import routing_context
 
-        supervision = routing_context(session_id) if route_scope == "root" else None
+        supervision = (
+            routing_context(session_id) if route_scope == "root" and not recovering else None
+        )
         if supervision:
             task_definition = supervision["objective"] or task_definition
         context = RouteContext(
@@ -748,7 +778,7 @@ def codex_user_prompt_submit(
                 previous_route, current_model, str(payload.get("model_provider", "openai"))
             ),
             current_tier=current_tier,
-            downgrade_streak=store.downgrade_streak(session_id, route_scope, agent_id),
+            downgrade_streak=downgrade_streak,
             previous_task_tier=previous_tier,
             previous_yolo_opt_in=previous_yolo_opt_in if previous_tier is Tier.YOLO else None,
             previous_yolo_effort=previous_yolo_effort if previous_tier is Tier.YOLO else None,
@@ -962,10 +992,14 @@ def codex_user_prompt_submit(
                     decision.selection_receipt, sort_keys=True, separators=(",", ":")
                 ).encode("utf-8")
             ).hexdigest()
+        expected_account_id = None
         if recovering and decision.backend == "gpt" and not decision.capacity_blocked:
             if (profile_selection is None or profile_selection.selected is None
                     or profile_selection.selected.capacity.status not in {"healthy", "warning"}):
                 raise ValueError("No GPT destination has verified available capacity")
+            expected_account_id = profile_selection.selected.capacity.account_id
+            if not expected_account_id or expected_account_id in excluded_account_ids:
+                raise ValueError("No eligible GPT destination has a verified account identity")
         if recovering and not config.backends[decision.backend].enabled:
             raise ValueError("No eligible backend remains after confirmed quota failures")
         if not recovering:
@@ -983,13 +1017,16 @@ def codex_user_prompt_submit(
                 recovery_policy["backend"] = decision.backend
                 recovery_policy["model"] = decision.model
         decision.selection_receipt["quota_recovery_policy"] = recovery_policy
+        if invocation_id is not None:
+            decision.selection_receipt["routing_invocation_id"] = invocation_id
         if recovering:
             decision.selection_receipt["quota_recovery_attempt"] = len(payload["quota_recovery"])
             decision.manual_override = bool(recovery_policy["manual"])
             decision.classification_source = "quota_recovery"
             decision.reason_codes = [ReasonCode(code) for code in recovery_policy["risk_codes"]]
         decision.strip_provider_state = (
-            store.provider_state_is_mixed(session_id, route_scope, agent_id)
+            (accepted_route["strip_provider_state"] if accepted_route is not None
+             else store.provider_state_is_mixed(session_id, route_scope, agent_id))
             or decision.model_provider != context.current_model_provider
             or (profile_selection.use_profile_home if profile_selection is not None else False)
             # Account changes must use the routed account for pre-turn compaction,
@@ -1110,7 +1147,7 @@ def codex_user_prompt_submit(
             ) - len(routed_prompt.encode("utf-8"))
         if config.enabled:
             specific = output["hookSpecificOutput"]
-            if payload.get("quota_recovery_supported") is True:
+            if payload.get("quota_recovery_supported") is True and invocation_id is not None:
                 specific["recoverOnQuota"] = (
                     config.capacity.enabled and not decision.capacity_blocked
                 )
@@ -1122,6 +1159,8 @@ def codex_user_prompt_submit(
             specific["modelProvider"] = decision.model_provider
             if decision.requested_model or recovering:
                 specific["requireAppliedRoute"] = True
+            if expected_account_id is not None:
+                specific["quotaRecoveryExpectedAccountId"] = expected_account_id
             if (
                 profile_selection is not None
                 and profile_selection.selected is not None
