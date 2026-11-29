@@ -179,13 +179,31 @@ def test_quota_recovery_binds_gpt_destination_and_uses_accepted_hops(
     assert second_route["quotaRecoveryExpectedAccountId"] == account_id
     assert second_route["chatgptProfileHome"] == home
     assert account_id not in store.latest()["selection_receipt"]
+    assert store.latest_route("same-thread")["backend"] == "azure"
     second_id = latest_invocation(store)
     assert second_id != first_id
+    config.routing.backend_by_tier["smart"] = "gpt"
+
+    def fail_selected(source_id, active_account):
+        failed_gpt = {
+            "model_provider": second_route["modelProvider"], "model": second_route["model"],
+            "account_id": active_account,
+        }
+        return invoke(
+            config, store, "continue", **failed_gpt, quota_recovery=[failed_azure, failed_gpt],
+            quota_recovery_policy_id=source_id,
+            quota_recovery_active_reasoning_effort=second_route["reasoningEffort"],
+        )
+
+    for source_id, active_account in ((first_id, account_id), (second_id, "changed-account")):
+        assert not fail_selected(source_id, active_account)["continue"]
+        assert store.latest()["route_application_state"] == "pending"
+    assert not fail_selected(second_id, account_id)["continue"]
+    assert store.latest_route("same-thread")["route_application_state"] == "applied"
+    assert store.subscription_profile_affinity("same-thread") == "selected"
     rejected = invoke(config, store, "@azure @smart @high supersede the probe")
     assert rejected["continue"]
     assert rejected["hookSpecificOutput"]["modelProvider"] == "agentroute-azure"
-    failed_gpt = {"model_provider": second_route["modelProvider"], "model": second_route["model"],
-                  "account_id": account_id}
     config.capacity.profiles["another"] = SubscriptionProfileConfig(
         credential_home=str(tmp_path / "another"),
     )
@@ -200,19 +218,75 @@ def test_quota_recovery_binds_gpt_destination_and_uses_accepted_hops(
         ),
     )
     # Select an admitted remaining backend on the next hop even after a rejected Azure steer.
-    config.routing.backend_by_tier["smart"] = "gpt"
     for source_id, accepted in ((first_id, False), (second_id, True)):
-        third = invoke(
-            config, store, "continue", model=failed_gpt["model"],
-            model_provider=failed_gpt["model_provider"], account_id=account_id,
-            quota_recovery=[failed_azure, failed_gpt], quota_recovery_policy_id=source_id,
-            quota_recovery_active_reasoning_effort=second_route["reasoningEffort"],
-        )
+        third = fail_selected(source_id, account_id)
         assert third["continue"] is accepted
         if accepted:
             assert third["hookSpecificOutput"]["quotaRecoveryExpectedAccountId"] == (
                 "another-account"
             )
+            assert store.subscription_profile_affinity("same-thread") == "selected"
+
+
+@pytest.mark.parametrize("status", ["pending", "rejected", "applied"])
+def test_only_admitted_quota_routes_influence_normal_continuation(
+    routing, monkeypatch, tmp_path, status,
+):
+    from agentroute.config import SubscriptionProfileConfig
+    from agentroute.profiles import ProfileStatus, TurnProfileSelection, account_hash
+
+    config, store = routing
+    config.routing.backend_by_tier["smart"] = "azure"
+    config.backends["azure"].fallback_backend = "gpt"
+    first = invoke(
+        config, store, "@smart continue the work",
+        model_provider=config.backends["azure"].codex_provider,
+        model=config.backends["azure"].tiers["smart"].model,
+    )["hookSpecificOutput"]
+    initial_id = latest_invocation(store)
+    active = {"model_provider": first["modelProvider"], "model": first["model"]}
+    home = str(tmp_path / "profile")
+    config.capacity.profiles["fallback"] = SubscriptionProfileConfig(credential_home=home)
+    profile = ProfileStatus(
+        "fallback", home, 0, True, True, account_hash("fixture-account"),
+        CapacityState("gpt", "healthy", "available", account_id="fixture-account"),
+    )
+    monkeypatch.setattr(
+        "agentroute.hook.select_turn_profile",
+        lambda *a, **kw: TurnProfileSelection(None, None, profile, True, "probe", True),
+    )
+    monkeypatch.setattr("agentroute.hook.reviewer_fallback_profiles", lambda *a, **kw: [])
+    proposed = invoke(
+        config, store, "continue", **active, quota_recovery=[active],
+        quota_recovery_policy_id=initial_id,
+        quota_recovery_active_reasoning_effort=first["reasoningEffort"],
+    )["hookSpecificOutput"]
+    assert proposed["modelProvider"] == "openai"
+    candidate_id = store.latest()["id"]
+    applied = status == "applied"
+    if status != "pending":
+        def endpoint(route):
+            return {
+                "model": route["model"], "provider": route["modelProvider"],
+                "reasoning_effort": route["reasoningEffort"],
+            }
+
+        actual = endpoint(proposed if applied else first)
+        assert store.record_completion(
+            "same-thread", "turn-1", actual["model"], route_scope="root",
+            application_receipt={
+                "status": status, "requested": endpoint(proposed), "actual": actual,
+            },
+        )
+    assert store.latest()["route_application_state"] == status
+    assert (store.latest_route("same-thread")["id"] == candidate_id) is applied
+    assert store.subscription_profile_affinity("same-thread") == ("fallback" if applied else None)
+    assert store.provider_state_is_mixed("same-thread") is applied
+    continuation = invoke(
+        config, store, "@azure @smart continue the work", **active, turn_id="turn-2",
+    )["hookSpecificOutput"]
+    assert continuation["modelProvider"] == active["model_provider"]
+    assert continuation.get("stripProviderState", False) is applied
 
 
 def test_quota_recovery_refuses_opaque_checkpoint(routing, tmp_path):

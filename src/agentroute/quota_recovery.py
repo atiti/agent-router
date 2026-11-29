@@ -188,6 +188,11 @@ def prepare_recovery(payload, config, store, scope, agent_id):
                 # Bridges own their internal account failover. A terminal quota failure
                 # exhausts that bridge route; native code never guesses its account owner.
                 backend.enabled = False
+    # Native sends this exact invocation only after admitting the hop. Persist
+    # that evidence before another proposal can fail or exhaust the alternatives.
+    if (previous["classification_source"] == "quota_recovery"
+            and previous["route_application_state"] == "pending"):
+        store.confirm_quota_recovery_route(previous["id"])
     for name, failed_models in throttled.items():
         backend = adjusted.backends[name]
         if pinned_model := policy.get("model"):

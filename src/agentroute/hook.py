@@ -1334,6 +1334,9 @@ def codex_user_prompt_submit(
                 turn_id=str(payload.get("turn_id") or ""),
                 prompt_hash=hashlib.sha256(str(payload.get("prompt", "")).encode()).hexdigest(),
                 manual_override=True,
+                classification_source=(
+                    "quota_recovery" if payload.get("quota_recovery") is not None else "heuristic"
+                ),
                 capacity_blocked=True,
                 capacity_detail=str(error),
                 selection_receipt={

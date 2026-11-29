@@ -10,6 +10,12 @@ from pathlib import Path
 from .config import data_dir
 from .models import RouteDecision, Tier
 
+# Quota recovery can record several proposals before Codex admits a route.
+_ROUTING_HISTORY = (
+    "(classification_source <> 'quota_recovery' OR "
+    "(route_application_state = 'applied' AND capacity_blocked = 0))"
+)
+
 
 def _bounded_string(value: object, limit: int) -> str | None:
     if not isinstance(value, str):
@@ -714,7 +720,7 @@ class AuditStore:
     def latest_route(
         self, session_id: str, route_scope: str = "root", agent_id: str | None = None
     ) -> sqlite3.Row | None:
-        """Return the latest decision for one root or subagent route."""
+        """Return the latest routing decision eligible to inform a new turn."""
         return self._latest_for_route(session_id, route_scope, agent_id)
 
     def route_for_invocation(
@@ -732,6 +738,18 @@ class AuditStore:
                 (session_id, turn_id, route_scope, agent_id, invocation_id),
             ).fetchall()
         return rows[0] if len(rows) == 1 else None
+
+    def confirm_quota_recovery_route(self, decision_id: int) -> None:
+        """Record a recovery hop identified by the next native retry's accepted invocation."""
+        with self.connection() as connection:
+            connection.execute(
+                "UPDATE routing_decisions SET route_application_state = 'applied', "
+                "actual_backend = backend, actual_model_provider = model_provider, "
+                "actual_model = model, actual_reasoning_effort = reasoning_effort "
+                "WHERE id = ? AND classification_source = 'quota_recovery' "
+                "AND capacity_blocked = 0 AND route_application_state = 'pending'",
+                (decision_id,),
+            )
 
     def history(self, session_id: str | None = None, limit: int = 20) -> list[sqlite3.Row]:
         query = "SELECT * FROM routing_decisions"
@@ -779,7 +797,7 @@ class AuditStore:
             return connection.execute(
                 "SELECT * FROM routing_decisions "
                 f"WHERE session_id = ? AND route_scope = ? AND {predicate} "
-                "ORDER BY id DESC LIMIT 1",
+                f"AND {_ROUTING_HISTORY} ORDER BY id DESC LIMIT 1",
                 params,
             ).fetchone()
 
@@ -848,17 +866,7 @@ class AuditStore:
         self, session_id: str, route_scope: str = "root", agent_id: str | None = None
     ) -> str | None:
         """Return the active explicit backend preference for this routing scope."""
-        predicate = "agent_id IS NULL" if agent_id is None else "agent_id = ?"
-        params: tuple[object, ...] = (session_id, route_scope)
-        if agent_id is not None:
-            params += (agent_id,)
-        with self.connection() as connection:
-            row = connection.execute(
-                "SELECT sticky_backend FROM routing_decisions "
-                f"WHERE session_id = ? AND route_scope = ? AND {predicate} "
-                "ORDER BY id DESC LIMIT 1",
-                params,
-            ).fetchone()
+        row = self._latest_for_route(session_id, route_scope, agent_id)
         return str(row["sticky_backend"]) if row and row["sticky_backend"] else None
 
     def previous_capacity(
@@ -882,7 +890,7 @@ class AuditStore:
         with self.connection() as connection:
             rows = connection.execute(
                 "SELECT selection_receipt FROM routing_decisions "
-                "WHERE session_id = ? ORDER BY id DESC LIMIT 100",
+                f"WHERE session_id = ? AND {_ROUTING_HISTORY} ORDER BY id DESC LIMIT 100",
                 (session_id,),
             ).fetchall()
         for row in rows:
@@ -898,17 +906,7 @@ class AuditStore:
     def provider_state_is_mixed(
         self, session_id: str, route_scope: str = "root", agent_id: str | None = None
     ) -> bool:
-        predicate = "agent_id IS NULL" if agent_id is None else "agent_id = ?"
-        params: tuple[object, ...] = (session_id, route_scope)
-        if agent_id is not None:
-            params += (agent_id,)
-        with self.connection() as connection:
-            row = connection.execute(
-                "SELECT strip_provider_state FROM routing_decisions "
-                f"WHERE session_id = ? AND route_scope = ? AND {predicate} "
-                "ORDER BY id DESC LIMIT 1",
-                params,
-            ).fetchone()
+        row = self._latest_for_route(session_id, route_scope, agent_id)
         return bool(row and row["strip_provider_state"])
 
     def label(self, decision_id: int, outcome: str, notes: str | None = None) -> bool:
