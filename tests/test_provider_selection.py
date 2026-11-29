@@ -358,5 +358,8 @@ def test_throttle_prefers_same_model_among_available_adaptive_candidates(setup_p
     selected, receipt = pick(config, throttled_model="original-deployment")
     assert selected == "azure"
     assert receipt["preferred_recovery_model"] == "original-deployment"
-    states["azure"] = CapacityState("azure", "exhausted", "exhausted")
-    assert pick(config, throttled_model="original-deployment")[0] == "gpt"
+    for status in ("unknown", "exhausted"):
+        states["azure"] = CapacityState("azure", status, "no confirmed capacity")
+        assert pick(
+            config, throttled_model="original-deployment", quota_recovery_policy={"tier": "smart"},
+        )[0] == "gpt"

@@ -249,7 +249,9 @@ def select_provider(
             exclusions.append("context_window_unverified_for_switch")
         if ready and not local_bridge_ready(config, name):
             exclusions.append("local_bridge_unavailable")
-        if not state.available:
+        if context.quota_recovery_policy and state.status not in {"healthy", "warning"}:
+            exclusions.append(state.status)
+        elif not state.available:
             exclusions.append(state.status)
         price_name = caps.pricing_model or canonical_model(target.model, config.pricing)
         price = config.pricing.models.get(price_name)
