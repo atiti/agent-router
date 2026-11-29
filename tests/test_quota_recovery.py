@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import base64
 import json
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
@@ -18,6 +20,14 @@ MODEL = "gpt-6.2-sol"
 
 def event(kind, **payload):
     return {"type": "event_msg", "payload": {"type": kind, **payload}}
+
+
+def write_auth(home, account, user):
+    claims = {"https://api.openai.com/auth": {"chatgpt_user_id": user}}
+    payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    (home / "auth.json").write_text(
+        json.dumps({"tokens": {"account_id": account, "id_token": f"header.{payload}.sig"}})
+    )
 
 
 @pytest.fixture
@@ -55,6 +65,7 @@ def rollout(tmp_path):
 def test_latest_exact_exhaustion_receipt_preserves_earlier_tool_results(rollout):
     records, write = rollout
     records.insert(1, {"type": "response_item", "payload": {"type": "function_call_output"}})
+    records.insert(-1, {"type": "response_item", "payload": {"type": "configuration_update"}})
     assert latest_quota_failure(write(), session_id=THREAD, turn_id=TURN) == (
         QuotaFailure(THREAD, TURN, 1000, MODEL, "high"),
         "verified",
@@ -126,7 +137,7 @@ def routing(tmp_path):
     ):
         home = tmp_path / name
         home.mkdir()
-        (home / "auth.json").write_text(json.dumps({"tokens": {"account_id": account}}))
+        write_auth(home, account, "verified-user")
         (home / "models_cache.json").write_text(
             json.dumps(
                 {
@@ -151,8 +162,7 @@ def routing(tmp_path):
         "selected_tier": "smart",
         "reasoning_effort": "high",
         "capacity_account_id": failed,
-        "route_application_state": "applied",
-        "execution_receipt": json.dumps({"actual_account_hash": failed}),
+        "route_application_state": "pending",
         "selection_receipt": json.dumps(
             {
                 "version": "selection-v1",
@@ -255,6 +265,34 @@ def test_quota_probe_identity_must_match_current_destination_credentials(routing
     )
 
 
+def test_quota_probe_rejects_a_login_change_within_the_same_workspace(routing):
+    config, route, failed = routing
+
+    def switched_login(name, profile, _config, *, timeout):
+        workspace = profile_account_hash(name, profile)
+        home = Path(profile.credential_home)
+        account = json.loads((home / "auth.json").read_text())["tokens"]["account_id"]
+        write_auth(home, account, "different-user")
+        return ProfileStatus(
+            name,
+            profile.credential_home,
+            profile.priority,
+            True,
+            True,
+            workspace,
+            CapacityState("gpt", "healthy", "fresh"),
+        )
+
+    replacement, _ = select_recovery_profile(
+        config,
+        route,
+        QuotaFailure(THREAD, TURN, 1000),
+        failed_account_hash=failed,
+        probe=switched_login,
+    )
+    assert replacement is None
+
+
 def test_mismatching_persisted_model_settings_hold_without_probing(routing):
     config, route, failed = routing
 
@@ -270,3 +308,26 @@ def test_mismatching_persisted_model_settings_hold_without_probing(routing):
     )
     assert target is None
     assert reason == "failed route cannot be preserved"
+
+
+def test_applied_account_proof_is_private_and_bound_to_exact_turn(tmp_path, monkeypatch):
+    from agentroute.quota_recovery import failed_account_fingerprint
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    failure = QuotaFailure(THREAD, TURN, 1000)
+    path = tmp_path / "agentroute-quota-failures" / THREAD / f"{TURN}.json"
+    path.parent.mkdir(parents=True)
+    receipt = {
+        "version": 1,
+        "thread_id": THREAD,
+        "turn_id": TURN,
+        "account_fingerprint": "0123456789abcdef",
+    }
+    assert failed_account_fingerprint(failure) is None
+    path.write_text(json.dumps(receipt))
+    path.chmod(0o644)
+    assert failed_account_fingerprint(failure) is None
+    path.chmod(0o600)
+    assert failed_account_fingerprint(failure) == receipt["account_fingerprint"]
+    path.write_text(json.dumps(dict(receipt, turn_id=OTHER)))
+    assert failed_account_fingerprint(failure) is None

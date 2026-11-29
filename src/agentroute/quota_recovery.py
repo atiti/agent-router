@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import os
 import re
+import stat
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .config import AppConfig
+from .config import AppConfig, codex_home
 from .models import Tier
 from .profiles import (
     ProfileStatus,
     account_credential_home,
+    account_hash,
     probe_profile,
     profile_account_hash,
     profile_catalog_slugs,
@@ -61,6 +65,7 @@ class RecoveryProfile:
     codex_home: Path
     model: str
     reasoning_effort: str | None
+    login_fingerprint: str
 
 
 def _read_rollout(transcript_path: object) -> tuple[dict, list[dict]]:
@@ -100,7 +105,7 @@ def _has_effect_or_hold(record: dict) -> bool:
     payload = record["payload"]
     kind = payload.get("type")
     if record.get("type") == "response_item":
-        return kind not in {"additional_tools", "message", "reasoning"}
+        return kind not in {"additional_tools", "configuration_update", "message", "reasoning"}
     if record.get("type") == "event_msg":
         if kind in {"item_completed", "item_started"}:
             item = payload.get("item")
@@ -199,6 +204,63 @@ def latest_quota_failure(
     return QuotaFailure(session_id, latest_id, completed_at, model, effort), "verified"
 
 
+def failed_account_fingerprint(failure: QuotaFailure) -> str | None:
+    """Read the native sidecar for this exact terminal turn. No audit inference."""
+    for value in (failure.session_id, failure.turn_id):
+        if not re.fullmatch(r"[0-9a-fA-F-]{36}", value):
+            return None
+    path = (
+        codex_home() / "agentroute-quota-failures" / failure.session_id / f"{failure.turn_id}.json"
+    )
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.getuid()
+                or info.st_mode & 0o077
+                or info.st_size > 1024
+            ):
+                return None
+            data = json.loads(stream.read(1025))
+    except (OSError, ValueError):
+        return None
+    if (
+        not isinstance(data, dict)
+        or data.get("version") != 1
+        or data.get("thread_id") != failure.session_id
+        or data.get("turn_id") != failure.turn_id
+    ):
+        return None
+    value = data.get("account_fingerprint")
+    return value if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{16}", value) else None
+
+
+def profile_login_fingerprint(home: Path, expected_account: str) -> str | None:
+    """Bind the destination to the same workspace and user as the native OAuth login."""
+    try:
+        tokens = json.loads((home / "auth.json").read_text(encoding="utf-8"))["tokens"]
+        account = tokens["account_id"]
+        if (
+            not isinstance(account, str)
+            or "\0" in account
+            or account_hash(account) != expected_account
+        ):
+            return None
+        encoded = tokens["id_token"].split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+        identity = claims["https://api.openai.com/auth"]
+        user = identity.get("chatgpt_user_id")
+        if user is None:
+            user = identity.get("user_id")
+        if isinstance(user, str) and user and "\0" not in user:
+            return account_hash(f"{account}\0{user}")
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
+        pass
+    return None
+
+
 def select_recovery_profile(
     config: AppConfig,
     route: Mapping[str, Any] | None,
@@ -233,7 +295,7 @@ def select_recovery_profile(
         or route.get("model_provider") != "openai"
         or route.get("sticky_backend") not in (None, "", "gpt")
         or route.get("capacity_blocked")
-        or route.get("route_application_state") != "applied"
+        or route.get("route_application_state") not in {"pending", "applied"}
         or route.get("actual_model_provider") not in (None, "openai")
         or route.get("actual_backend") not in (None, "gpt")
     ):
@@ -242,15 +304,6 @@ def select_recovery_profile(
         r"[0-9a-f]{16}", failed_account_hash
     ):
         return None, "failed account identity is unverified"
-    try:
-        execution = json.loads(route.get("execution_receipt") or "{}")
-    except (TypeError, ValueError):
-        return None, "failed account identity is unverified"
-    if (
-        not isinstance(execution, dict)
-        or execution.get("actual_account_hash") != failed_account_hash
-    ):
-        return None, "failed turn has no applied account receipt"
     try:
         receipt = json.loads(route["selection_receipt"])
         selected = receipt["selected"]
@@ -301,15 +354,17 @@ def select_recovery_profile(
             or model not in (profile_catalog_slugs(name, profile) or ())
         ):
             continue
+        home = account_credential_home(name, profile)
+        login = profile_login_fingerprint(home, candidate_hash)
+        if not login:
+            continue
         status = probe(name, profile, config, timeout=2.0)
         if (
             status.enabled
             and status.authenticated
             and status.account_hash == candidate_hash
             and status.capacity.status in {"healthy", "warning"}
-            and profile_account_hash(name, profile) == candidate_hash
+            and profile_login_fingerprint(home, candidate_hash) == login
         ):
-            return RecoveryProfile(
-                name, candidate_hash, account_credential_home(name, profile), model, effort
-            ), "verified"
+            return RecoveryProfile(name, candidate_hash, home, model, effort, login), "verified"
     return None, "no distinct authenticated GPT account has verified capacity and model access"

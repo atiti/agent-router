@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 from agentroute import quota_continuation as recovery
-from agentroute import quota_recovery
+from agentroute import quota_recovery, waits
 from agentroute.config import default_config
 from agentroute.profiles import account_hash
 
@@ -47,6 +47,7 @@ def test_recovery_never_dispatches_without_guard_and_never_repeats_ambiguous_adm
     tmp_path, monkeypatch
 ):
     monkeypatch.setenv("AGENTROUTE_HOME", str(tmp_path))
+    monkeypatch.setattr(quota_recovery, "failed_account_fingerprint", lambda *args: SOURCE)
     monkeypatch.setattr(
         quota_recovery,
         "latest_quota_failure",
@@ -55,20 +56,21 @@ def test_recovery_never_dispatches_without_guard_and_never_repeats_ambiguous_adm
             "verified",
         ),
     )
-    monkeypatch.setattr(
-        quota_recovery,
-        "select_recovery_profile",
-        lambda *args, **kwargs: (
+
+    def replacement(*args, **kwargs):
+        return (
             SimpleNamespace(
                 name="alternate",
                 account_hash="distinct",
                 codex_home=tmp_path,
                 model="gpt-6.2-sol",
                 reasoning_effort="medium",
+                login_fingerprint="b" * 16,
             ),
             "verified",
-        ),
-    )
+        )
+
+    monkeypatch.setattr(quota_recovery, "select_recovery_profile", replacement)
     config = default_config()
     config.enabled = config.capacity.enabled = config.capacity.auto_continue_on_exhaustion = True
     row = {
@@ -88,6 +90,19 @@ def test_recovery_never_dispatches_without_guard_and_never_repeats_ambiguous_adm
     assert once()["state"] == "guard_unavailable"
     assert client.starts == []
     client.guard = True
+
+    def register_during_probe(*args, **kwargs):
+        waits.register(THREAD, "external", {"name": "fixture"}, fired_payload="reply")
+        return replacement()
+
+    with monkeypatch.context() as change:
+        change.setattr(quota_recovery, "select_recovery_profile", register_during_probe)
+        assert once()["state"] == "no_candidate"
+        assert client.starts == []
+        assert not recovery._receipt(ORIGINAL).exists()
+    with waits.mutate() as records:
+        records.clear()
+
     assert once() == {"state": "held", "reason": "TimeoutError"}
     assert once()["state"] == "no_candidate"
     assert len(client.starts) == 1

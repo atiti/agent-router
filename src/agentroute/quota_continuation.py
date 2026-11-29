@@ -9,19 +9,20 @@ import secrets
 import time
 from pathlib import Path
 
+from . import waits
 from .config import agentroute_home
 from .profiles import (
     account_credential_home,
     account_hash,
-    profile_account_hash,
     profile_catalog_slugs,
 )
 from .shared_server import RpcClient, socket_path
-from .waits import pending_for
 
 FEATURE = "agentroute_quota_continuation"
 TRIGGER = "agentroute_quota_continue:"
-MARKER = re.compile(r"^\[agentroute quota continuation ([0-9a-f-]{36}) ([0-9a-f]{32})\] ")
+MARKER = re.compile(
+    r"^\[agentroute quota continuation ([0-9a-f-]{36}) ([0-9a-f]{32}) ([0-9a-f]{16})\] "
+)
 CONTINUATION = "Continue the existing task using retained context."
 MAX_AGE = 120
 
@@ -30,8 +31,22 @@ def _receipt(turn_id: str) -> Path:
     return agentroute_home() / "state" / "quota-continuation" / f"{turn_id}.json"
 
 
+def _waiting(thread: str, records: list[dict] | None = None) -> bool:
+    records = waits.load() if records is None else records
+    return any(
+        wait["thread_id"] == thread
+        and (
+            wait["state"] in {"pending", "fired"}
+            or (wait["state"] == "delivered" and not wait.get("disposition"))
+        )
+        for wait in records
+    )
+
+
 def hook_route(prompt: str, payload: dict, config) -> dict | None:
     """Resolve a one-shot local intent. Unknown recovery prompts fail closed."""
+    from .quota_recovery import profile_login_fingerprint
+
     marker = MARKER.match(prompt)
     if not marker:
         return None
@@ -42,23 +57,24 @@ def hook_route(prompt: str, payload: dict, config) -> dict | None:
         if (
             prompt[marker.end() :] != CONTINUATION
             or not secrets.compare_digest(marker[2], intent["nonce"])
-            or pending_for(intent["thread"])
+            or not secrets.compare_digest(marker[3], intent["destination_login"])
+            or _waiting(intent["thread"])
             or not config.enabled
             or not config.capacity.enabled
             or not config.capacity.auto_continue_on_exhaustion
             or payload.get("session_id") != intent["thread"]
             or payload.get("model_provider") != "openai"
-            or account_hash(payload.get("account_id")) != intent["source_account"]
+            or account_hash(payload.get("account_id")) != intent["owner_account"]
             or not 0 <= time.time() - intent["at"] <= MAX_AGE
         ):
             return denied
         profile = config.capacity.profiles.get(intent["profile"])
-        if (
-            not profile
-            or not profile.enabled
-            or profile_account_hash(intent["profile"], profile) != intent["destination_account"]
-            or intent["model"] not in (profile_catalog_slugs(intent["profile"], profile) or ())
-        ):
+        if not profile or not profile.enabled:
+            return denied
+        home = account_credential_home(intent["profile"], profile)
+        if profile_login_fingerprint(home, intent["destination_account"]) != intent[
+            "destination_login"
+        ] or intent["model"] not in (profile_catalog_slugs(intent["profile"], profile) or ()):
             return denied
         # Exclusive creation makes duplicate hook invocations decline.
         with path.with_suffix(".consumed").open("x"):
@@ -70,7 +86,7 @@ def hook_route(prompt: str, payload: dict, config) -> dict | None:
         "hookEventName": "UserPromptSubmit",
         "model": intent["model"],
         "modelProvider": "openai",
-        "chatgptProfileHome": str(account_credential_home(intent["profile"], profile)),
+        "chatgptProfileHome": str(home),
         "requireAppliedRoute": True,
         "stripProviderState": True,
         "stripPromptPrefixBytes": len(marker[0].encode()),
@@ -87,8 +103,11 @@ def hook_route(prompt: str, payload: dict, config) -> dict | None:
 
 def reconcile(config, store, *, client_factory=None) -> dict:
     """Admit at most one bounded attempt after a verified terminal GPT exhaustion."""
-    from .capacity import subscription_state
-    from .quota_recovery import latest_quota_failure, select_recovery_profile
+    from .quota_recovery import (
+        failed_account_fingerprint,
+        latest_quota_failure,
+        select_recovery_profile,
+    )
 
     if not (
         config.enabled and config.capacity.enabled and config.capacity.auto_continue_on_exhaustion
@@ -103,11 +122,13 @@ def reconcile(config, store, *, client_factory=None) -> dict:
                 for row in features["data"]
             ):
                 return {"state": "guard_unavailable"}
-            limits = client.request("account/rateLimits/read", {"supportsLunaReserve": False})
-            account_id = limits.get("accountId") or limits.get("account_id")
-            source = account_hash(account_id)
-            if not source or subscription_state(config, limits, account_id).status != "exhausted":
-                return {"state": "source_exhaustion_unverified"}
+            limits = client.request(
+                "account/rateLimits/read",
+                {"supportsLunaReserve": False, "excludeResetCreditDetails": True},
+            )
+            owner_account = account_hash(limits.get("accountId") or limits.get("account_id"))
+            if not owner_account:
+                return {"state": "server_account_unverified"}
             loaded = client.request("thread/loaded/list", {"limit": 256})["data"]
             for thread in loaded:
                 route = store.latest_route(thread)
@@ -118,8 +139,7 @@ def reconcile(config, store, *, client_factory=None) -> dict:
                     not original
                     or route["route_scope"] != "root"
                     or route["backend"] != "gpt"
-                    or route["capacity_account_id"] != source
-                    or pending_for(thread)
+                    or _waiting(thread)
                     or not re.fullmatch(r"[0-9a-f-]{36}", original)
                 ):
                     continue
@@ -142,8 +162,11 @@ def reconcile(config, store, *, client_factory=None) -> dict:
                 )
                 if not failure or not 0 <= time.time() - failure.completed_at <= MAX_AGE:
                     continue
+                fingerprint = failed_account_fingerprint(failure)
+                if not fingerprint or fingerprint != route["capacity_account_id"]:
+                    continue
                 profile, _ = select_recovery_profile(
-                    config, route, failure, failed_account_hash=source
+                    config, route, failure, failed_account_hash=fingerprint
                 )
                 if not profile:
                     continue
@@ -153,36 +176,43 @@ def reconcile(config, store, *, client_factory=None) -> dict:
                     thread=thread,
                     at=time.time(),
                     profile=profile.name,
-                    source_account=source,
+                    owner_account=owner_account,
+                    source_account=fingerprint,
                     destination_account=profile.account_hash,
+                    destination_login=profile.login_fingerprint,
                     model=profile.model,
                     effort=profile.reasoning_effort,
                 )
-                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                try:
-                    with path.open("x") as stream:
-                        os.fchmod(stream.fileno(), 0o600)
-                        json.dump(intent, stream)
-                        stream.flush()
-                        os.fsync(stream.fileno())
-                except FileExistsError:
-                    continue
-                # Never resend if admission is ambiguous. Keep the exact source intent.
-                turn = client.request(
-                    "turn/start",
-                    {
-                        "threadId": thread,
-                        "turnTrigger": TRIGGER + original,
-                        "parentTurnId": original,
-                        "input": [
-                            {
-                                "type": "text",
-                                "text": f"[agentroute quota continuation {original} {nonce}] "
-                                + CONTINUATION,
-                            }
-                        ],
-                    },
-                )["turn"]
+                # A wait registered during account probing takes priority. Keep
+                # registry writers ordered with the native admission request.
+                with waits.locked_snapshot() as records:
+                    if _waiting(thread, records):
+                        continue
+                    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    try:
+                        with path.open("x") as stream:
+                            os.fchmod(stream.fileno(), 0o600)
+                            json.dump(intent, stream)
+                            stream.flush()
+                            os.fsync(stream.fileno())
+                    except FileExistsError:
+                        continue
+                    # Keep the exact source intent if the admission result is ambiguous.
+                    turn = client.request(
+                        "turn/start",
+                        {
+                            "threadId": thread,
+                            "turnTrigger": TRIGGER + original,
+                            "parentTurnId": original,
+                            "input": [
+                                {
+                                    "type": "text",
+                                    "text": f"[agentroute quota continuation {original} {nonce} "
+                                    f"{profile.login_fingerprint}] " + CONTINUATION,
+                                }
+                            ],
+                        },
+                    )["turn"]
                 return {"state": "admitted", "source_turn": original, "turn": turn["id"]}
             return {"state": "no_candidate"}
     except Exception as error:  # noqa: BLE001 - maintenance must continue on unavailable RPC
