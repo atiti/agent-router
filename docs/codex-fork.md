@@ -306,3 +306,14 @@ against the provider's `max_input_images` before sending, and an over-limit hist
 older images replaced by a text notice while the original attachments stay in the saved transcript.
 Older checkpoint images use at most 80% of the cap. AgentRoute sets `max_input_images = 50` for
 Azure-backed providers (by host or name); set `max_input_images` on any backend to override it.
+
+## Lazy MCP refresh and tool-namespace recovery (runtime v75)
+
+- atiti/codex#69 (`5e24f62c2b`): a credential renewal (token refresh) only marks each session's MCP
+  runtime dirty; sessions rebuild when they next use tools. Previously every loaded session rebuilt its
+  MCP runtime and tool catalog at once on each renewal, briefly costing gigabytes on servers with many
+  threads. Login, logout and account switches still refresh eagerly.
+- atiti/codex#61 (`b6f132bcf8`): conversations containing legacy Claude-bridge tool calls without a
+  namespace are repaired in the outbound request when an earlier declaration identifies the namespace
+  uniquely, so strict Responses providers no longer reject them. Saved history is unchanged. New calls
+  keep their namespace through the bridge (agent-router#278).

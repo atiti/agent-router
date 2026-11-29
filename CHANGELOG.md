@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Pin the Codex runtime v75: refresh MCP runtimes lazily after credential renewals (avoids a
+  memory and process spike across all loaded threads on every token refresh) and repair resumed
+  conversations whose Claude-bridge tool calls lost their namespace.
+
 - Preserve Responses tool namespaces across Claude declarations, streamed calls and history. Keep
   colliding and removed historical tools distinct, normalize the built-in default namespace, and
   reject explicit tool choices that do not name a declared tool of the requested kind. This prevents
