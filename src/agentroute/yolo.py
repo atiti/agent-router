@@ -59,6 +59,9 @@ def supported_efforts(config: AppConfig, backend_name: str, model: str) -> froze
     if backend_name in config.backends:
         if model_capabilities(config, backend_name, model).reasoning is False:
             return frozenset()
+    if family == "azure" and model == "gpt-6.2-astra":
+        # The Azure Responses deployment accepts max and rejects ultra.
+        return (OPENAI_EFFORTS - {"ultra"}) | {"max"}
     if family in {"openai", "azure"}:
         return OPENAI_EFFORTS
     if family == "claude":

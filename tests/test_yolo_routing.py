@@ -43,6 +43,27 @@ def route(config, prompt, **kwargs):
 # --- Effort translation --------------------------------------------------------
 
 
+def test_bundled_azure_yolo_uses_astra_deployment_max(config):
+    tiers = config.backends["azure"].tiers
+    tiers.pop("yolo")
+    tiers["max"] = ModelTarget(model="gpt-6.2-astra", reasoning_effort="high")
+    merge_default_yolo_targets(config)
+    decision = route(config, "@azure @yolo review the design")
+    assert not decision.capacity_blocked
+    assert (decision.model, decision.reasoning_effort) == ("gpt-6.2-astra", "max")
+
+
+@pytest.mark.parametrize(("effort", "blocked"), [("max", False), ("ultra", True)])
+def test_azure_astra_yolo_uses_its_supported_effort(config, effort, blocked):
+    config.backends["azure"].tiers["yolo"] = ModelTarget(
+        model="gpt-6.2-astra", reasoning_effort=effort,
+    )
+    decision = route(config, "@azure @yolo review the design")
+    assert decision.capacity_blocked is blocked
+    if not blocked:
+        assert (decision.model, decision.reasoning_effort) == ("gpt-6.2-astra", "max")
+
+
 @pytest.mark.parametrize(
     ("prompt", "backend", "model", "effort"),
     [
