@@ -381,7 +381,7 @@ def test_namespaced_tools_round_trip_through_declaration_stream_and_history():
     assert results == {call["call_id"]: call["call_id"] for call in calls.values()}
 
 
-def test_single_namespaced_tool_keeps_its_name_and_returns_with_namespace():
+def test_single_namespaced_tool_returns_with_namespace_without_guessing_legacy_identity():
     tools = [
         {
             "type": "namespace",
@@ -391,12 +391,12 @@ def test_single_namespaced_tool_keeps_its_name_and_returns_with_namespace():
     ]
     declared, _, renames = collect_tools(tools)
 
-    assert [tool["name"] for tool in declared] == ["spawn_agent"]
-    assert renames == {}
-    call = _emit_call(tools, "spawn_agent", "toolu_1")
+    assert [tool["name"] for tool in declared] == ["agentroute_collaboration__spawn_agent"]
+    assert renames == {"agentroute_collaboration__spawn_agent": "spawn_agent"}
+    call = _emit_call(tools, declared[0]["name"], "toolu_1")
     assert call["namespace"] == "agentroute_collaboration"
-    # History recorded before namespaces were preserved has no namespace; it still
-    # replays against the declared tool.
+    # Missing history identity is not guessed from current declarations. It stays
+    # distinct until the native caller repairs it from its original evidence.
     legacy = {
         "type": "function_call",
         "call_id": "toolu_0",
@@ -494,6 +494,59 @@ def test_undeclared_namespaced_history_call_does_not_alias_a_declared_tool():
 
     assert payload["messages"][0]["content"][0]["name"] != "run"
 
+
+
+@pytest.mark.parametrize("namespace", [None, "", "functions"])
+def test_default_namespace_history_does_not_alias_collaboration(namespace):
+    tools = [
+        {"type": "namespace", "name": "agentroute_collaboration", "tools": [_function("run")]},
+        {"type": "namespace", "name": "functions", "tools": [_function("run")]},
+    ]
+    call = {"type": "function_call", "name": "run", "namespace": namespace,
+            "call_id": "legacy", "arguments": "{}"}
+    payload, _, _ = translate_request({"tools": tools, "input": [call]})
+    assert payload["messages"][0]["content"][0]["name"] == "run"
+    emitted = _emit_call(tools, "run", "new")
+    assert emitted["namespace"] == "functions"
+
+
+def test_removed_historical_tools_never_alias_current_or_each_other():
+    calls = [
+        {"type": "function_call", "name": "run", "namespace": ns,
+         "call_id": ns, "arguments": "{}"}
+        for ns in ("gone", "other")
+    ]
+    tools = [_function("run"), _function("gone__run")]
+    body = {"tools": tools, "input": calls}
+    original = copy.deepcopy(body)
+    payload, _, _ = translate_request(body)
+    names = [part["name"] for msg in payload["messages"] for part in msg["content"]
+             if part.get("type") == "tool_use"]
+    assert len(set(names)) == 2
+    assert set(names).isdisjoint(tool["name"] for tool in payload["tools"])
+    assert body == original
+    without_tools, _, _ = translate_request({"input": calls})
+    assert len({part["name"] for msg in without_tools["messages"] for part in msg["content"]
+                if part.get("type") == "tool_use"}) == 2
+
+
+@pytest.mark.parametrize("choice", [
+    {"type": "function", "namespace": "gone", "name": "run"},
+    {"type": "custom", "name": "run"},
+])
+def test_forced_tool_choice_rejects_undeclared_identity_or_wrong_kind(choice):
+    with pytest.raises(ValueError, match="not in the available tool list"):
+        translate_request({"tools": [_function("run"), _function("gone__run")],
+                           "input": [], "tool_choice": choice})
+
+
+def test_catalog_allocation_is_independent_of_declaration_order():
+    from agentroute.claude_bridge import collect_tool_catalog
+    tools = [
+        {"type": "namespace", "name": ns, "tools": [_function("run")]}
+        for ns in ("beta", "alpha", "functions")
+    ]
+    assert collect_tool_catalog(tools).names == collect_tool_catalog(list(reversed(tools))).names
 
 def test_tool_choice_maps_to_anthropic_modes():
     base = {

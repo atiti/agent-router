@@ -667,30 +667,23 @@ class ToolCatalog:
     names: dict[tuple[str | None, str], str] = field(default_factory=dict)
 
     def history_name(self, namespace: Any, name: str) -> str:
-        """Anthropic name for a tool call recorded in earlier history."""
-        namespace = namespace if isinstance(namespace, str) and namespace else None
-        declared = self.names.get((namespace, name))
-        if declared is not None:
-            return declared
-        bare = anthropic_tool_name(name)
-        if namespace and bare in {tool["name"] for tool in self.tools}:
-            # An undeclared namespaced call must not be attributed to a different
-            # tool that happens to share its bare name.
-            return _distinct_tool_name(namespace, name, {bare})
-        return bare
+        """Return the reserved identity; never alias an undeclared historical tool."""
+        return self.names[(_tool_namespace(namespace), name)]
+
+
+def _tool_namespace(namespace: Any) -> str | None:
+    # Codex treats an omitted namespace as its built-in "functions" namespace.
+    if not isinstance(namespace, str) or namespace in ("", "functions"):
+        return None
+    return namespace
 
 
 def _distinct_tool_name(namespace: str | None, name: str, used: set[str]) -> str:
-    """Return an Anthropic-valid name for ``(namespace, name)`` that avoids ``used``."""
-    bare = anthropic_tool_name(name)
-    if bare not in used:
-        return bare
+    """Allocate a valid flat name without merging distinct Responses identities."""
     qualified = f"{namespace}__{name}" if namespace else name
     candidate = anthropic_tool_name(qualified)
     if len(re.sub(r"[^a-zA-Z0-9_-]", "_", qualified)) <= 64 and candidate not in used:
         return candidate
-    # Too long or still taken: append a digest of the full identity so the result
-    # is stable across requests and cannot collide through truncation.
     for salt in range(1_000):
         digest = hashlib.sha256(f"{salt}\0{namespace or ''}\0{name}".encode()).hexdigest()[:8]
         candidate = f"{anthropic_tool_name(qualified)[:55]}_{digest}"
@@ -714,12 +707,14 @@ def _flatten_tools(
         # keeps the tool list valid; the model simply cannot call them.
 
 
-def collect_tool_catalog(tools: list[Any] | None, *, log_duplicates: bool = True) -> ToolCatalog:
+def collect_tool_catalog(
+    tools: list[Any] | None, history: list[Any] | None = None, *, log_duplicates: bool = True
+) -> ToolCatalog:
     """Declare Responses tools to Anthropic without losing their namespaces."""
     entries: list[tuple[str | None, dict[str, Any]]] = []
     identities: set[tuple[str | None, str]] = set()
     for namespace, tool in _flatten_tools(tools):
-        identity = (namespace, str(tool.get("name") or "tool"))
+        identity = (_tool_namespace(namespace), str(tool.get("name") or "tool"))
         if identity in identities:
             # The same tool declared twice; Anthropic rejects repeated names.
             if log_duplicates:
@@ -728,14 +723,20 @@ def collect_tool_catalog(tools: list[Any] | None, *, log_duplicates: bool = True
         identities.add(identity)
         entries.append((namespace, tool))
 
-    # Tools in the default namespace keep their bare names, so existing history
-    # stays valid; namespaced tools take the bare name only when it is still free.
+    # Reserve names for historical identities too, including tools no longer
+    # declared. A missing namespace remains default here; this bridge must not
+    # guess the identity of old malformed calls from today's declarations.
+    reserved = set(identities)
+    for item in history or []:
+        if isinstance(item, dict) and item.get("type") in ("function_call", "custom_tool_call"):
+            reserved.add((_tool_namespace(item.get("namespace")), str(item.get("name") or "tool")))
     names: dict[tuple[str | None, str], str] = {}
     used: set[str] = set()
-    for namespace, tool in sorted(entries, key=lambda entry: entry[0] is not None):
-        identity = (namespace, str(tool.get("name") or "tool"))
-        names[identity] = _distinct_tool_name(namespace, identity[1], used)
-        used.add(names[identity])
+    for namespace, original in sorted(
+        reserved, key=lambda item: (item[0] is not None, item[0] or "", item[1])
+    ):
+        names[(namespace, original)] = _distinct_tool_name(namespace, original, used)
+        used.add(names[(namespace, original)])
 
     catalog_tools: list[dict[str, Any]] = []
     freeform: set[str] = set()
@@ -743,7 +744,7 @@ def collect_tool_catalog(tools: list[Any] | None, *, log_duplicates: bool = True
     namespaces: dict[str, str] = {}
     for namespace, tool in entries:  # keep declaration order
         original = str(tool.get("name") or "tool")
-        name = names[(namespace, original)]
+        name = names[(_tool_namespace(namespace), original)]
         if tool.get("type") == "custom":
             declaration = {**custom_tool_schema(tool), "name": name}
             freeform.add(name)
@@ -990,7 +991,7 @@ def translate_request(
     cache_config: ClaudeCacheConfig | None = None,
 ) -> tuple[dict[str, Any], set[str], dict[str, str]]:
     """Convert a Responses API request body into an Anthropic Messages payload."""
-    catalog = collect_tool_catalog(body.get("tools"))
+    catalog = collect_tool_catalog(body.get("tools"), body.get("input"))
     anthropic_tools, freeform, renames = catalog.tools, catalog.freeform, catalog.renames
 
     system_blocks: list[dict[str, Any]] = []
@@ -1162,9 +1163,16 @@ def translate_request(
             else:
                 payload["tool_choice"] = {"type": "any"}
         elif isinstance(tool_choice, dict) and tool_choice.get("type") in {"function", "custom"}:
-            name = catalog.history_name(
-                tool_choice.get("namespace"), str(tool_choice.get("name") or "")
+            identity = (
+                _tool_namespace(tool_choice.get("namespace")), str(tool_choice.get("name") or "")
             )
+            if not any(
+                (_tool_namespace(namespace), str(tool.get("name") or "tool")) == identity
+                and tool.get("type") == tool_choice["type"]
+                for namespace, tool in _flatten_tools(body.get("tools"))
+            ):
+                raise ValueError("Requested tool is not in the available tool list")
+            name = catalog.names[identity]
             payload["tools"] = [tool for tool in anthropic_tools if tool["name"] == name]
             if not payload["tools"]:
                 raise ValueError("Requested tool is not in the available tool list")
@@ -1280,7 +1288,9 @@ class ResponsesStream:
         self.request_body = request_body or {}
         # Anything not passed explicitly is derived from the declarations the request
         # was translated with, so a call returns under its declared name and namespace.
-        catalog = collect_tool_catalog(self.request_body.get("tools"), log_duplicates=False)
+        catalog = collect_tool_catalog(
+            self.request_body.get("tools"), self.request_body.get("input"), log_duplicates=False
+        )
         self.freeform = freeform if freeform is not None else catalog.freeform
         self.renames = renames if renames is not None else catalog.renames
         self.namespaces = namespaces if namespaces is not None else catalog.namespaces
