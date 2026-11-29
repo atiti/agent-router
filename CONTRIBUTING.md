@@ -17,6 +17,11 @@ uv run ruff check .
 Routing changes must remain deterministic and explainable. Add a reason code for a new signal,
 avoid sending prompt data to external services, and preserve fail-open hook behavior.
 
+Changes to the Codex fork follow the [native change policy](docs/codex-fork.md#native-change-policy):
+solve problems in AgentRoute or through Codex extension points first, get maintainer approval
+before substantial native work, and keep any native patch small, isolated and revertible. This
+applies to coding agents as well as people.
+
 When updating the Codex patch, update its pinned commit in `src/agentroute/codex_patch.py` and
 `scripts/install.sh`, run the relevant Rust checks, and export the same final diff to both patch
 copies. Contributions are licensed under Apache-2.0.

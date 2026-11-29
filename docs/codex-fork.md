@@ -2,6 +2,36 @@
 
 The downstream fork is `atiti/codex`; upstream is `openai/codex`.
 
+## Native change policy
+
+AgentRoute ships a pinned Codex fork, and every downstream line must be carried across each upstream
+release. A fork that drifts far from upstream makes every port slow and risky, so native changes are
+a last resort. This policy applies equally to human contributors and to coding agents.
+
+1. **Solve it outside Codex first.** Prefer AgentRoute (routing hook, wait daemon, launcher, bridges,
+   configuration, provider catalogs, doctor) or Codex extension points (hooks, config, MCP, app-server
+   protocol). A native pull request must explain why the problem cannot be solved there.
+2. **Upstream first.** If the behavior is an upstream bug or gap, open it against `openai/codex`.
+   A downstream patch may bridge the gap, but it is removed once upstream fixes it.
+3. **Proposal before code for anything substantial.** Native changes above roughly 200 changed lines,
+   or any change to the sampling loop, compaction, session/thread lifecycle or history handling, need
+   an issue approved by the maintainer before implementation starts. Agents must not open native pull
+   requests for unapproved changes.
+4. **Plug in, don't weave in.** Put new behavior in its own module behind a configuration flag or
+   capability, with thin call sites in upstream code. Avoid edits spread across core loops. Keep each
+   patch independently revertible.
+5. **Reproduce on a release.** Bug reports and fixes must reproduce on the latest official AgentRoute
+   release (not a locally patched or privately built runtime) and include the output of
+   `agentroute doctor --fingerprint`.
+6. **Measure the cost.** Every native pull request states its line count, the upstream files it
+   touches, and the expected rebase risk. Features that only some environments need stay out of the
+   fork unless they can be isolated and switched off.
+7. **Limit open work.** At most two open native pull requests per contributor at a time. Fixes are
+   batched into planned releases rather than released one by one.
+
+The maintainer may decline any native change that fails these criteria, even when it is correct and
+tested. A declined change can often be reworked as an AgentRoute-level feature.
+
 ## Branch ownership
 
 - `main`: pristine upstream mirror. No AgentRoute commits or release-version rewrites.
