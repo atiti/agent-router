@@ -53,6 +53,13 @@ def test_bundled_azure_yolo_uses_astra_deployment_max(config):
     assert (decision.model, decision.reasoning_effort) == ("gpt-6.2-astra", "max")
 
 
+def test_azure_yolo_checks_effort_with_an_exact_model_pin(config):
+    config.backends["azure"].tiers["max"] = ModelTarget(model="gpt-6.2-astra")
+    decision = route(config, "@azure @yolo @model:gpt-6.2-astra @ultra review the design")
+    assert decision.capacity_blocked
+    assert "unsupported_effort" in decision.capacity_detail
+
+
 @pytest.mark.parametrize(("effort", "blocked"), [("max", False), ("ultra", True)])
 def test_azure_astra_yolo_uses_its_supported_effort(config, effort, blocked):
     config.backends["azure"].tiers["yolo"] = ModelTarget(

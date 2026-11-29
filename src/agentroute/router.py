@@ -1052,7 +1052,7 @@ class Router:
                 if (inherited or interrupted_turn_affinity) and context.previous_reasoning_effort
                 else "tier_default"
             )
-        if proposed is Tier.YOLO and model_target is None and not capacity_blocked:
+        if proposed is Tier.YOLO and not capacity_blocked:
             # Validate the final applied pair; never send an effort the provider
             # does not accept (for example `@grok @yolo @ultra`).
             effort_problem = yolo_effort_problem(
