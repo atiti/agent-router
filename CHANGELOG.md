@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.92 — 2026-11-29
+
+- Pin the Codex runtime that respects provider image limits (v74). Screenshot-heavy threads no longer
+  stop on Azure's 50-image request limit: requests are checked before sending and older images are
+  summarized during compaction while the saved transcript keeps the originals.
+- Set `max_input_images = 50` for Azure-backed providers, including proxied routes, and allow a
+  per-backend `max_input_images` override.
+
 ## 0.5.91 — 2026-11-28
 
 - Identify the shared server's runtime by its build id instead of the binary's mtime and size, so

@@ -297,3 +297,12 @@ large registry pinned each active TUI at a full core and delayed keyboard input.
 atiti/codex#58 (`5c3a817d50`), which caches the status per thread by the file's identity, checks it at
 most once per second and re-parses only when the file changes. AgentRoute also archives finished
 waits so the registry stays small.
+
+## Provider image limit (runtime v74)
+
+Some providers reject requests above a fixed image count (Azure: 50 per request), which stopped
+screenshot-heavy threads. The runtime pins atiti/codex#55 (`e64d808afe`): every request is checked
+against the provider's `max_input_images` before sending, and an over-limit history is compacted with
+older images replaced by a text notice while the original attachments stay in the saved transcript.
+Older checkpoint images use at most 80% of the cap. AgentRoute sets `max_input_images = 50` for
+Azure-backed providers (by host or name); set `max_input_images` on any backend to override it.
