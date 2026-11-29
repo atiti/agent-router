@@ -620,5 +620,6 @@ def test_previous_compactor_throttle_prefers_active_policy_model(routing, pin):
     )
     assert retried["continue"]
     assert retried["hookSpecificOutput"]["model"] == "gpt-6.2-sol"
+    assert retried["hookSpecificOutput"]["stripProviderState"] is True
     receipt = json.loads(store.latest()["selection_receipt"])
     assert receipt["quota_recovery_policy"]["preferred_throttle_model"] == "gpt-6.2-sol"

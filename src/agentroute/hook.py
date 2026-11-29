@@ -1033,8 +1033,9 @@ def codex_user_prompt_submit(
             (accepted_route["strip_provider_state"] if accepted_route is not None
              else store.provider_state_is_mixed(session_id, route_scope, agent_id))
             or decision.model_provider != context.current_model_provider
-            or (recovering and decision.model != payload.get(
-                "quota_recovery_active_model", current_model,
+            # Foreground compaction can dispatch a different model on this provider.
+            or (recovering and (
+                decision.model != current_model or decision.model != payload["model"]
             ))
             or (profile_selection.use_profile_home if profile_selection is not None else False)
             # Account changes must use the routed account for pre-turn compaction,
