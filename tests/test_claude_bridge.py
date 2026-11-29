@@ -2471,3 +2471,42 @@ def test_http_bridge_cache_settings_apply_without_restart(bridge_server):
     # End-of-stream records are written before the terminating HTTP chunk.
     group = cache_usage_report()["groups"][0]
     assert (group["profile"], group["requests"], group["measured_requests"]) == ("api-key", 3, 3)
+
+
+def test_bare_tool_choice_resolves_a_unique_namespaced_tool():
+    tools = [{"type": "namespace", "name": "alpha", "tools": [_function("run", "alpha")]}]
+    payload, _, _ = translate_request(
+        {"model": "claude-sonnet-5", "tools": tools, "input": [],
+             "tool_choice": {"type": "function", "name": "run"}}
+    )
+    assert payload["tool_choice"]["name"] == payload["tools"][0]["name"] == "alpha__run"
+
+
+def test_bare_tool_choice_rejects_an_ambiguous_namespaced_name():
+    tools = [
+        {"type": "namespace", "name": ns, "tools": [_function("run")]} for ns in ("alpha", "beta")
+    ]
+    with pytest.raises(ValueError, match="not in the available tool list"):
+        translate_request(
+            {"model": "claude-sonnet-5", "tools": tools, "input": [],
+             "tool_choice": {"type": "function", "name": "run"}}
+        )
+
+
+def test_exact_tool_name_is_not_displaced_by_a_sanitized_look_alike():
+    from agentroute.claude_bridge import collect_tool_catalog
+
+    catalog = collect_tool_catalog([_function("foo.bar"), _function("foo_bar")])
+    assert catalog.names[(None, "foo_bar")] == "foo_bar"
+    assert catalog.names[(None, "foo.bar")] != "foo_bar"
+
+
+def test_history_only_identity_never_renames_a_declared_tool():
+    from agentroute.claude_bridge import collect_tool_catalog
+
+    tools = [{"type": "namespace", "name": "alpha", "tools": [_function("run")]}]
+    history = [{"type": "function_call", "name": "alpha__run", "call_id": "c", "arguments": "{}"}]
+    without = collect_tool_catalog(tools)
+    with_history = collect_tool_catalog(tools, history)
+    assert with_history.tools == without.tools
+    assert with_history.names[(None, "alpha__run")] != "alpha__run"

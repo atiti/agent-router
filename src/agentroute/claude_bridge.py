@@ -732,9 +732,16 @@ def collect_tool_catalog(
             reserved.add((_tool_namespace(item.get("namespace")), str(item.get("name") or "tool")))
     names: dict[tuple[str | None, str], str] = {}
     used: set[str] = set()
-    for namespace, original in sorted(
-        reserved, key=lambda item: (item[0] is not None, item[0] or "", item[1])
-    ):
+
+    def allocation_order(item: tuple[str | None, str]) -> tuple[bool, bool, bool, str, str]:
+        # Declared tools claim names before history-only identities, so a retained
+        # call can never change what Claude sees in the (cached) tool list. Names
+        # that are already valid claim themselves before sanitized look-alikes.
+        qualified = f"{item[0]}__{item[1]}" if item[0] else item[1]
+        exact = anthropic_tool_name(qualified) == qualified
+        return (item not in identities, not exact, item[0] is not None, item[0] or "", item[1])
+
+    for namespace, original in sorted(reserved, key=allocation_order):
         names[(namespace, original)] = _distinct_tool_name(namespace, original, used)
         used.add(names[(namespace, original)])
 
@@ -1166,11 +1173,18 @@ def translate_request(
             identity = (
                 _tool_namespace(tool_choice.get("namespace")), str(tool_choice.get("name") or "")
             )
-            if not any(
-                (_tool_namespace(namespace), str(tool.get("name") or "tool")) == identity
-                and tool.get("type") == tool_choice["type"]
+            declared = {
+                (_tool_namespace(namespace), str(tool.get("name") or "tool"))
                 for namespace, tool in _flatten_tools(body.get("tools"))
-            ):
+                if tool.get("type") == tool_choice["type"]
+            }
+            if identity not in declared and not tool_choice.get("namespace"):
+                # A bare name worked before namespaces were preserved; keep accepting
+                # it when exactly one declared tool of that kind carries the name.
+                matches = [item for item in declared if item[1] == identity[1]]
+                if len(matches) == 1:
+                    identity = matches[0]
+            if identity not in declared:
                 raise ValueError("Requested tool is not in the available tool list")
             name = catalog.names[identity]
             payload["tools"] = [tool for tool in anthropic_tools if tool["name"] == name]
