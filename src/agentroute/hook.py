@@ -620,7 +620,7 @@ def codex_user_prompt_submit(
         interrupted_route = (
             previous_route
             if not recovering and previous_route is not None
-            and previous_route["turn_outcome"] == "interrupted"
+            and previous_route["turn_interrupted"]
             and tier_override != "auto"
             else None
         )

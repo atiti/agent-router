@@ -789,16 +789,23 @@ class AuditStore:
     def _latest_for_route(
         self, session_id: str, route_scope: str = "root", agent_id: str | None = None
     ) -> sqlite3.Row | None:
-        predicate = "agent_id IS NULL" if agent_id is None else "agent_id = ?"
-        params: tuple[object, ...] = (session_id, route_scope)
-        if agent_id is not None:
-            params += (agent_id,)
         with self.connection() as connection:
+            # An interrupted turn can end while a later recovery proposal is pending.
             return connection.execute(
-                "SELECT * FROM routing_decisions "
-                f"WHERE session_id = ? AND route_scope = ? AND {predicate} "
+                "SELECT eligible.*, (turn_outcome = 'interrupted' OR EXISTS ("
+                "SELECT 1 FROM routing_decisions AS interrupted "
+                "WHERE interrupted.session_id = eligible.session_id "
+                "AND interrupted.turn_id = eligible.turn_id "
+                "AND interrupted.route_scope = eligible.route_scope "
+                "AND interrupted.agent_id IS eligible.agent_id "
+                "AND interrupted.id > eligible.id "
+                "AND interrupted.classification_source = 'quota_recovery' "
+                "AND interrupted.completion_source = 'interrupt_hook' "
+                "AND interrupted.turn_outcome = 'interrupted')) AS turn_interrupted "
+                "FROM routing_decisions AS eligible "
+                "WHERE session_id = ? AND route_scope = ? AND agent_id IS ? "
                 f"AND {_ROUTING_HISTORY} ORDER BY id DESC LIMIT 1",
-                params,
+                (session_id, route_scope, agent_id),
             ).fetchone()
 
     def downgrade_streak(

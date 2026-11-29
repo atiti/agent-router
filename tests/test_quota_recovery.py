@@ -8,7 +8,7 @@ from test_hook import invoke
 from agentroute.audit import AuditStore
 from agentroute.capacity import CapacityState
 from agentroute.config import ExecutionBackendConfig, ModelTarget, default_config
-from agentroute.hook import codex_user_prompt_submit
+from agentroute.hook import codex_interrupt, codex_user_prompt_submit
 
 
 @pytest.fixture
@@ -228,7 +228,7 @@ def test_quota_recovery_binds_gpt_destination_and_uses_accepted_hops(
             assert store.subscription_profile_affinity("same-thread") == "selected"
 
 
-@pytest.mark.parametrize("status", ["pending", "rejected", "applied"])
+@pytest.mark.parametrize("status", ["pending", "rejected", "applied", "interrupted", "other_turn"])
 def test_only_admitted_quota_routes_influence_normal_continuation(
     routing, monkeypatch, tmp_path, status,
 ):
@@ -244,6 +244,7 @@ def test_only_admitted_quota_routes_influence_normal_continuation(
         model=config.backends["azure"].tiers["smart"].model,
     )["hookSpecificOutput"]
     initial_id = latest_invocation(store)
+    initial_row = store.latest_route("same-thread")
     active = {"model_provider": first["modelProvider"], "model": first["model"]}
     home = str(tmp_path / "profile")
     config.capacity.profiles["fallback"] = SubscriptionProfileConfig(credential_home=home)
@@ -264,7 +265,22 @@ def test_only_admitted_quota_routes_influence_normal_continuation(
     assert proposed["modelProvider"] == "openai"
     candidate_id = store.latest()["id"]
     applied = status == "applied"
-    if status != "pending":
+    if status in {"interrupted", "other_turn"}:
+        if status == "other_turn":
+            with store.connection() as db:
+                db.execute("UPDATE routing_decisions SET turn_id = 'other' WHERE id = ?",
+                           (candidate_id,))
+        interrupted_turn_id = "turn-1" if status == "interrupted" else "other"
+        assert codex_interrupt(
+            io.StringIO(json.dumps({"session_id": "same-thread", "turn_id": interrupted_turn_id})),
+            io.StringIO(), store=store,
+        ) == 0
+        assert store.latest()["turn_outcome"] == "interrupted"
+        previous = store.latest_route("same-thread")
+        assert previous["id"] == initial_row["id"]
+        assert previous["turn_outcome"] == "superseded"
+        assert bool(previous["turn_interrupted"]) is (status == "interrupted")
+    elif status != "pending":
         def endpoint(route):
             return {
                 "model": route["model"], "provider": route["modelProvider"],
@@ -278,15 +294,20 @@ def test_only_admitted_quota_routes_influence_normal_continuation(
                 "status": status, "requested": endpoint(proposed), "actual": actual,
             },
         )
-    assert store.latest()["route_application_state"] == status
+    assert store.latest()["route_application_state"] == (
+        "pending" if status in {"interrupted", "other_turn"} else status
+    )
     assert (store.latest_route("same-thread")["id"] == candidate_id) is applied
     assert store.subscription_profile_affinity("same-thread") == ("fallback" if applied else None)
     assert store.provider_state_is_mixed("same-thread") is applied
+    prompt = "continue the work" if status == "interrupted" else "@azure @smart continue the work"
     continuation = invoke(
-        config, store, "@azure @smart continue the work", **active, turn_id="turn-2",
+        config, store, prompt, **active, turn_id="turn-2",
     )["hookSpecificOutput"]
     assert continuation["modelProvider"] == active["model_provider"]
     assert continuation.get("stripProviderState", False) is applied
+    receipt = json.loads(store.latest()["selection_receipt"])
+    assert ("interrupted_turn_affinity" in receipt) is (status == "interrupted")
 
 
 def test_quota_recovery_refuses_opaque_checkpoint(routing, tmp_path):
