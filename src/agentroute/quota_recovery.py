@@ -24,8 +24,11 @@ def prepare_recovery(payload, config, store, scope, agent_id):
     policy = receipt.get("quota_recovery_policy")
     if not isinstance(policy, dict):
         raise ValueError("Original routing constraints are unavailable; submit a new turn")
+    active_model = payload.get("quota_recovery_active_model", payload.get("model", ""))
+    if not isinstance(active_model, str) or not active_model:
+        raise ValueError("Active recovery model identity is unavailable")
     if (previous["model_provider"] != payload.get("model_provider")
-            or previous["model"] != split_profile_model(payload.get("model", ""))[0]):
+            or previous["model"] != split_profile_model(active_model)[0]):
         raise ValueError("Active route does not match the last routing decision")
     if not config.enabled or not config.capacity.enabled:
         raise ValueError("Automatic capacity routing is disabled")

@@ -248,3 +248,33 @@ def test_recovery_rejects_unknown_sticky_gpt_destination(routing, monkeypatch, t
         ),
     )
     assert not recover(config, store, first)["continue"]
+
+
+def test_previous_compactor_keeps_active_route_policy(routing):
+    config, store = routing
+    first = invoke(config, store, "@max @high implement the feature")
+    active = first["hookSpecificOutput"]
+    second = invoke(
+        config, store, "continue", model="gpt-previous-compactor",
+        model_provider=active["modelProvider"], account_id="account-a",
+        quota_recovery_active_model=active["model"],
+        quota_recovery=[{"model_provider": active["modelProvider"],
+                         "model": "gpt-previous-compactor", "account_id": "account-a"}],
+    )
+    assert second["continue"]
+    assert second["hookSpecificOutput"]["modelProvider"] == config.backends["azure"].codex_provider
+    assert second["hookSpecificOutput"]["reasoningEffort"] == "high"
+
+
+def test_previous_compactor_cannot_spoof_active_route(routing):
+    config, store = routing
+    first = invoke(config, store, "@max implement the feature")
+    active = first["hookSpecificOutput"]
+    second = invoke(
+        config, store, "continue", model="gpt-previous-compactor",
+        model_provider=active["modelProvider"], account_id="account-a",
+        quota_recovery_active_model="different-active-model",
+        quota_recovery=[{"model_provider": active["modelProvider"],
+                         "model": "gpt-previous-compactor", "account_id": "account-a"}],
+    )
+    assert not second["continue"]
