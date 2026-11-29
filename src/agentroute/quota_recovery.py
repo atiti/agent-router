@@ -128,8 +128,13 @@ def prepare_recovery(payload, config, store, scope, agent_id):
                 backend.enabled = False
     for name, failed_models in throttled.items():
         backend = adjusted.backends[name]
-        if tier is Tier.YOLO or policy.get("model"):
-            # An exact model selection can never admit another deployment on this backend.
+        if pinned_model := policy.get("model"):
+            # An exact selection can still run after a different compactor was throttled.
+            if split_profile_model(pinned_model)[0] in failed_models:
+                backend.enabled = False
+            continue
+        if tier is Tier.YOLO:
+            # YOLO retains its reserved deployment and never uses an ordinary tier here.
             backend.enabled = False
             continue
         target = _deployment_target(adjusted, name, tier, failed_models, policy)
