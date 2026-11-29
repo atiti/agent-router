@@ -9,8 +9,9 @@ import json
 import uuid
 
 from .capacity import backend_spend
-from .claude_profiles import split_profile_model
+from .claude_profiles import model_for_profile, split_profile_model
 from .config import model_capabilities
+from .model_selection import DirectModelError, resolve_model
 from .models import RouteContext, Tier
 from .profiles import account_hash
 from .provider_selection import candidate_capacity
@@ -26,7 +27,22 @@ def routing_invocation_id(value: object) -> str | None:
     return value if parsed.version == 4 and str(parsed) == value else None
 
 
-def _deployment_target(config, name, tier, failed_models, policy):
+def _context_rejections(payload, failed):
+    rejected = payload.get("quota_recovery_context_rejections", [])
+    if not isinstance(rejected, list) or len(failed) + len(rejected) > 8:
+        raise ValueError("Invalid quota recovery proposal count")
+    by_provider = {}
+    for route in rejected:
+        if not isinstance(route, dict) or any(
+            not isinstance(route.get(key), str) or not route[key]
+            for key in ("model_provider", "model")
+        ):
+            raise ValueError("Invalid context-rejected route")
+        by_provider.setdefault(route["model_provider"], set()).add(route["model"])
+    return by_provider
+
+
+def _deployment_target(config, name, tier, failed_models, policy, required_input):
     backend = config.backends[name]
     original = backend.tiers.get(str(tier))
     if original is None:
@@ -37,7 +53,6 @@ def _deployment_target(config, name, tier, failed_models, policy):
     # names nor billing aliases establish that two deployments are interchangeable.
     models = {target.model: target for target in backend.tiers.values()} | backend.models
     source = model_capabilities(config, name, original.model)
-    required_input = policy.get("previous_response_usage", {}).get("input_tokens", 0)
     for model in backend.rate_limit_fallbacks.get(original.model, []):
         target = models.get(model)
         if target is None or model != target.model or model in failed_models:
@@ -55,6 +70,42 @@ def _deployment_target(config, name, tier, failed_models, policy):
             continue
         return target
     return None
+
+
+def _filter_context(*, config, tier, policy, required, rejected):
+    # Filter the per-attempt copy before static or adaptive routing. Native
+    # admission knows the exact usable window and can reject a tentative fit.
+    def fits(name, profile_name=None):
+        backend = config.backends[name]
+        if pinned := policy.get("model"):
+            try:
+                target = resolve_model(config, name, pinned, profile_name)
+            except DirectModelError:
+                return False
+        else:
+            target = backend.tiers.get(str(tier))
+            if profile_name is not None:
+                target = config.capacity.profiles[profile_name].tiers.get(str(tier), target)
+        if target is None:
+            return False
+        model = target.model
+        if name == "claude" and policy.get("claude_profile"):
+            model = model_for_profile(model, policy["claude_profile"])
+        caps = model_capabilities(config, name, target.model)
+        window = target.context_window or caps.context_window
+        return model not in rejected.get(backend.codex_provider, ()) and (
+            window is None or required < window
+        )
+
+    if not required and not rejected:
+        return
+    for name, backend in config.backends.items():
+        if name == "gpt" and config.capacity.profiles:
+            profiles = {p: cfg for p, cfg in config.capacity.profiles.items() if fits(name, p)}
+            config.capacity.profiles = profiles
+            backend.enabled = backend.enabled and bool(profiles)
+        else:
+            backend.enabled = backend.enabled and fits(name)
 
 
 def prepare_recovery(payload, config, store, scope, agent_id):
@@ -100,6 +151,11 @@ def prepare_recovery(payload, config, store, scope, agent_id):
         last.get(key) != payload.get(key) for key in ("model_provider", "model", "account_id")
     ):
         raise ValueError("Quota failure does not identify the active route")
+    rejected = _context_rejections(payload, failed)
+    prior_input = policy.get("previous_response_usage", {}).get("input_tokens", 0)
+    required_input = payload.get("quota_recovery_context_tokens", prior_input)
+    if type(required_input) is not int or not 0 <= required_input < 2**64:
+        raise ValueError("Invalid quota recovery context token count")
     adjusted = config.model_copy(deep=True)
     tier = Tier.parse(policy["tier"])
     excluded = set()
@@ -143,11 +199,14 @@ def prepare_recovery(payload, config, store, scope, agent_id):
             # YOLO retains its reserved deployment and never uses an ordinary tier here.
             backend.enabled = False
             continue
-        target = _deployment_target(adjusted, name, tier, failed_models, policy)
+        unavailable = failed_models | rejected.get(backend.codex_provider, set())
+        target = _deployment_target(adjusted, name, tier, unavailable, policy, required_input)
         if target is None:
             backend.enabled = False
         else:
             backend.tiers[str(tier)] = target
+    _filter_context(config=adjusted, tier=tier, policy=policy, required=required_input,
+                    rejected=rejected)
     daily, monthly = backend_spend(store.rows_since(), adjusted)
     context = RouteContext(
         session_id=str(payload["session_id"]), latest_prompt="continue",

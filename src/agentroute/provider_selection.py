@@ -154,6 +154,9 @@ def select_provider(
     # YOLO uses subscriptions, then admitted candidates, then Azure as last resort.
     names = candidate_pool(config) if yolo else list(dict.fromkeys(policy.candidates))
     required_context = context.previous_response_usage.get("input_tokens", 0)
+    if context.quota_recovery_context_tokens is not None:
+        required_context = context.quota_recovery_context_tokens
+        receipt["quota_recovery_context_tokens"] = required_context
     flags = set(context.task_risk_flags)
     for code, flag in (
         (ReasonCode.SECURITY, "security"),
@@ -315,7 +318,7 @@ def select_provider(
             capacity_detail=state.detail,
             used_percent=state.used_percent,
             context_window=window,
-            measured_prior_input_tokens=required_context,
+            measured_prior_input_tokens=context.previous_response_usage.get("input_tokens", 0),
             prior_input_fits=bool(required_context and window and required_context <= window),
         )
     eligible = [row for row in rows if row["eligible"]]

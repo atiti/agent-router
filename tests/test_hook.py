@@ -78,6 +78,8 @@ def invoke(
     goal_id=None,
     quota_recovery=None,
     quota_recovery_supported=True,
+    quota_recovery_context_tokens=None,
+    quota_recovery_context_rejections=(),
     quota_recovery_active_model=None,
     quota_recovery_active_reasoning_effort=None,
     quota_recovery_policy_id=None,
@@ -96,6 +98,10 @@ def invoke(
                 "quota_recovery": quota_recovery,
                 **({"quota_recovery_active_model": quota_recovery_active_model}
                    if quota_recovery_active_model is not None else {}),
+                **({"quota_recovery_context_tokens": quota_recovery_context_tokens}
+                   if quota_recovery_context_tokens is not None else {}),
+                **({"quota_recovery_context_rejections": quota_recovery_context_rejections}
+                   if quota_recovery_context_rejections else {}),
                 "quota_recovery_supported": quota_recovery_supported,
                 "quota_recovery_active_reasoning_effort": quota_recovery_active_reasoning_effort,
                 "quota_recovery_policy_id": quota_recovery_policy_id,

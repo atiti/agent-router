@@ -811,6 +811,7 @@ def codex_user_prompt_submit(
         )
         if recovering:
             context.previous_response_usage = recovery_policy.get("previous_response_usage", {})
+            context.quota_recovery_context_tokens = payload.get("quota_recovery_context_tokens")
             context.coordination_role = recovery_policy.get("coordination_role")
             context.throttled_model = recovery_policy.get("preferred_throttle_model")
             context.throttle_fallback_models = recovery_policy.get(

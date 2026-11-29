@@ -506,6 +506,57 @@ def test_deployment_throttle_uses_ordered_fallback_on_same_backend(routing, pin)
     assert azure.tiers["smart"].model == current
 
 
+@pytest.mark.parametrize(("tokens", "rejected", "expected"), [
+    (90, [], "previous"), (100, [], "larger"),
+    (80, ["previous"], "larger"), (120, [], None),
+    (80, ["previous", "larger"], None),
+])
+def test_context_reproposal_preserves_azure_pin_and_order(routing, tokens, rejected, expected):
+    from agentroute.config import ModelCapabilities
+
+    config, store = routing
+    azure = config.backends["azure"]
+    azure.tiers["smart"] = ModelTarget(model="current", reasoning_effort="high", context_window=120)
+    for name, window in [("previous", 100), ("larger", 120)]:
+        azure.models[name] = ModelTarget(model=name, reasoning_effort="high", context_window=window)
+    for name in ["current", "previous", "larger"]:
+        config.capabilities.models[name] = ModelCapabilities(tool_calling="full", reasoning=True)
+    azure.rate_limit_fallbacks = {"current": ["previous", "larger"]}
+    first = invoke(config, store, "@azure @smart continue working")
+    old_id = latest_invocation(store)
+    # Old turn was larger. The native retry now knows the compacted size.
+    row = store.latest()
+    receipt = json.loads(row["selection_receipt"])
+    receipt["quota_recovery_policy"]["previous_response_usage"] = {"input_tokens": 150}
+    with store.connection() as db:
+        db.execute("UPDATE routing_decisions SET selection_receipt=? WHERE id=?",
+                   (json.dumps(receipt), row["id"]))
+    next_route = recover(
+        config, store, first, failed=[_throttled(first["hookSpecificOutput"])],
+        quota_recovery_policy_id=old_id, quota_recovery_context_tokens=tokens,
+        quota_recovery_context_rejections=[
+            {"model_provider": azure.codex_provider, "model": name} for name in rejected
+        ],
+    )
+    assert next_route["continue"] is (expected is not None)
+    if expected:
+        assert next_route["hookSpecificOutput"]["model"] == expected
+        assert next_route["hookSpecificOutput"]["modelProvider"] == azure.codex_provider
+
+
+@pytest.mark.parametrize("invalid", [
+    {"quota_recovery_context_tokens": True}, {"quota_recovery_context_tokens": -1},
+    {"quota_recovery_context_tokens": "10"}, {"quota_recovery_context_tokens": 2**64},
+    {"quota_recovery_context_rejections": ["missing identity"]},
+    {"quota_recovery_context_rejections": [{"model_provider": "openai"}]},
+    {"quota_recovery_context_rejections": [{"model_provider": "openai", "model": "x"}] * 8},
+])
+def test_invalid_recovery_context_stops(routing, invalid):
+    config, store = routing
+    first = invoke(config, store, "@smart continue a task")
+    assert not recover(config, store, first, **invalid)["continue"]
+
+
 def test_throttling_preserves_an_exact_model_pin(routing):
     config, store = routing
     backend = config.backends["azure"]
@@ -546,9 +597,15 @@ def test_quota_recovery_keeps_exact_model_when_family_mapping_changes(routing):
     assert not recover(config, store, retry, failed=[_throttled(active)])["continue"]
 
 
-@pytest.mark.parametrize("secondary_available", [True, False])
+@pytest.mark.parametrize(("secondary_available", "live_tokens", "rejected", "expected"), [
+    (True, None, [], "secondary"),
+    (False, None, [], "primary"),
+    (True, 95_000, [], "primary"),
+    (True, 80_000, ["gpt-6.2-sol"], "primary"),
+    (True, 80_000, ["gpt-6.2-sol", "gpt-6.1-sol"], "azure"),
+])
 def test_throttle_prefers_exact_model_across_eligible_gpt_profiles(
-    routing, monkeypatch, tmp_path, secondary_available,
+    routing, monkeypatch, tmp_path, secondary_available, live_tokens, rejected, expected,
 ):
     from agentroute.config import SubscriptionProfileConfig
     from agentroute.profiles import ProfileStatus, account_hash, select_turn_profile
@@ -571,7 +628,10 @@ def test_throttle_prefers_exact_model_across_eligible_gpt_profiles(
         name: SubscriptionProfileConfig(
             credential_home=str(tmp_path / name), priority=priority, tiers={"smart": target},
         )
-        for name, target, priority in [("primary", older, 0), ("secondary", active, 1)]
+        for name, target, priority in [
+            ("primary", older, 0),
+            ("secondary", active.model_copy(update={"context_window": 90_000}), 1),
+        ]
     }
     statuses = tuple(
         ProfileStatus(name, profile.credential_home, profile.priority, True, True,
@@ -583,7 +643,10 @@ def test_throttle_prefers_exact_model_across_eligible_gpt_profiles(
     monkeypatch.setattr("agentroute.hook.select_turn_profile", select_turn_profile)
     monkeypatch.setattr("agentroute.hook.reviewer_fallback_profiles", lambda *a, **kw: [])
     monkeypatch.setattr("agentroute.hook.profile_model_support", lambda *a, **kw: True)
-    monkeypatch.setattr("agentroute.profiles.probe_profiles", lambda *a, **kw: statuses)
+    monkeypatch.setattr(
+        "agentroute.profiles.probe_profiles",
+        lambda cfg, **kw: tuple(item for item in statuses if item.name in cfg.capacity.profiles),
+    )
     monkeypatch.setattr("agentroute.profiles.profile_name_for_home", lambda *a: None)
     monkeypatch.setattr(
         "agentroute.profiles.profile_model_support",
@@ -591,13 +654,21 @@ def test_throttle_prefers_exact_model_across_eligible_gpt_profiles(
     )
     monkeypatch.setenv("AZURE_OPENAI_API_KEY", "test-key")
     failed = [_throttled(first["hookSpecificOutput"])]
-    second = recover(config, store, first, failed=failed)
+    second = recover(
+        config, store, first, failed=failed, quota_recovery_context_tokens=live_tokens,
+        quota_recovery_context_rejections=[
+            {"model_provider": "openai", "model": model} for model in rejected
+        ],
+    )
     assert second["continue"], second
-    name, model = ("secondary", active.model) if secondary_available else ("primary", older.model)
     specific = second["hookSpecificOutput"]
-    assert specific["modelProvider"] == "openai"
-    assert specific["model"] == model
-    assert specific["quotaRecoveryExpectedAccountId"] == f"test-account-{name}"
+    assert specific["model"] == (active.model if expected == "secondary" else older.model)
+    if expected == "azure":
+        assert specific["modelProvider"] == azure.codex_provider
+        assert "quotaRecoveryExpectedAccountId" not in specific
+    else:
+        assert specific["modelProvider"] == "openai"
+        assert specific["quotaRecoveryExpectedAccountId"] == f"test-account-{expected}"
 
 
 @pytest.mark.parametrize("pin", ["", "@azure @model:gpt-6.2-sol "])
