@@ -233,7 +233,7 @@ def select_recovery_profile(
         or route.get("model_provider") != "openai"
         or route.get("sticky_backend") not in (None, "", "gpt")
         or route.get("capacity_blocked")
-        or route.get("route_application_state") not in ("pending", "applied")
+        or route.get("route_application_state") != "applied"
         or route.get("actual_model_provider") not in (None, "openai")
         or route.get("actual_backend") not in (None, "gpt")
     ):
@@ -242,6 +242,15 @@ def select_recovery_profile(
         r"[0-9a-f]{16}", failed_account_hash
     ):
         return None, "failed account identity is unverified"
+    try:
+        execution = json.loads(route.get("execution_receipt") or "{}")
+    except (TypeError, ValueError):
+        return None, "failed account identity is unverified"
+    if (
+        not isinstance(execution, dict)
+        or execution.get("actual_account_hash") != failed_account_hash
+    ):
+        return None, "failed turn has no applied account receipt"
     try:
         receipt = json.loads(route["selection_receipt"])
         selected = receipt["selected"]

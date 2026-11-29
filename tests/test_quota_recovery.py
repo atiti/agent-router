@@ -151,7 +151,8 @@ def routing(tmp_path):
         "selected_tier": "smart",
         "reasoning_effort": "high",
         "capacity_account_id": failed,
-        "route_application_state": "pending",
+        "route_application_state": "applied",
+        "execution_receipt": json.dumps({"actual_account_hash": failed}),
         "selection_receipt": json.dumps(
             {
                 "version": "selection-v1",

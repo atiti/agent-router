@@ -7,7 +7,6 @@ import os
 import re
 import secrets
 import time
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .config import agentroute_home
@@ -109,18 +108,18 @@ def reconcile(config, store, *, client_factory=None) -> dict:
             source = account_hash(account_id)
             if not source or subscription_state(config, limits, account_id).status != "exhausted":
                 return {"state": "source_exhaustion_unverified"}
-            loaded = set(client.request("thread/loaded/list", {})["data"])
-            since = datetime.now(timezone.utc) - timedelta(seconds=MAX_AGE)
-            for route in reversed(store.rows_since(since)):
-                thread, original = route["session_id"], route["turn_id"]
+            loaded = client.request("thread/loaded/list", {"limit": 256})["data"]
+            for thread in loaded:
+                route = store.latest_route(thread)
+                if route is None:
+                    continue
+                original = route["turn_id"]
                 if (
-                    thread not in loaded
-                    or not original
+                    not original
                     or route["route_scope"] != "root"
                     or route["backend"] != "gpt"
                     or route["capacity_account_id"] != source
                     or pending_for(thread)
-                    or store.latest_route(thread)["id"] != route["id"]
                     or not re.fullmatch(r"[0-9a-f-]{36}", original)
                 ):
                     continue

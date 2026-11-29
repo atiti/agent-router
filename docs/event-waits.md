@@ -215,3 +215,7 @@ This first version covers loaded shared-server ChatGPT threads. Sessions with
 goals, pending waits, earlier tool activity in the failed turn, unknown account
 identity, or a provider other than ChatGPT remain held. The ordinary routing
 fallback chain is separate. Recovery is off by default.
+
+**Draft prerequisite:** quota-terminal turns currently lack persisted proof of the
+applied account. Recovery holds until the exact turn has that receipt. Keep this
+feature disabled until the installed stack records and verifies that evidence.
