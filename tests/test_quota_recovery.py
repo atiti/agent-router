@@ -515,3 +515,26 @@ def test_throttling_preserves_an_exact_model_pin(routing):
     assert first["continue"]
     failed = [_throttled(first["hookSpecificOutput"])]
     assert not recover(config, store, first, failed=failed)["continue"]
+
+
+def test_previous_compactor_throttle_prefers_active_policy_model(routing):
+    config, store = routing
+    config.routing.backend_by_tier["smart"] = "azure"
+    config.backends["azure"].tiers["smart"] = ModelTarget(
+        model="gpt-6.2-sol", reasoning_effort="max", context_window=100000,
+    )
+    first = invoke(config, store, "@smart continue the work")
+    assert first["continue"]
+    active = first["hookSpecificOutput"]
+    failed = {"model_provider": active["modelProvider"], "model": "gpt-6.1-sol",
+              "cause": "rate_limit"}
+    retried = invoke(
+        config, store, "continue", model=failed["model"], model_provider=failed["model_provider"],
+        quota_recovery=[failed], quota_recovery_active_model=active["model"],
+        quota_recovery_policy_id=latest_invocation(store),
+        quota_recovery_active_reasoning_effort=active["reasoningEffort"],
+    )
+    assert retried["continue"]
+    assert retried["hookSpecificOutput"]["model"] == "gpt-6.2-sol"
+    receipt = json.loads(store.latest()["selection_receipt"])
+    assert receipt["quota_recovery_policy"]["preferred_throttle_model"] == "gpt-6.2-sol"

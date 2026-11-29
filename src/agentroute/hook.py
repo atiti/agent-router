@@ -812,10 +812,7 @@ def codex_user_prompt_submit(
         if recovering:
             context.previous_response_usage = recovery_policy.get("previous_response_usage", {})
             context.coordination_role = recovery_policy.get("coordination_role")
-            context.throttled_model = next(
-                (route["model"] for route in payload["quota_recovery"]
-                 if route.get("cause") == "rate_limit"), None,
-            )
+            context.throttled_model = recovery_policy.get("preferred_throttle_model")
         route_config = config
         recovery_policy = recovery_policy or {
             "tier": str(current_tier),
