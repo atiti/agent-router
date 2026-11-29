@@ -3,6 +3,7 @@ import copy
 import hashlib
 import io
 import json
+import re
 import threading
 import time
 import urllib.error
@@ -264,8 +265,9 @@ def test_custom_tool_becomes_string_parameter_and_is_tracked():
     assert len(tools) == 2
 
 
-def test_duplicate_tool_names_are_declared_once():
-    tools, freeform, _ = collect_tools(
+def test_repeated_declarations_are_declared_once_but_namespaces_stay_distinct():
+    grammar = {"type": "grammar", "syntax": "lark", "definition": "start: patch"}
+    tools, freeform, renames = collect_tools(
         [
             {"type": "function", "name": "shell", "parameters": {"type": "object"}},
             {"type": "function", "name": "shell", "parameters": {"type": "object"}},
@@ -273,32 +275,278 @@ def test_duplicate_tool_names_are_declared_once():
                 "type": "namespace",
                 "name": "outer",
                 "tools": [
-                    {
-                        "type": "custom",
-                        "name": "apply_patch",
-                        "description": "Edit files.",
-                        "format": {
-                            "type": "grammar",
-                            "syntax": "lark",
-                            "definition": "start: patch",
-                        },
-                    }
+                    {"type": "custom", "name": "apply_patch", "format": grammar},
+                    {"type": "custom", "name": "apply_patch", "format": grammar},
                 ],
             },
-            {
-                "type": "custom",
-                "name": "apply_patch",
-                "description": "Duplicate declaration.",
-                "format": {"type": "grammar", "syntax": "lark", "definition": "start: other"},
-            },
+            {"type": "custom", "name": "apply_patch", "format": {**grammar, "definition": "x"}},
         ]
     )
 
-    # Anthropic rejects any repeated tool name, so the first declaration wins.
-    assert [tool["name"] for tool in tools] == ["shell", "apply_patch"]
-    assert freeform == {"apply_patch"}
+    # An exact repeat is dropped, but the same bare name in another namespace is a
+    # different tool and keeps its own declaration.
+    assert [tool["name"] for tool in tools] == ["shell", "outer__apply_patch", "apply_patch"]
+    assert freeform == {"outer__apply_patch", "apply_patch"}
+    assert renames == {"outer__apply_patch": "apply_patch"}
     assert "start: patch" in tools[1]["description"]
+    assert tools[2]["description"].endswith("\nx")
 
+
+def _function(name, description=""):
+    return {
+        "type": "function",
+        "name": name,
+        "description": description,
+        "parameters": {"type": "object", "properties": {}},
+    }
+
+
+def _emit_call(tools, anthropic_name, call_id, arguments="{}"):
+    stream = ResponsesStream("resp_ns", "claude-sonnet-5", request_body={"tools": tools})
+    events = stream.feed(
+        "content_block_start",
+        {"index": 0, "content_block": {"type": "tool_use", "id": call_id, "name": anthropic_name}},
+    )
+    events += stream.feed(
+        "content_block_delta",
+        {"index": 0, "delta": {"type": "input_json_delta", "partial_json": arguments}},
+    )
+    events += stream.feed("content_block_stop", {"index": 0})
+    for event in events:
+        data = json.loads(event.decode().split("data: ", 1)[1])
+        if data["type"] == "response.output_item.done":
+            return data["item"]
+    raise AssertionError("no completed tool item")
+
+
+def test_namespaced_tools_round_trip_through_declaration_stream_and_history():
+    tools = [
+        {"type": "namespace", "name": "alpha", "tools": [_function("spawn_agent", "alpha")]},
+        {"type": "namespace", "name": "beta", "tools": [_function("spawn_agent", "beta")]},
+        _function("spawn_agent", "default"),
+    ]
+    declared, _, _ = collect_tools(tools)
+    by_description = {tool["description"]: tool["name"] for tool in declared}
+    # The default tool keeps its bare name, so existing history stays valid.
+    assert by_description["default"] == "spawn_agent"
+    assert len(set(by_description.values())) == 3
+
+    calls = {
+        description: _emit_call(tools, name, f"toolu_{description}")
+        for description, name in by_description.items()
+    }
+    # Every call returns to Codex under the namespace and name it was declared with.
+    assert {(call["name"], call.get("namespace")) for call in calls.values()} == {
+        ("spawn_agent", "alpha"),
+        ("spawn_agent", "beta"),
+        ("spawn_agent", None),
+    }
+    assert "namespace" not in calls["default"]
+
+    body = {
+        "model": "claude-sonnet-5",
+        "tools": tools,
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "go"}]},
+            *calls.values(),
+            *[
+                {
+                    "type": "function_call_output",
+                    "call_id": call["call_id"],
+                    "output": call["call_id"],
+                }
+                for call in calls.values()
+            ],
+        ],
+    }
+    original = copy.deepcopy(body)
+    payload, _, _ = translate_request(body)
+    assert body == original
+
+    replayed = {
+        block["id"]: block["name"]
+        for message in payload["messages"]
+        for block in message["content"]
+        if isinstance(block, dict) and block.get("type") == "tool_use"
+    }
+    assert replayed == {
+        f"toolu_{description}": name for description, name in by_description.items()
+    }
+    results = {
+        block["tool_use_id"]: block["content"]
+        for message in payload["messages"]
+        for block in message["content"]
+        if isinstance(block, dict) and block.get("type") == "tool_result"
+    }
+    assert results == {call["call_id"]: call["call_id"] for call in calls.values()}
+
+
+def test_single_namespaced_tool_returns_with_namespace_without_guessing_legacy_identity():
+    tools = [
+        {
+            "type": "namespace",
+            "name": "agentroute_collaboration",
+            "tools": [_function("spawn_agent")],
+        }
+    ]
+    declared, _, renames = collect_tools(tools)
+
+    assert [tool["name"] for tool in declared] == ["agentroute_collaboration__spawn_agent"]
+    assert renames == {"agentroute_collaboration__spawn_agent": "spawn_agent"}
+    call = _emit_call(tools, declared[0]["name"], "toolu_1")
+    assert call["namespace"] == "agentroute_collaboration"
+    # Missing history identity is not guessed from current declarations. It stays
+    # distinct until the native caller repairs it from its original evidence.
+    legacy = {
+        "type": "function_call",
+        "call_id": "toolu_0",
+        "name": "spawn_agent",
+        "arguments": "{}",
+    }
+    payload, _, _ = translate_request(
+        {"model": "claude-sonnet-5", "tools": tools, "input": [legacy]}
+    )
+    assert payload["messages"][0]["content"][0]["name"] == "spawn_agent"
+
+
+def test_namespaced_freeform_tool_returns_a_namespaced_custom_call():
+    grammar = {"type": "grammar", "syntax": "lark", "definition": "start: patch"}
+    tools = [
+        {
+            "type": "namespace",
+            "name": "edit",
+            "tools": [{"type": "custom", "name": "apply_patch", "format": grammar}],
+        },
+        {"type": "custom", "name": "apply_patch", "format": grammar},
+    ]
+    declared, freeform, _ = collect_tools(tools)
+    qualified = next(tool["name"] for tool in declared if tool["name"] != "apply_patch")
+    stream = ResponsesStream("resp_c", "claude-sonnet-5", freeform, request_body={"tools": tools})
+    events = stream.feed(
+        "content_block_start",
+        {"index": 0, "content_block": {"type": "tool_use", "id": "toolu_c", "name": qualified}},
+    )
+    events += stream.feed(
+        "content_block_delta",
+        {
+            "index": 0,
+            "delta": {
+                "type": "input_json_delta",
+                "partial_json": json.dumps({"input": "patch"}),
+            },
+        },
+    )
+    events += stream.feed("content_block_stop", {"index": 0})
+    item = json.loads(events[1].decode().split("data: ", 1)[1])["item"]
+    assert (item["type"], item["name"], item["namespace"], item["input"]) == (
+        "custom_tool_call",
+        "apply_patch",
+        "edit",
+        "patch",
+    )
+
+
+def test_long_namespaced_names_stay_valid_unique_and_stable():
+    namespace = "n" * 70
+    tools = [
+        {"type": "namespace", "name": namespace + "a", "tools": [_function("t" * 40)]},
+        {"type": "namespace", "name": namespace + "b", "tools": [_function("t" * 40)]},
+        _function("t" * 40),
+    ]
+    first, _, _ = collect_tools(tools)
+    second, _, _ = collect_tools(tools)
+
+    names = [tool["name"] for tool in first]
+    assert names == [tool["name"] for tool in second]
+    assert len(set(names)) == 3
+    assert all(re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", name) for name in names)
+
+
+def test_forced_tool_choice_resolves_the_namespaced_tool():
+    tools = [
+        {"type": "namespace", "name": "alpha", "tools": [_function("run", "alpha")]},
+        _function("run", "default"),
+    ]
+    body = {
+        "model": "claude-sonnet-5",
+        "tools": tools,
+        "input": [],
+        "tool_choice": {"type": "function", "name": "run", "namespace": "alpha"},
+    }
+    payload, _, _ = translate_request(body)
+
+    assert [tool["description"] for tool in payload["tools"]] == ["alpha"]
+    assert payload["tool_choice"]["name"] == payload["tools"][0]["name"] != "run"
+
+
+def test_undeclared_namespaced_history_call_does_not_alias_a_declared_tool():
+    tools = [_function("run", "default")]
+    call = {
+        "type": "function_call",
+        "call_id": "toolu_x",
+        "name": "run",
+        "namespace": "gone",
+        "arguments": "{}",
+    }
+    payload, _, _ = translate_request(
+        {"model": "claude-sonnet-5", "tools": tools, "input": [call]}
+    )
+
+    assert payload["messages"][0]["content"][0]["name"] != "run"
+
+
+
+@pytest.mark.parametrize("namespace", [None, "", "functions"])
+def test_default_namespace_history_does_not_alias_collaboration(namespace):
+    tools = [
+        {"type": "namespace", "name": "agentroute_collaboration", "tools": [_function("run")]},
+        {"type": "namespace", "name": "functions", "tools": [_function("run")]},
+    ]
+    call = {"type": "function_call", "name": "run", "namespace": namespace,
+            "call_id": "legacy", "arguments": "{}"}
+    payload, _, _ = translate_request({"tools": tools, "input": [call]})
+    assert payload["messages"][0]["content"][0]["name"] == "run"
+    emitted = _emit_call(tools, "run", "new")
+    assert emitted["namespace"] == "functions"
+
+
+def test_removed_historical_tools_never_alias_current_or_each_other():
+    calls = [
+        {"type": "function_call", "name": "run", "namespace": ns,
+         "call_id": ns, "arguments": "{}"}
+        for ns in ("gone", "other")
+    ]
+    tools = [_function("run"), _function("gone__run")]
+    body = {"tools": tools, "input": calls}
+    original = copy.deepcopy(body)
+    payload, _, _ = translate_request(body)
+    names = [part["name"] for msg in payload["messages"] for part in msg["content"]
+             if part.get("type") == "tool_use"]
+    assert len(set(names)) == 2
+    assert set(names).isdisjoint(tool["name"] for tool in payload["tools"])
+    assert body == original
+    without_tools, _, _ = translate_request({"input": calls})
+    assert len({part["name"] for msg in without_tools["messages"] for part in msg["content"]
+                if part.get("type") == "tool_use"}) == 2
+
+
+@pytest.mark.parametrize("choice", [
+    {"type": "function", "namespace": "gone", "name": "run"},
+    {"type": "custom", "name": "run"},
+])
+def test_forced_tool_choice_rejects_undeclared_identity_or_wrong_kind(choice):
+    with pytest.raises(ValueError, match="not in the available tool list"):
+        translate_request({"tools": [_function("run"), _function("gone__run")],
+                           "input": [], "tool_choice": choice})
+
+
+def test_catalog_allocation_is_independent_of_declaration_order():
+    from agentroute.claude_bridge import collect_tool_catalog
+    tools = [
+        {"type": "namespace", "name": ns, "tools": [_function("run")]}
+        for ns in ("beta", "alpha", "functions")
+    ]
+    assert collect_tool_catalog(tools).names == collect_tool_catalog(list(reversed(tools))).names
 
 def test_tool_choice_maps_to_anthropic_modes():
     base = {
@@ -2223,3 +2471,42 @@ def test_http_bridge_cache_settings_apply_without_restart(bridge_server):
     # End-of-stream records are written before the terminating HTTP chunk.
     group = cache_usage_report()["groups"][0]
     assert (group["profile"], group["requests"], group["measured_requests"]) == ("api-key", 3, 3)
+
+
+def test_bare_tool_choice_resolves_a_unique_namespaced_tool():
+    tools = [{"type": "namespace", "name": "alpha", "tools": [_function("run", "alpha")]}]
+    payload, _, _ = translate_request(
+        {"model": "claude-sonnet-5", "tools": tools, "input": [],
+             "tool_choice": {"type": "function", "name": "run"}}
+    )
+    assert payload["tool_choice"]["name"] == payload["tools"][0]["name"] == "alpha__run"
+
+
+def test_bare_tool_choice_rejects_an_ambiguous_namespaced_name():
+    tools = [
+        {"type": "namespace", "name": ns, "tools": [_function("run")]} for ns in ("alpha", "beta")
+    ]
+    with pytest.raises(ValueError, match="not in the available tool list"):
+        translate_request(
+            {"model": "claude-sonnet-5", "tools": tools, "input": [],
+             "tool_choice": {"type": "function", "name": "run"}}
+        )
+
+
+def test_exact_tool_name_is_not_displaced_by_a_sanitized_look_alike():
+    from agentroute.claude_bridge import collect_tool_catalog
+
+    catalog = collect_tool_catalog([_function("foo.bar"), _function("foo_bar")])
+    assert catalog.names[(None, "foo_bar")] == "foo_bar"
+    assert catalog.names[(None, "foo.bar")] != "foo_bar"
+
+
+def test_history_only_identity_never_renames_a_declared_tool():
+    from agentroute.claude_bridge import collect_tool_catalog
+
+    tools = [{"type": "namespace", "name": "alpha", "tools": [_function("run")]}]
+    history = [{"type": "function_call", "name": "alpha__run", "call_id": "c", "arguments": "{}"}]
+    without = collect_tool_catalog(tools)
+    with_history = collect_tool_catalog(tools, history)
+    assert with_history.tools == without.tools
+    assert with_history.names[(None, "alpha__run")] != "alpha__run"
