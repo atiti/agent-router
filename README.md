@@ -868,6 +868,10 @@ hook runs again. The original tier and explicit provider/model/account constrain
 binding, failed routes are excluded, and unknown destination capacity fails closed. Recovery
 runs after tools settle and retains their recorded outputs; it never resubmits the user's
 prompt. Cancellation still stops the turn, and at most eight route changes are attempted.
+After normal retries, a confirmed deployment rate limit can also trigger recovery. On Azure,
+`backends.azure.rate_limit_fallbacks` maps a deployment ID to an ordered list of alternatives
+already declared in `models` or `tiers`. Exact model pins continue to bind. For example,
+`rate_limit_fallbacks: {primary: [previous, secondary]}` tries the declared deployments in order.
 Opaque checkpoints, missing original routing policy, or no eligible alternative stop recovery.
 Older native runtimes keep next-turn fallback behavior. The hook advertises the optional
 `recoverOnQuota` capability only while capacity routing is enabled; rollback disables capacity

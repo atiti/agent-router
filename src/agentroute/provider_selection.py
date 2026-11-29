@@ -337,6 +337,11 @@ def select_provider(
             capacity_probes="local_snapshots_and_existing_GPT_account_failover",
         )
         return selected_yolo, receipt
+    if context.throttled_model:
+        same_model = [row for row in eligible if row["model"] == context.throttled_model]
+        if same_model:
+            eligible = same_model
+            receipt["preferred_recovery_model"] = context.throttled_model
     subscriptions = [row for row in eligible if row["billing_class"] == "subscription"]
     ranked = subscriptions if policy.prefer_subscriptions and subscriptions else eligible
     receipt["selection_pool"] = (

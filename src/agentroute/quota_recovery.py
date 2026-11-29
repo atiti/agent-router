@@ -10,6 +10,7 @@ import uuid
 
 from .capacity import backend_spend
 from .claude_profiles import split_profile_model
+from .config import model_capabilities
 from .models import RouteContext, Tier
 from .profiles import account_hash
 from .provider_selection import candidate_capacity
@@ -23,6 +24,37 @@ def routing_invocation_id(value: object) -> str | None:
     except ValueError:
         return None
     return value if parsed.version == 4 and str(parsed) == value else None
+
+
+def _deployment_target(config, name, tier, failed_models, policy):
+    backend = config.backends[name]
+    original = backend.tiers.get(str(tier))
+    if original is None:
+        return None
+    if original.model not in failed_models:
+        return original
+    # The operator orders alternatives of comparable capability. Neither model
+    # names nor billing aliases establish that two deployments are interchangeable.
+    models = {target.model: target for target in backend.tiers.values()} | backend.models
+    source = model_capabilities(config, name, original.model)
+    required_input = policy.get("previous_response_usage", {}).get("input_tokens", 0)
+    for model in backend.rate_limit_fallbacks.get(original.model, []):
+        target = models.get(model)
+        if target is None or model != target.model or model in failed_models:
+            continue
+        caps = model_capabilities(config, name, model)
+        window = target.context_window or caps.context_window
+        if not window or required_input >= window:
+            continue
+        if (caps.tool_calling not in {"full", source.tool_calling}
+                or caps.tool_calling in {"unknown", "none"}):
+            continue
+        if source.vision and caps.vision is not True:
+            continue
+        if policy.get("effort") and caps.reasoning is not True:
+            continue
+        return target
+    return None
 
 
 def prepare_recovery(payload, config, store, scope, agent_id):
@@ -69,19 +101,39 @@ def prepare_recovery(payload, config, store, scope, agent_id):
     ):
         raise ValueError("Quota failure does not identify the active route")
     adjusted = config.model_copy(deep=True)
+    tier = Tier.parse(policy["tier"])
     excluded = set()
+    throttled = {}
     for route in failed:
         if not isinstance(route, dict) or not route.get("model_provider"):
             raise ValueError("Quota failure has no provider identity")
+        cause = route.get("cause", "quota")
+        if cause not in ("quota", "rate_limit"):
+            raise ValueError("Unrecognized recovery cause")
         for name, backend in adjusted.backends.items():
             if backend.codex_provider != route["model_provider"]:
                 continue
-            if name == "gpt" and route.get("account_id"):
+            if cause == "rate_limit" and name == "azure":
+                if not isinstance(route.get("model"), str) or not route["model"]:
+                    raise ValueError("Rate-limited deployment has no model identity")
+                throttled.setdefault(name, set()).add(route["model"])
+            elif name == "gpt" and route.get("account_id"):
                 excluded.add(str(route["account_id"]))
             else:
                 # Bridges own their internal account failover. A terminal quota failure
                 # exhausts that bridge route; native code never guesses its account owner.
                 backend.enabled = False
+    for name, failed_models in throttled.items():
+        backend = adjusted.backends[name]
+        if tier is Tier.YOLO or policy.get("model"):
+            # An exact model selection can never admit another deployment on this backend.
+            backend.enabled = False
+            continue
+        target = _deployment_target(adjusted, name, tier, failed_models, policy)
+        if target is None:
+            backend.enabled = False
+        else:
+            backend.tiers[str(tier)] = target
     daily, monthly = backend_spend(store.rows_since(), adjusted)
     context = RouteContext(
         session_id=str(payload["session_id"]), latest_prompt="continue",
@@ -97,14 +149,11 @@ def prepare_recovery(payload, config, store, scope, agent_id):
             "healthy", "warning",
         }:
             backend.enabled = False
-    tier = Tier.parse(policy["tier"])
     tags = [f"@{tier}"]
     if policy.get("backend"):
         tags.append(f"@{policy['backend']}")
     if policy.get("model"):
         tags.append(f"@model:{policy['model']}")
-    if policy.get("effort"):
-        tags.append(f"@{policy['effort']}")
     if policy.get("claude_profile"):
         tags.insert(0, f"@claude:{policy['claude_profile']}")
     return adjusted, " ".join(tags) + " continue", frozenset(excluded), policy, previous, receipt

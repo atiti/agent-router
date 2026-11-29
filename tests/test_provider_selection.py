@@ -347,3 +347,16 @@ def test_adaptive_capacity_revalidation_honors_admitted_fallback_chain(
     assert set(checked) <= set(allowed)
     if expected:
         assert d.capacity_status == "fallback"
+
+
+def test_throttle_prefers_same_model_among_available_adaptive_candidates(setup_policy):
+    config, states = setup_policy
+    config.routing.provider_selection.candidates = ["gpt", "azure"]
+    config.backends["azure"].tiers["smart"].model = "original-deployment"
+    config.backends["gpt"].tiers["smart"].model = "other-deployment"
+    assert pick(config)[0] == "gpt"
+    selected, receipt = pick(config, throttled_model="original-deployment")
+    assert selected == "azure"
+    assert receipt["preferred_recovery_model"] == "original-deployment"
+    states["azure"] = CapacityState("azure", "exhausted", "exhausted")
+    assert pick(config, throttled_model="original-deployment")[0] == "gpt"

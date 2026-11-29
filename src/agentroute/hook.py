@@ -510,6 +510,10 @@ def codex_user_prompt_submit(
             claude_profile,
             routed_prompt,
         ) = model_route_overrides(prompt, config.backends)
+        if recovering:
+            # The wire carries the accepted effort as data. In particular, "max"
+            # is a valid effort but @max in a prompt selects the MAX tier.
+            reasoning_effort_override = recovery_policy.get("effort")
         # Retain a routing prompt without the account selector, as before.
         prompt_without_profile = prompt
         if claude_profile is not None:
@@ -808,6 +812,9 @@ def codex_user_prompt_submit(
         if recovering:
             context.previous_response_usage = recovery_policy.get("previous_response_usage", {})
             context.coordination_role = recovery_policy.get("coordination_role")
+            first_failure = payload["quota_recovery"][0]
+            if first_failure.get("cause") == "rate_limit":
+                context.throttled_model = first_failure["model"]
         route_config = config
         recovery_policy = recovery_policy or {
             "tier": str(current_tier),

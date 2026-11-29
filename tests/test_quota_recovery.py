@@ -458,3 +458,57 @@ def test_native_ownerless_compaction_preserves_claude_route_policy(routing, pinn
         assert specific["reasoningEffort"] == "high"
         assert specific["requireAppliedRoute"]
         assert specific["stripProviderState"]
+
+
+def _throttled(route):
+    return {
+        "model_provider": route["modelProvider"], "model": route["model"],
+        "account_id": "account-a", "cause": "rate_limit",
+    }
+
+
+@pytest.mark.parametrize("pin", ["@azure ", ""])
+def test_deployment_throttle_uses_ordered_fallback_on_same_backend(routing, pin):
+    from agentroute.config import ModelCapabilities
+
+    config, store = routing
+    config.routing.backend_by_tier["smart"] = "azure"
+    azure = config.backends["azure"]
+    azure.tiers["smart"] = ModelTarget(
+        model="current-sol", reasoning_effort="max", context_window=100000,
+    )
+    azure.models = {
+        model: ModelTarget(model=model, reasoning_effort="high", context_window=100000)
+        for model in ["previous-sol", "alternative"]
+    }
+    for model in ["current-sol", *azure.models]:
+        config.capabilities.models[model] = ModelCapabilities(
+            tool_calling="full", reasoning=True, vision=True, context_window=100000,
+        )
+    azure.rate_limit_fallbacks = {"current-sol": ["missing", "previous-sol", "alternative"]}
+    first = invoke(config, store, pin + "@smart implement a parser")
+    assert first["continue"]
+    failed = []
+    for expected in ["previous-sol", "alternative"]:
+        route = first["hookSpecificOutput"]
+        failed.append(_throttled(route))
+        first = recover(config, store, first, failed=failed)
+        assert first["continue"], first
+        assert first["hookSpecificOutput"]["model"] == expected
+        assert first["hookSpecificOutput"]["reasoningEffort"] == "max"
+        assert first["hookSpecificOutput"]["modelProvider"] == azure.codex_provider
+    route = first["hookSpecificOutput"]
+    failed.append(_throttled(route))
+    assert not recover(config, store, first, failed=failed)["continue"]
+    assert azure.tiers["smart"].model == "current-sol"
+
+
+def test_throttling_preserves_an_exact_model_pin(routing):
+    config, store = routing
+    backend = config.backends["azure"]
+    model = backend.tiers["smart"].model
+    backend.rate_limit_fallbacks = {model: [backend.tiers["max"].model]}
+    first = invoke(config, store, f"@azure @model:{model} implement a parser")
+    assert first["continue"]
+    failed = [_throttled(first["hookSpecificOutput"])]
+    assert not recover(config, store, first, failed=failed)["continue"]

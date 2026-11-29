@@ -146,6 +146,7 @@ class RouteContext(BaseModel):
     previous_capacity_status: str | None = None
     previous_capacity_backend: str | None = None
     quota_recovery_policy: dict[str, object] | None = None
+    throttled_model: str | None = None
 
 
 class RouteDecision(BaseModel):
