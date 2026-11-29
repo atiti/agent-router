@@ -2,6 +2,8 @@
 
 - What changes?
 - Why is this the smallest safe solution?
+- Does it require a native Codex change? If so, link the approved issue and explain why it cannot
+  live in AgentRoute ([native change policy](https://github.com/atiti/agent-router/blob/main/docs/codex-fork.md#native-change-policy)).
 
 ## Validation
 
