@@ -376,3 +376,17 @@ no such block.
 | Anthropic says a `tool_use` lacks a `tool_result` immediately after | upgrade AgentRoute to 0.5.59 or later and restart the bridge with `agentroute bridge install`; the bridge repairs interrupted calls and moves results before text in replayed history |
 | Anthropic returns 429 | the bridge reports the Claude limit and reset when Anthropic supplies them; check `agentroute bridge usage` for the current window |
 | Anthropic returns 403 | check the Claude Code login with `claude`; subscription credentials are outside Anthropic's terms for third-party clients |
+
+## Tool identity across provider switches
+
+The bridge maps each Responses `(namespace, name)` identity to a unique Anthropic tool name.
+The built-in `functions` namespace and an omitted namespace identify the same default tools.
+Other namespaces use qualified names; deterministic digest suffixes prevent sanitized or long names
+from colliding. Historical calls reserve their identities even when their tools are no longer
+available, and explicit tool choices must match an available declaration and its function/custom kind.
+
+Streamed Responses calls restore the declaration's original namespace and name. Translation does
+not mutate the submitted history or change result call IDs. This prevents new Claude calls from
+losing their namespaces before a switch to a strict Responses provider. It does not rewrite saved
+calls produced by older bridge versions or infer a missing historical namespace from today's tool
+list; recovery of those calls belongs to the native history owner.

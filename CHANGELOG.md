@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Preserve Responses tool namespaces across Claude declarations, streamed calls and history. Keep
+  colliding and removed historical tools distinct, normalize the built-in default namespace, and
+  reject explicit tool choices that do not name a declared tool of the requested kind. This prevents
+  new namespace loss; already affected saved histories still need native recovery.
+
 ## 0.5.92 — 2026-11-29
 
 - Pin the Codex runtime that respects provider image limits (v74). Screenshot-heavy threads no longer
