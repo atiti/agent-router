@@ -406,6 +406,7 @@ def select_turn_profile(
     tier: Tier | None = None,
     requested_model: str | None = None,
     excluded_account_ids: frozenset[str] = frozenset(),
+    recovery_model_order: tuple[str, ...] = (),
 ) -> TurnProfileSelection | None:
     """Select an authenticated profile without switching on unknown telemetry.
 
@@ -440,6 +441,37 @@ def select_turn_profile(
     )
     configured = config.capacity.active_profile
     configured_profile = profiles.get(configured) if configured else None
+    if (recovery_model_order and config.capacity.enabled and config.capacity.auto_select_profile
+            and tier is not None and tier is not Tier.YOLO and not requested_model):
+        try:
+            fallback = config.backends["gpt"].target(tier)
+        except TierUnavailableError:
+            return None
+        current_name = sticky_profile or matched_name or configured
+        statuses = probe_profiles(config, codex_binary=codex_binary)
+        current = next((item for item in statuses if item.name == current_name), None)
+        order = {model: index for index, model in enumerate(dict.fromkeys(recovery_model_order))}
+        candidates = sorted(statuses, key=lambda item: (
+            order.get(profiles[item.name].target(tier, fallback).model, len(order)),
+            item.name != current_name,
+            item.name != configured,
+            item.priority,
+            item.name,
+        ))
+        selected = next((
+            item for item in candidates
+            if item.enabled and item.authenticated
+            and item.capacity.status in {"healthy", "warning"}
+            and item.capacity.account_id
+            and item.account_hash == account_hash(item.capacity.account_id)
+            and item.account_hash not in excluded_hashes and compatible(item.name, destination=True)
+        ), None)
+        if selected is None:
+            return TurnProfileSelection(current_name, current, None, False, "unavailable", False)
+        return TurnProfileSelection(
+            current_name, current, selected, selected.name != current_name,
+            "quota_recovery", selected.account_hash != current_hash,
+        )
     if sticky_profile is None and configured_profile is not None and configured != matched_name:
         selected = probe_profile(
             configured,

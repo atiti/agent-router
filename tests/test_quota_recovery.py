@@ -546,6 +546,60 @@ def test_quota_recovery_keeps_exact_model_when_family_mapping_changes(routing):
     assert not recover(config, store, retry, failed=[_throttled(active)])["continue"]
 
 
+@pytest.mark.parametrize("secondary_available", [True, False])
+def test_throttle_prefers_exact_model_across_eligible_gpt_profiles(
+    routing, monkeypatch, tmp_path, secondary_available,
+):
+    from agentroute.config import SubscriptionProfileConfig
+    from agentroute.profiles import ProfileStatus, account_hash, select_turn_profile
+
+    config, store = routing
+    config.routing.backend_by_tier["smart"] = "azure"
+    azure = config.backends["azure"]
+    azure.fallback_backend = "gpt"
+    active = ModelTarget(model="gpt-6.2-sol", reasoning_effort="high", context_window=100000)
+    older = ModelTarget(model="gpt-6.1-sol", reasoning_effort="high", context_window=100000)
+    azure.tiers["smart"] = active
+    azure.models = {older.model: older}
+    azure.rate_limit_fallbacks = {active.model: [older.model]}
+    first = invoke(config, store, "@smart continue the work")
+    assert first["continue"]
+    config.routing.provider_selection.mode = "adaptive"
+    config.routing.provider_selection.candidates = ["gpt", "azure"]
+    config.capacity.active_profile = "primary"
+    config.capacity.profiles = {
+        name: SubscriptionProfileConfig(
+            credential_home=str(tmp_path / name), priority=priority, tiers={"smart": target},
+        )
+        for name, target, priority in [("primary", older, 0), ("secondary", active, 1)]
+    }
+    statuses = tuple(
+        ProfileStatus(name, profile.credential_home, profile.priority, True, True,
+                      account_hash(f"test-account-{name}"), CapacityState(
+                          "gpt", "healthy", "test capacity", account_id=f"test-account-{name}",
+                      ))
+        for name, profile in config.capacity.profiles.items()
+    )
+    monkeypatch.setattr("agentroute.hook.select_turn_profile", select_turn_profile)
+    monkeypatch.setattr("agentroute.hook.reviewer_fallback_profiles", lambda *a, **kw: [])
+    monkeypatch.setattr("agentroute.hook.profile_model_support", lambda *a, **kw: True)
+    monkeypatch.setattr("agentroute.profiles.probe_profiles", lambda *a, **kw: statuses)
+    monkeypatch.setattr("agentroute.profiles.profile_name_for_home", lambda *a: None)
+    monkeypatch.setattr(
+        "agentroute.profiles.profile_model_support",
+        lambda _config, name, *_: name == "primary" or secondary_available,
+    )
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "test-key")
+    failed = [_throttled(first["hookSpecificOutput"])]
+    second = recover(config, store, first, failed=failed)
+    assert second["continue"], second
+    name, model = ("secondary", active.model) if secondary_available else ("primary", older.model)
+    specific = second["hookSpecificOutput"]
+    assert specific["modelProvider"] == "openai"
+    assert specific["model"] == model
+    assert specific["quotaRecoveryExpectedAccountId"] == f"test-account-{name}"
+
+
 @pytest.mark.parametrize("pin", ["", "@azure @model:gpt-6.2-sol "])
 def test_previous_compactor_throttle_prefers_active_policy_model(routing, pin):
     config, store = routing

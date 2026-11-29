@@ -850,6 +850,10 @@ def codex_user_prompt_submit(
                 route_config = config.model_copy(deep=True)
                 route_config.capacity.active_profile = explicit_profile_selection.selected.name
         adaptive_profiles = {}
+        recovery_model_order = (
+            (context.throttled_model, *context.throttle_fallback_models)
+            if recovering and context.throttled_model else ()
+        )
 
         def adaptive_gpt_profile(tier):
             if explicit_profile_selection is not None:
@@ -859,6 +863,7 @@ def codex_user_prompt_submit(
                     config, current_subscription, current_account_id=current_account_id,
                     sticky_profile=sticky_profile, tier=tier, requested_model=requested_model,
                     excluded_account_ids=excluded_account_ids,
+                    recovery_model_order=recovery_model_order,
                 )
             return adaptive_profiles[tier]
 
@@ -866,17 +871,7 @@ def codex_user_prompt_submit(
             route_config, gpt_profile_selector=adaptive_gpt_profile,
         ).route(context)
         profile_selection = (
-            explicit_profile_selection
-            or adaptive_profiles.get(decision.tier)
-            or select_turn_profile(
-                config,
-                current_subscription,
-                current_account_id=current_account_id,
-                sticky_profile=sticky_profile,
-                tier=decision.tier,
-                requested_model=requested_model,
-                excluded_account_ids=excluded_account_ids,
-            )
+            adaptive_gpt_profile(decision.tier)
             if decision.capacity_requested_backend == "gpt"
             and decision.capacity_trigger != "provider_selection"
             and (not adaptive_provider or decision.backend == "gpt")
