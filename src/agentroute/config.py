@@ -315,6 +315,7 @@ class CapacityConfig(BaseModel):
     default_fallback_backend: str | None = None
     active_profile: str | None = None
     auto_select_profile: bool = True
+    auto_continue_on_exhaustion: bool = False
     profiles: dict[str, SubscriptionProfileConfig] = Field(default_factory=dict)
 
 

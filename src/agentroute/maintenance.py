@@ -288,6 +288,13 @@ def run_once(apply: bool = False) -> dict:
             "running": waits.daemon_running(),
         }
         if apply:
+            from .audit import AuditStore
+            from .config import load_config
+            from .quota_continuation import reconcile
+
+            config = load_config()
+            if config.capacity.auto_continue_on_exhaustion:
+                report["quota_continuation"] = reconcile(config, AuditStore())
             try:
                 report["waits"]["archived"] = waits.prune()["archived"]
             except (OSError, ValueError) as error:

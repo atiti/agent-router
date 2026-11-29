@@ -450,6 +450,13 @@ def codex_user_prompt_submit(
             )
         )
         config = config or load_config()
+        from .quota_continuation import hook_route
+
+        quota_route = hook_route(prompt, payload, config)
+        if quota_route is not None:
+            json.dump(quota_route, sink)
+            sink.write("\n")
+            return 0
         current_model, current_claude_profile = split_profile_model(str(payload.get("model", "")))
         store = store or AuditStore()
         session_id = str(payload["session_id"])

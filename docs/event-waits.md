@@ -199,3 +199,19 @@ A turn ending does not complete the goal. Completion requires the bound owner's 
 completion, evidence, resolved operations and all delivery gates; the native independent reviewer
 also checks the goal. If that check cannot be established, automatic continuation is held until a
 fresh event or user input resolves the blocker. Existing paused or limited goals are preserved.
+
+
+## Opt-in ChatGPT account exhaustion recovery
+
+Enable `capacity.auto_continue_on_exhaustion` in AgentRoute and
+`features.agentroute_quota_continuation` on a compatible shared Codex server.
+The background maintenance pass considers recent exact account exhaustion
+receipts. It keeps the original model and effort, checks live exhaustion, and
+verifies the replacement is a distinct account offering that model. It queues
+one separate continuation only while the failed turn is still current. An
+uncertain admission leaves a durable intent and receives no automatic retry.
+
+This first version covers loaded shared-server ChatGPT threads. Sessions with
+goals, pending waits, earlier tool activity in the failed turn, unknown account
+identity, or a provider other than ChatGPT remain held. The ordinary routing
+fallback chain is separate. Recovery is off by default.
