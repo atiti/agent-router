@@ -517,6 +517,35 @@ def test_throttling_preserves_an_exact_model_pin(routing):
     assert not recover(config, store, first, failed=failed)["continue"]
 
 
+def test_quota_recovery_keeps_exact_model_when_family_mapping_changes(routing):
+    config, store = routing
+    azure = config.backends["azure"]
+    original = ModelTarget(model="gpt-6.2-sol", reasoning_effort="max", context_window=100000)
+    azure.tiers["smart"] = original
+    first = invoke(config, store, "@azure @sol @smart continue the work")
+    assert first["continue"]
+    initial = json.loads(store.latest()["selection_receipt"])
+    assert initial["explicit_model"]["requested"] == "sol"
+    assert initial["quota_recovery_policy"]["model"] == "gpt-6.2-sol"
+    azure.models[original.model] = original
+    azure.tiers["smart"] = ModelTarget(
+        model="gpt-6.1-sol", reasoning_effort="high", context_window=100000,
+    )
+    active = first["hookSpecificOutput"]
+    failed = {"model_provider": active["modelProvider"], "model": "gpt-5.5",
+              "cause": "rate_limit"}
+    retry = invoke(
+        config, store, "continue", model=failed["model"], model_provider=failed["model_provider"],
+        quota_recovery=[failed], quota_recovery_active_model=active["model"],
+        quota_recovery_policy_id=latest_invocation(store),
+        quota_recovery_active_reasoning_effort=active["reasoningEffort"],
+    )
+    assert retry["continue"]
+    assert retry["hookSpecificOutput"]["model"] == original.model
+    assert retry["hookSpecificOutput"]["reasoningEffort"] == "max"
+    assert not recover(config, store, retry, failed=[_throttled(active)])["continue"]
+
+
 @pytest.mark.parametrize("pin", ["", "@azure @model:gpt-6.2-sol "])
 def test_previous_compactor_throttle_prefers_active_policy_model(routing, pin):
     config, store = routing

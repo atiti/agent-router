@@ -212,6 +212,7 @@ def select_provider(
             continue
         state = candidate_capacity(config, context, name)
         profile_name = config.capacity.active_profile
+        verified_account = False
         # Resolve the account before comparing its model/capacity. Session account
         # affinity may use different targets from the configured default account.
         # The hook supplies its existing catalog-validated account chooser.
@@ -219,6 +220,7 @@ def select_provider(
             selection = gpt_profile_selector(tier)
             if selection and selection.selected:
                 state = selection.selected.capacity
+                verified_account = bool(state.account_id)
                 profile_name = selection.selected.name
                 row["subscription_profile"] = profile_name
                 row["profile_capacity"] = asdict(state) | {"account_id": None}
@@ -249,6 +251,8 @@ def select_provider(
             exclusions.append("context_window_unverified_for_switch")
         if ready and not local_bridge_ready(config, name):
             exclusions.append("local_bridge_unavailable")
+        if context.quota_recovery_policy and name == "gpt" and not verified_account:
+            exclusions.append("account_identity_unverified")
         if context.quota_recovery_policy and state.status not in {"healthy", "warning"}:
             exclusions.append(state.status)
         elif not state.available:
@@ -340,10 +344,12 @@ def select_provider(
         )
         return selected_yolo, receipt
     if context.throttled_model:
-        same_model = [row for row in eligible if row["model"] == context.throttled_model]
-        if same_model:
-            eligible = same_model
-            receipt["preferred_recovery_model"] = context.throttled_model
+        for model in [context.throttled_model, *context.throttle_fallback_models]:
+            preferred = [row for row in eligible if row["model"] == model]
+            if preferred:
+                eligible = preferred
+                receipt["preferred_recovery_model"] = model
+                break
     subscriptions = [row for row in eligible if row["billing_class"] == "subscription"]
     ranked = subscriptions if policy.prefer_subscriptions and subscriptions else eligible
     receipt["selection_pool"] = (

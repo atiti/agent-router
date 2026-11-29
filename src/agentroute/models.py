@@ -147,6 +147,7 @@ class RouteContext(BaseModel):
     previous_capacity_backend: str | None = None
     quota_recovery_policy: dict[str, object] | None = None
     throttled_model: str | None = None
+    throttle_fallback_models: list[str] = Field(default_factory=list)
 
 
 class RouteDecision(BaseModel):

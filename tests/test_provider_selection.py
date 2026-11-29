@@ -3,8 +3,14 @@ from copy import deepcopy
 import pytest
 
 from agentroute.capacity import CapacityState
-from agentroute.config import ModelCapabilities, ProviderSelectionConfig, default_config
+from agentroute.config import (
+    ModelCapabilities,
+    ProviderSelectionConfig,
+    SubscriptionProfileConfig,
+    default_config,
+)
 from agentroute.models import ReasonCode, RouteContext, Tier
+from agentroute.profiles import ProfileStatus, TurnProfileSelection, account_hash
 from agentroute.provider_selection import select_provider
 from agentroute.router import Router
 
@@ -38,8 +44,20 @@ def context(**kwargs):
     )
 
 
-def pick(config, task="implementation", **kwargs):
-    return select_provider(config, context(**kwargs), Tier.SMART, task, "gpt")
+def pick(config, task="implementation", *, gpt_profile_selector=None, **kwargs):
+    return select_provider(
+        config, context(**kwargs), Tier.SMART, task, "gpt",
+        gpt_profile_selector=gpt_profile_selector,
+    )
+
+
+def select_test_profile(config, account_id):
+    config.capacity.profiles["profile"] = SubscriptionProfileConfig(credential_home="/test/profile")
+    profile = ProfileStatus(
+        "profile", "/test/profile", 0, True, True, account_hash(account_id),
+        CapacityState("gpt", "healthy", "test account", account_id=account_id),
+    )
+    return lambda _tier: TurnProfileSelection(None, None, profile, True, "probe", True)
 
 
 @pytest.mark.parametrize(
@@ -351,6 +369,7 @@ def test_adaptive_capacity_revalidation_honors_admitted_fallback_chain(
 
 def test_throttle_prefers_same_model_among_available_adaptive_candidates(setup_policy):
     config, states = setup_policy
+    gpt_profile_selector = select_test_profile(config, "synthetic-test-account")
     config.routing.provider_selection.candidates = ["gpt", "azure"]
     config.backends["azure"].tiers["smart"].model = "original-deployment"
     config.backends["gpt"].tiers["smart"].model = "other-deployment"
@@ -362,4 +381,41 @@ def test_throttle_prefers_same_model_among_available_adaptive_candidates(setup_p
         states["azure"] = CapacityState("azure", status, "no confirmed capacity")
         assert pick(
             config, throttled_model="original-deployment", quota_recovery_policy={"tier": "smart"},
+            gpt_profile_selector=gpt_profile_selector,
         )[0] == "gpt"
+
+
+@pytest.mark.parametrize("azure_status,expected", [("healthy", "azure"), ("unknown", "gpt")])
+def test_throttle_prefers_admitted_configured_predecessor(setup_policy, azure_status, expected):
+    config, states = setup_policy
+    gpt_profile_selector = select_test_profile(config, "synthetic-test-account")
+    config.routing.provider_selection.candidates = ["gpt", "azure"]
+    config.backends["gpt"].tiers["smart"].model = "unrelated-subscription-model"
+    config.backends["azure"].tiers["smart"].model = "gpt-6.1-sol"
+    states["azure"] = CapacityState("azure", azure_status, "test deployment")
+    selected, receipt = pick(
+        config, throttled_model="gpt-6.2-sol",
+        throttle_fallback_models=["unavailable-predecessor", "gpt-6.1-sol"],
+        quota_recovery_policy={"tier": "smart"},
+        gpt_profile_selector=gpt_profile_selector,
+    )
+    assert selected == expected
+    assert receipt.get("preferred_recovery_model") == (
+        "gpt-6.1-sol" if expected == "azure" else None
+    )
+    assert "synthetic-test-account" not in str(receipt)
+
+
+def test_throttle_cannot_choose_gpt_profile_without_verified_account_id(setup_policy):
+    config, _ = setup_policy
+    config.routing.provider_selection.candidates = ["gpt", "azure"]
+    config.backends["gpt"].tiers["smart"].model = "gpt-6.2-sol"
+    config.backends["azure"].tiers["smart"].model = "gpt-6.1-sol"
+    selected, receipt = pick(
+        config, throttled_model="gpt-6.2-sol",
+        throttle_fallback_models=["gpt-6.1-sol"], quota_recovery_policy={"tier": "smart"},
+        gpt_profile_selector=select_test_profile(config, None),
+    )
+    assert selected == "azure"
+    gpt = next(row for row in receipt["candidates"] if row["backend"] == "gpt")
+    assert "account_identity_unverified" in gpt["exclusions"]

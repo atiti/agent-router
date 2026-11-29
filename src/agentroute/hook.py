@@ -813,6 +813,9 @@ def codex_user_prompt_submit(
             context.previous_response_usage = recovery_policy.get("previous_response_usage", {})
             context.coordination_role = recovery_policy.get("coordination_role")
             context.throttled_model = recovery_policy.get("preferred_throttle_model")
+            context.throttle_fallback_models = recovery_policy.get(
+                "preferred_throttle_fallbacks", [],
+            )
         route_config = config
         recovery_policy = recovery_policy or {
             "tier": str(current_tier),
@@ -1009,7 +1012,9 @@ def codex_user_prompt_submit(
             raise ValueError("No eligible backend remains after confirmed quota failures")
         if not recovering:
             recovery_policy["tier"] = str(decision.tier)
-            recovery_policy["model"] = decision.requested_model
+            recovery_policy["model"] = decision.model if decision.requested_model else None
+            if decision.requested_model:
+                recovery_policy["backend"] = decision.backend
             recovery_policy["effort"] = decision.reasoning_effort
             recovery_policy["manual"] = decision.manual_override
             recovery_policy["task_type"] = decision.selection_receipt.get(

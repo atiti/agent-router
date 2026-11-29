@@ -112,7 +112,13 @@ def prepare_recovery(payload, config, store, scope, agent_id):
             raise ValueError("Unrecognized recovery cause")
         if cause == "rate_limit":
             # The first throttled request can be a previous-model compactor.
-            policy.setdefault("preferred_throttle_model", active_base_model)
+            if "preferred_throttle_model" not in policy:
+                policy["preferred_throttle_model"] = active_base_model
+                accepted_backend = config.backends.get(previous["backend"])
+                if accepted_backend is not None:
+                    policy["preferred_throttle_fallbacks"] = (
+                        accepted_backend.rate_limit_fallbacks.get(active_base_model, [])
+                    )
         for name, backend in adjusted.backends.items():
             if backend.codex_provider != route["model_provider"]:
                 continue
