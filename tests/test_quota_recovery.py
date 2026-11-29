@@ -474,22 +474,24 @@ def test_deployment_throttle_uses_ordered_fallback_on_same_backend(routing, pin)
     config, store = routing
     config.routing.backend_by_tier["smart"] = "azure"
     azure = config.backends["azure"]
+    current = "gpt-6.2-sol"
+    previous = "gpt-6.1-sol"
     azure.tiers["smart"] = ModelTarget(
-        model="current-sol", reasoning_effort="max", context_window=100000,
+        model=current, reasoning_effort="max", context_window=100000,
     )
     azure.models = {
         model: ModelTarget(model=model, reasoning_effort="high", context_window=100000)
-        for model in ["previous-sol", "alternative"]
+        for model in [previous, "alternative"]
     }
-    for model in ["current-sol", *azure.models]:
+    for model in [current, *azure.models]:
         config.capabilities.models[model] = ModelCapabilities(
             tool_calling="full", reasoning=True, vision=True, context_window=100000,
         )
-    azure.rate_limit_fallbacks = {"current-sol": ["missing", "previous-sol", "alternative"]}
+    azure.rate_limit_fallbacks = {current: ["missing", previous, "alternative"]}
     first = invoke(config, store, pin + "@smart implement a parser")
     assert first["continue"]
     failed = []
-    for expected in ["previous-sol", "alternative"]:
+    for expected in [previous, "alternative"]:
         route = first["hookSpecificOutput"]
         failed.append(_throttled(route))
         first = recover(config, store, first, failed=failed)
@@ -500,7 +502,7 @@ def test_deployment_throttle_uses_ordered_fallback_on_same_backend(routing, pin)
     route = first["hookSpecificOutput"]
     failed.append(_throttled(route))
     assert not recover(config, store, first, failed=failed)["continue"]
-    assert azure.tiers["smart"].model == "current-sol"
+    assert azure.tiers["smart"].model == current
 
 
 def test_throttling_preserves_an_exact_model_pin(routing):
