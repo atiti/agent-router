@@ -1,3 +1,4 @@
+import io
 import json
 
 import pytest
@@ -5,7 +6,8 @@ from test_hook import invoke
 
 from agentroute.audit import AuditStore
 from agentroute.capacity import CapacityState
-from agentroute.config import default_config
+from agentroute.config import ExecutionBackendConfig, ModelTarget, default_config
+from agentroute.hook import codex_user_prompt_submit
 
 
 @pytest.fixture
@@ -278,3 +280,52 @@ def test_previous_compactor_cannot_spoof_active_route(routing):
                          "model": "gpt-previous-compactor", "account_id": "account-a"}],
     )
     assert not second["continue"]
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_native_ownerless_compaction_preserves_claude_route_policy(routing, pinned):
+    config, store = routing
+    config.routing.backend_by_tier["max"] = "claude"
+    config.backends["claude"] = ExecutionBackendConfig(
+        enabled=True,
+        codex_provider="agentroute-claude",
+        display_name="Claude",
+        fallback_backend="azure",
+        tiers={"max": ModelTarget(model="claude-fable-5-2", reasoning_effort="high")},
+    )
+    prompt = "@claude @max @high continue the work" if pinned else "@max @high continue the work"
+    original = invoke(config, store, prompt)
+    assert original["continue"]
+    route = original["hookSpecificOutput"]
+    assert route["modelProvider"] == "agentroute-claude"
+    assert route["recoverOnQuota"]
+
+    # Codex omits unset account and routing fields in a recovery hook invocation.
+    failed = {"model_provider": route["modelProvider"], "model": "claude-sonnet-5-5"}
+    payload = {
+        "session_id": "same-thread",
+        "turn_id": "turn-1",
+        "transcript_path": str(store.path.parent / "portable-hook-test-rollout.jsonl"),
+        "cwd": str(store.path.parent),
+        "hook_event_name": "UserPromptSubmit",
+        **failed,
+        "quota_recovery": [failed],
+        "quota_recovery_active_model": route["model"],
+        "quota_recovery_supported": True,
+        "permission_mode": "default",
+        "prompt": "continue",
+    }
+    sink = io.StringIO()
+    assert codex_user_prompt_submit(
+        io.StringIO(json.dumps(payload)), sink, config=config, store=store
+    ) == 0
+    result = json.loads(sink.getvalue())
+
+    assert result["continue"] is not pinned
+    if not pinned:
+        specific = result["hookSpecificOutput"]
+        assert specific["modelProvider"] == config.backends["azure"].codex_provider
+        assert specific["model"] == config.backends["azure"].tiers["max"].model
+        assert specific["reasoningEffort"] == "high"
+        assert specific["requireAppliedRoute"]
+        assert specific["stripProviderState"]
