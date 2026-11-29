@@ -496,6 +496,7 @@ def test_deployment_throttle_uses_ordered_fallback_on_same_backend(routing, pin)
         failed.append(_throttled(route))
         first = recover(config, store, first, failed=failed)
         assert first["continue"], first
+        assert first["hookSpecificOutput"]["stripProviderState"] is True
         assert first["hookSpecificOutput"]["model"] == expected
         assert first["hookSpecificOutput"]["reasoningEffort"] == "max"
         assert first["hookSpecificOutput"]["modelProvider"] == azure.codex_provider
