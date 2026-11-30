@@ -843,3 +843,47 @@ def test_claude_risk_floor_uses_fable_without_changing_gpt(risk):
         )
     )
     assert manual.tier == Tier.NORMAL
+
+
+def _bump_route(prompt, *, confidence, task_type, tier=Tier.NORMAL, enabled=True, **kwargs):
+    config = default_config()
+    config.routing.classifier.enabled = True
+    config.routing.switching.upgrade_confidence = 0
+    config.routing.uncertainty_bump.enabled = enabled
+    classifier = FakeClassifier(tier=tier, confidence=confidence, task_type=task_type)
+    return Router(config, classifier=classifier).route(
+        RouteContext(
+            session_id="uncertainty-bump", latest_prompt=prompt, current_tier=tier, **kwargs
+        )
+    )
+
+
+def test_uncertainty_bump_is_off_by_default():
+    assert default_config().routing.uncertainty_bump.enabled is False
+    decision = _bump_route(
+        "implement the change", confidence=0.6, task_type="implementation", enabled=False
+    )
+    assert decision.tier is Tier.NORMAL
+    assert ReasonCode.UNCERTAINTY_BUMP not in decision.reason_codes
+
+
+def test_uncertain_consequential_work_goes_one_tier_up():
+    decision = _bump_route("implement the change", confidence=0.6, task_type="implementation")
+    assert decision.tier is Tier.SMART
+    assert ReasonCode.UNCERTAINTY_BUMP in decision.reason_codes
+
+
+def test_confident_or_low_stakes_turns_are_not_bumped():
+    confident = _bump_route("implement the change", confidence=0.9, task_type="implementation")
+    assert confident.tier is Tier.NORMAL
+    chat = _bump_route("what is the status", confidence=0.6, task_type="status")
+    assert chat.tier is Tier.NORMAL
+    assert ReasonCode.UNCERTAINTY_BUMP not in chat.reason_codes
+
+
+def test_uncertainty_bump_never_exceeds_configured_ceiling():
+    decision = _bump_route(
+        "implement the change", confidence=0.6, task_type="implementation", tier=Tier.SMART
+    )
+    assert decision.tier is Tier.SMART
+    assert ReasonCode.UNCERTAINTY_BUMP not in decision.reason_codes
