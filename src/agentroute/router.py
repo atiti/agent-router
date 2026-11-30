@@ -27,7 +27,7 @@ from .models import (
     Tier,
 )
 from .profiles import TurnProfileSelection
-from .provider_selection import inferred_task_type, select_provider
+from .provider_selection import failed_capacity, inferred_task_type, select_provider
 from .providers import backend_readiness
 from .signals import (
     contains_credential,
@@ -829,12 +829,22 @@ class Router:
             elif (profile_selection and profile_selection.current is not None
                   and profile_selection.current.capacity.status == "exhausted"):
                 capacity = profile_selection.current.capacity
+        # A provider that just failed the user's turn is skipped on the retry unless this
+        # prompt names a provider; an earlier session preference does not block the fallback.
+        failed_capacity_state = (
+            None if backend_override or context.requested_backend
+            else failed_capacity(context, backend_name)
+        )
+        if failed_capacity_state is not None:
+            capacity = failed_capacity_state
         capacity_blocked = False
         capacity_detail = capacity.detail
         capacity_trigger = capacity.trigger
         capacity_status = capacity.status
         capacity_locked = bool(
-            backend_override or context.requested_backend or context.sticky_backend == backend_name
+            backend_override
+            or context.requested_backend
+            or (context.sticky_backend == backend_name and failed_capacity_state is None)
         )
         if explicit_child_model_mismatch:
             capacity_blocked = True

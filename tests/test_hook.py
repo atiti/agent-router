@@ -2672,3 +2672,50 @@ def test_auto_approval_stops_after_the_per_session_limit(tmp_path):
     rows = [r for r in store.rows_since(session_id="same-thread")
             if r["classification_source"] == "agent_request"]
     assert len(rows) == 1
+
+
+def _interrupt_turn(store, turn_id="turn-1"):
+    payload = {"session_id": "same-thread", "turn_id": turn_id, "hook_event_name": "Interrupt"}
+    codex_interrupt(io.StringIO(json.dumps(payload)), io.StringIO(), store=store)
+
+
+def _failover_config(monkeypatch):
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "test-key")
+    config = default_config()
+    config.enabled = True
+    config.capacity.enabled = True
+    config.routing.classifier.enabled = False
+    config.backends["azure"].enabled = True
+    config.backends["azure"].base_url = "https://example.openai.azure.com/openai/v1"
+    config.backends["azure"].fallback_backend = "gpt"
+    config.routing.backend_by_tier = {name: "azure" for name in config.routing.backend_by_tier}
+    return config
+
+
+def test_retry_after_a_failed_turn_leaves_the_provider_that_failed(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTROUTE_HOME", str(tmp_path / "home"))
+    config = _failover_config(monkeypatch)
+    store = AuditStore(tmp_path / "audit.db")
+    invoke(config, store, "check status")
+    assert store.latest_route("same-thread")["backend"] == "azure"
+    _interrupt_turn(store)
+    from agentroute.provider_failures import record
+
+    record("azure", 422, "invalid_request")
+
+    retry = invoke(config, store, "check status", turn_id="turn-2")
+
+    assert retry["continue"] is True
+    assert store.latest_route("same-thread")["backend"] == "gpt"
+
+
+def test_retry_after_a_plain_interrupt_stays_on_the_same_provider(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTROUTE_HOME", str(tmp_path / "home"))
+    config = _failover_config(monkeypatch)
+    store = AuditStore(tmp_path / "audit.db")
+    invoke(config, store, "check status")
+    _interrupt_turn(store)
+
+    invoke(config, store, "check status", turn_id="turn-2")
+
+    assert store.latest_route("same-thread")["backend"] == "azure"
