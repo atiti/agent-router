@@ -14,6 +14,7 @@ import re
 import shlex
 import stat
 import subprocess
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -429,7 +430,13 @@ class GrokHandler(BaseHTTPRequestHandler):
             self._json(400, {"error": "Invalid request or Grok credential"})
             return
         except urllib.error.HTTPError as error:
-            if error.code == 429:
+            from .provider_failures import EXHAUSTED_CODE, record, safe_error_code
+
+            try:
+                code = safe_error_code(error.read(4096))
+            except OSError:
+                code = None
+            if error.code in (402, 429) or (code and EXHAUSTED_CODE.search(code)):
                 import time
 
                 from .grok_usage import write_snapshot
@@ -446,11 +453,21 @@ class GrokHandler(BaseHTTPRequestHandler):
                     )
                 except (OSError, ValueError):
                     pass
-            # Never expose upstream diagnostics, which may contain prompt data.
+            # Never expose upstream diagnostics, which may contain prompt data. Keep only a
+            # short machine code so a failure is diagnosable and the next turn can fail over.
+            record("grok", error.code, code)
+            print(
+                f"grok upstream HTTP {error.code}" + (f" code={code}" if code else ""),
+                file=sys.stderr,
+                flush=True,
+            )
             self._json(error.code, {"error": f"Grok upstream HTTP {error.code}"})
             error.close()
             return
         except (OSError, subprocess.SubprocessError):
+            from .provider_failures import record
+
+            record("grok", 502)
             self._json(502, {"error": "Grok unavailable; check the configured credential mode"})
             return
         with upstream:

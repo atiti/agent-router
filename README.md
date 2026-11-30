@@ -865,6 +865,17 @@ route and follows the configured fallback chain; without a fallback configured i
 try every enabled backend. Use an explicit destination tag to switch directly, or configure
 `agentroute capacity fallback gpt azure-direct` for that automatic fallback.
 
+### Failing over after a provider error
+
+When the Grok or Claude bridge sees an upstream error, it records the backend, HTTP status and a
+short error code (never prompt or response text) in `~/.agentroute/state/provider-failures.json`.
+If you then retry after that failed or interrupted turn, AgentRoute does not pin the retry back to
+the provider that just failed: adaptive ranking or the configured fallback chain picks another
+provider, and the route banner says why. A provider you name in the prompt (`@grok`) is always
+retried as asked. The Grok bridge also treats HTTP 402 and quota or credit error codes like a 429
+and pauses routing to Grok until the cooldown ends. Bridge logs now show `grok upstream HTTP <status>
+code=<code>` for each failure.
+
 ### Multiple ChatGPT subscriptions, one Codex home
 
 AgentRoute keeps the normal Codex state directory as the only `CODEX_HOME`. Sessions, `config.toml`,

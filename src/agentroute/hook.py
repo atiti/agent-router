@@ -48,6 +48,23 @@ from .yolo import effort_problem as yolo_effort_problem
 from .yolo import resolve_target as resolve_yolo_target
 
 
+def _failed_previous_backends(previous_route) -> dict[str, str]:
+    """The backend that failed the previous failed or interrupted turn, if a bridge saw it fail."""
+    if previous_route is None or previous_route["turn_outcome"] not in {"interrupted", "failed"}:
+        return {}
+    backend = str(previous_route["actual_backend"] or previous_route["backend"] or "")
+    try:
+        from .provider_failures import failed_since
+
+        started = datetime.fromisoformat(str(previous_route["created_at"])).timestamp()
+        failure = failed_since(backend, started) if backend else None
+    except Exception:
+        return {}
+    if not failure:
+        return {}
+    code = failure.get("code")
+    return {backend: f"HTTP {failure.get('status')}" + (f" {code}" if code else "")}
+
 def _auto_approved_request(
     config: AppConfig, store: AuditStore, session_id: str, transcript_path: object
 ):
@@ -626,6 +643,10 @@ def codex_user_prompt_submit(
             and tier_override != "auto"
             else None
         )
+        failed_backends = _failed_previous_backends(previous_route)
+        if failed_backends:
+            # The provider failed the user's last turn; do not pin the retry back to it.
+            interrupted_route = None
         interrupted_backend = None
         interrupted_model = None
         interrupted_model_provider = None
@@ -766,6 +787,7 @@ def codex_user_prompt_submit(
             task_definition = supervision["objective"] or task_definition
         context = RouteContext(
             learned_task_floors=_learned_task_floors(config, store),
+            failed_backends=failed_backends,
             session_id=session_id,
             turn_id=str(payload["turn_id"]) if payload.get("turn_id") else None,
             provider="codex",
