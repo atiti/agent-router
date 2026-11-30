@@ -67,7 +67,20 @@ def _claude_capacity(config: AppConfig, state: CapacityState) -> CapacityState:
     )
 
 
+def failed_capacity(context: RouteContext, name: str) -> CapacityState | None:
+    """A provider that just failed the user's previous turn is skipped for the retry."""
+    detail = context.failed_backends.get(name)
+    if detail is None:
+        return None
+    return CapacityState(
+        name, "unavailable", f"{name} failed the previous turn ({detail})", "upstream_failure"
+    )
+
+
 def candidate_capacity(config: AppConfig, context: RouteContext, name: str) -> CapacityState:
+    failed = failed_capacity(context, name)
+    if failed is not None:
+        return failed
     state = backend_state(
         config,
         name,

@@ -1243,6 +1243,9 @@ def anthropic_stream(
         response = urlopen(request, timeout=PROGRESS_TIMEOUT_SECONDS)
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode(errors="replace")
+        from .provider_failures import record, safe_error_code
+
+        record("claude", exc.code, safe_error_code(detail))
         if exc.code in (401, 403):
             credentials.invalidate()
         if exc.code == 429:

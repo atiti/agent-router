@@ -143,6 +143,7 @@ class RouteContext(BaseModel):
     failed_tests: int = 0
     task_risk_flags: set[str] = Field(default_factory=set)
     learned_task_floors: dict[str, str] = Field(default_factory=dict)
+    failed_backends: dict[str, str] = Field(default_factory=dict)
     account_id: str | None = None
     rate_limits: dict[str, object] = Field(default_factory=dict)
     backend_daily_spend: dict[str, float] = Field(default_factory=dict)
