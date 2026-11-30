@@ -228,6 +228,19 @@ class LearnedFloorsConfig(BaseModel):
     max_tier: Literal["normal", "smart"] = "smart"
 
 
+class AgentRequestConfig(BaseModel):
+    """Let an agent's visible MODEL_REQUEST apply on unattended goal continuations.
+
+    Off by default: requests otherwise wait for the user's explicit confirmation.
+    Auto-approval never reaches YOLO, stays within ``max_tier`` and stops after
+    ``max_per_session`` agent-request escalations in one session.
+    """
+
+    auto_approve: bool = False
+    max_tier: Literal["normal", "smart", "max"] = "smart"
+    max_per_session: int = Field(default=3, ge=1, le=50)
+
+
 class RoutingConfig(BaseModel):
     mode: Literal["heuristic", "hybrid", "llm"] = "hybrid"
     progress_review_live_switching: bool = False
@@ -240,6 +253,7 @@ class RoutingConfig(BaseModel):
     fast_quality_floor: bool = True
     uncertainty_bump: UncertaintyBumpConfig = Field(default_factory=UncertaintyBumpConfig)
     learned_floors: LearnedFloorsConfig = Field(default_factory=LearnedFloorsConfig)
+    agent_requests: AgentRequestConfig = Field(default_factory=AgentRequestConfig)
     continuation_capability_floor: bool = True
     security_daybreak_enabled: bool = False
     backend_by_tier: dict[str, str] = Field(

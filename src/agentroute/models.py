@@ -135,6 +135,7 @@ class RouteContext(BaseModel):
     ongoing_objective: str | None = None
     agent_requested_tier: Tier | None = None
     agent_request_reason_hash: str | None = None
+    agent_request_auto: bool = False
     touched_files: int = 0
     changed_lines: int = 0
     tool_errors: int = 0

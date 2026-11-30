@@ -278,7 +278,11 @@ class Router:
                 ScoreContribution(
                     code=ReasonCode.AGENT_ESCALATION,
                     weight=0,
-                    detail=f"user approved assistant request for {proposed}",
+                    detail=(
+                        f"auto-approved assistant request for {proposed}"
+                        if context.agent_request_auto
+                        else f"user approved assistant request for {proposed}"
+                    ),
                 )
             )
         elif continues_previous_task(context.latest_prompt):
