@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- Add three optional routing options, all off by default: `routing.uncertainty_bump` (raise the
+  tier one step when the classifier is unsure on consequential work), `routing.learned_floors`
+  (start a task type one tier higher once it is repeatedly corrected upward, from the local audit
+  history) and `routing.agent_requests.auto_approve` (apply an agent's `MODEL_REQUEST` on an
+  unattended goal continuation within a tier ceiling and per-session limit, never YOLO).
+- The Herdr team monitor no longer sends a wake prompt to a working supervisor that has the native
+  inbox enrolled; the health set stays in the inbox. Teams without the native inbox are unchanged.
+- `agentroute doctor` adds a `state-access` check that warns when AgentRoute or Codex state is not
+  writable from the running process and names the `writable_roots` fix.
+
 ## 0.5.93 — 2026-11-29
 
 - Pin the Codex runtime v75: refresh MCP runtimes lazily after credential renewals (avoids a
