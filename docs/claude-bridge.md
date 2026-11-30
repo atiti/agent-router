@@ -81,6 +81,15 @@ agentroute bridge install --credential api-key
 To store the key once instead of exporting it in every shell, use
 `agentroute backend-credential-import claude ANTHROPIC_API_KEY`.
 
+## Web search
+
+The bridge translates Codex live search to Anthropic's hosted web search tool. Choose
+`web_search = "live"` in Codex configuration, or use `codex --search` for a CLI session.
+Cached, indexed-only and disabled search modes do not use Claude's live search. Claude
+must have hosted search access on the configured account. The bridge carries links in
+the answer and keeps the provider's signed search results in the local replay store,
+so a follow-up can reuse the sources.
+
 ## Checking that it works
 
 ```sh

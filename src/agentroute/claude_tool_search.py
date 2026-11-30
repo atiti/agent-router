@@ -7,7 +7,37 @@ from .claude_models import MODERN_CLAUDE_MODELS
 from .claude_thinking_store import ThinkingReplayError
 
 SEARCH_TOOL_NAME = "tool_search_tool_regex"
-SEARCH_BLOCK_TYPES = frozenset({"server_tool_use", "tool_search_tool_result"})
+WEB_SEARCH_TOOL = {"type": "web_search_20250305", "name": "web_search", "max_uses": 5}
+SEARCH_BLOCK_TYPES = frozenset({
+    "server_tool_use", "tool_search_tool_result", "web_search_tool_result",
+})
+
+
+def live_web_search(tools: list[Any] | None) -> dict[str, Any] | None:
+    """Translate a live, non-indexed Responses search declaration."""
+    for tool in tools or ():
+        if (
+            not isinstance(tool, dict)
+            or tool.get("type") != "web_search"
+            or tool.get("external_web_access") is not True
+            or tool.get("indexed_web_access") is True
+        ):
+            continue
+        result = dict(WEB_SEARCH_TOOL)
+        filters = tool.get("filters")
+        if isinstance(filters, dict) and filters.get("allowed_domains") is not None:
+            result["allowed_domains"] = filters["allowed_domains"]
+        location = tool.get("user_location")
+        if isinstance(location, dict):
+            fields = {
+                key: location[key]
+                for key in ("city", "region", "country", "timezone")
+                if location.get(key)
+            }
+            if fields:
+                result["user_location"] = {"type": "approximate", **fields}
+        return result
+    return None
 MAX_SEARCH_BLOCK_BYTES = 6_000
 DIRECT_TOOLS = frozenset(
     {
@@ -31,7 +61,7 @@ def validate_search_block(block: dict[str, Any]) -> None:
     would corrupt the provider transcript. Normal searches return five references.
     """
     if (
-        block.get("type") in SEARCH_BLOCK_TYPES
+        block.get("type") in {"server_tool_use", "tool_search_tool_result"}
         and len(json.dumps(block, separators=(",", ":")).encode()) > MAX_SEARCH_BLOCK_BYTES
     ):
         raise ThinkingReplayError(
@@ -53,7 +83,10 @@ def defer_large_catalog(payload: dict[str, Any]) -> None:
         or (len(tools) < 32 and len(json.dumps(tools).encode()) < 64_000)
     ):
         return
-    deferred = [tool for tool in tools if tool.get("name") not in DIRECT_TOOLS]
+    deferred = [
+        tool for tool in tools
+        if tool.get("name") not in DIRECT_TOOLS and "input_schema" in tool
+    ]
     if not deferred:
         return
     for tool in deferred:

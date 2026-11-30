@@ -214,3 +214,88 @@ def test_search_replay_refuses_oversized_provider_context():
                 },
             }
         )
+
+
+@pytest.mark.parametrize(
+    ("options", "enabled"),
+    [
+        ({}, False),
+        ({"external_web_access": False}, False),
+        ({"external_web_access": True, "indexed_web_access": True}, False),
+        ({"external_web_access": True}, True),
+    ],
+)
+def test_claude_web_search_preserves_codex_access_mode(options, enabled):
+    body = large_request()
+    body["tools"].append({
+        "type": "web_search",
+        "filters": {"allowed_domains": ["python.org"]},
+        "user_location": {"type": "approximate", "country": "HU", "region": None},
+        **options,
+    })
+    payload, _, _ = translate_request(body)
+    search = [tool for tool in payload["tools"] if tool["name"] == "web_search"]
+    if not enabled:
+        assert search == []
+        return
+    assert search == [{
+        "type": "web_search_20250305",
+        "name": "web_search",
+        "max_uses": 5,
+        "allowed_domains": ["python.org"],
+        "user_location": {"type": "approximate", "country": "HU"},
+    }]
+
+
+def test_web_search_results_and_citations_survive_tool_continuation(tmp_path, monkeypatch):
+    from agentroute.claude_bridge import ResponsesStream
+
+    monkeypatch.setenv("AGENTROUTE_HOME", str(tmp_path))
+    body = {
+        "model": "claude-sonnet-5-5",
+        "input": [{"type": "message", "role": "user",
+                   "content": [{"type": "input_text", "text": "Find Python's homepage."}]}],
+        "tools": [{"type": "web_search", "external_web_access": True}],
+    }
+    search = {
+        "type": "server_tool_use", "id": "srvtoolu_search", "name": "web_search",
+        "input": {"query": "Python official homepage"},
+    }
+    result = {
+        "type": "web_search_tool_result", "tool_use_id": search["id"], "content": [{
+            "type": "web_search_result", "title": "Python", "url": "https://www.python.org/",
+            "encrypted_content": "x" * 20_000,
+        }],
+    }
+    citation = {
+        "type": "web_search_result_location", "title": "Python", "url": "https://www.python.org/",
+        "encrypted_index": "signed-index", "cited_text": "Welcome to Python",
+    }
+    stream = ResponsesStream('resp_search', body['model'], request_body=body)
+    preamble = {"type": "text", "text": "I will look that up."}
+    answer = {"type": "text", "text": "Python homepage."}
+    for index, block in enumerate((preamble, search, result, answer)):
+        list(stream.feed("content_block_start", {"index": index, "content_block": block}))
+        if index == 3:
+            list(stream.feed("content_block_delta", {
+                "index": index, "delta": {"type": "citations_delta", "citation": citation},
+            }))
+        list(stream.feed("content_block_stop", {"index": index}))
+    assert [item["type"] for item in stream.items] == [
+        "message", "reasoning", "reasoning", "message", "reasoning",
+    ]
+    assert stream.items[3]["content"][0]["text"] == "Python homepage. [1](<https://www.python.org/>)"
+    assert all(len(json.dumps(item)) < 1_000 for item in stream.items)
+
+    replayed = copy.deepcopy(stream.items)
+    for item in replayed:
+        if item["type"] == "message":
+            item.pop("id")  # Codex normalizes assistant items when resuming.
+    payload, _, _ = translate_request({**body, "input": [
+        *body["input"], *replayed,
+        {"type": "message", "role": "user",
+         "content": [{"type": "input_text", "text": "Which page did you find?"}]},
+    ]})
+    assert payload["messages"][1]["content"] == [
+        preamble, search, result, {**answer, "citations": [citation]},
+    ]
