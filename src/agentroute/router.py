@@ -12,6 +12,7 @@ from .classifier import (
     OpenAICompatibleClassifier,
     TierClassifier,
     catalog_age_seconds,
+    normalize_task_type,
 )
 from .claude_models import EFFORT_MODELS, claude_effort
 from .config import AppConfig, ModelTarget, load_config, model_capabilities
@@ -277,7 +278,11 @@ class Router:
                 ScoreContribution(
                     code=ReasonCode.AGENT_ESCALATION,
                     weight=0,
-                    detail=f"user approved assistant request for {proposed}",
+                    detail=(
+                        f"auto-approved assistant request for {proposed}"
+                        if context.agent_request_auto
+                        else f"user approved assistant request for {proposed}"
+                    ),
                 )
             )
         elif continues_previous_task(context.latest_prompt):
@@ -406,6 +411,47 @@ class Router:
                     detail=f"{classifier_task_type or 'unknown'} requires at least NORMAL",
                 )
             )
+        bump = self.config.routing.uncertainty_bump
+        if (
+            not manual
+            and bump.enabled
+            and classifier_confidence is not None
+            and classifier_confidence < bump.below_confidence
+            and classifier_task_type is not None
+            and normalize_task_type(classifier_task_type).value in set(bump.task_types)
+            and Tier.FAST <= proposed < Tier.parse(bump.max_tier)
+        ):
+            proposed = Tier(int(proposed) + 1)
+            contributions.append(
+                ScoreContribution(
+                    code=ReasonCode.UNCERTAINTY_BUMP,
+                    weight=0,
+                    detail=(
+                        f"{classifier_task_type} classified at {classifier_confidence:.0%}; "
+                        f"raised to {proposed.name}"
+                    ),
+                )
+            )
+        if (
+            not manual
+            and context.learned_task_floors
+            and classifier_task_type is not None
+        ):
+            learned = context.learned_task_floors.get(
+                normalize_task_type(classifier_task_type).value
+            )
+            if learned is not None and proposed < Tier.parse(learned):
+                proposed = Tier.parse(learned)
+                contributions.append(
+                    ScoreContribution(
+                        code=ReasonCode.LEARNED_FLOOR,
+                        weight=0,
+                        detail=(
+                            f"{classifier_task_type} is often corrected upward; "
+                            f"started at {proposed.name}"
+                        ),
+                    )
+                )
         if (
             not manual
             and inherited
