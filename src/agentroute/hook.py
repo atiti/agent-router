@@ -48,8 +48,6 @@ from .yolo import effort_problem as yolo_effort_problem
 from .yolo import resolve_target as resolve_yolo_target
 
 
-
-
 def _auto_approved_request(
     config: AppConfig, store: AuditStore, session_id: str, transcript_path: object
 ):

@@ -2601,7 +2601,11 @@ def test_goal_continuation_records_opted_in_task_summary(tmp_path):
 
 def _goal_transcript_with_request(tmp_path, tier="SMART"):
     transcript = tmp_path / "rollout.jsonl"
-    text = f"Needs a stronger model.\n\nMODEL_REQUEST: {tier}\nMODEL_REQUEST_REASON: Cross-service failure."
+    text = (
+        "Needs a stronger model.\n\n"
+        f"MODEL_REQUEST: {tier}\n"
+        "MODEL_REQUEST_REASON: Cross-service failure."
+    )
     transcript.write_text(
         json.dumps({"type": "session_meta", "payload": {"id": "same-thread"}})
         + "\n"

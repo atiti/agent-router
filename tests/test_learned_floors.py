@@ -28,7 +28,9 @@ def test_too_few_samples_or_too_rare_corrections_learn_nothing():
 
 
 def test_manual_rows_and_weaker_overrides_are_not_corrections():
-    rows = [row("debugging", "smart", "normal")] * 5 + [row("debugging", "normal", "smart", True)] * 5
+    weaker = [row("debugging", "smart", "normal")] * 5
+    manual = [row("debugging", "normal", "smart", True)] * 5
+    rows = weaker + manual
     assert derive(rows) == {}
 
 
