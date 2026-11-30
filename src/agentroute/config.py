@@ -215,6 +215,19 @@ class UncertaintyBumpConfig(BaseModel):
     max_tier: Literal["normal", "smart"] = "smart"
 
 
+class LearnedFloorsConfig(BaseModel):
+    """Start a task type one tier higher once it is repeatedly corrected upward.
+
+    Uses only the local audit history. Disabled by default.
+    """
+
+    enabled: bool = False
+    window_days: int = Field(default=30, ge=1, le=365)
+    min_samples: int = Field(default=20, ge=1)
+    min_bump_rate: float = Field(default=0.25, ge=0, le=1)
+    max_tier: Literal["normal", "smart"] = "smart"
+
+
 class RoutingConfig(BaseModel):
     mode: Literal["heuristic", "hybrid", "llm"] = "hybrid"
     progress_review_live_switching: bool = False
@@ -226,6 +239,7 @@ class RoutingConfig(BaseModel):
     provider_selection: ProviderSelectionConfig = Field(default_factory=ProviderSelectionConfig)
     fast_quality_floor: bool = True
     uncertainty_bump: UncertaintyBumpConfig = Field(default_factory=UncertaintyBumpConfig)
+    learned_floors: LearnedFloorsConfig = Field(default_factory=LearnedFloorsConfig)
     continuation_capability_floor: bool = True
     security_daybreak_enabled: bool = False
     backend_by_tier: dict[str, str] = Field(

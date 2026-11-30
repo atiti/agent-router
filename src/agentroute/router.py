@@ -430,6 +430,26 @@ class Router:
             )
         if (
             not manual
+            and context.learned_task_floors
+            and classifier_task_type is not None
+        ):
+            learned = context.learned_task_floors.get(
+                normalize_task_type(classifier_task_type).value
+            )
+            if learned is not None and proposed < Tier.parse(learned):
+                proposed = Tier.parse(learned)
+                contributions.append(
+                    ScoreContribution(
+                        code=ReasonCode.LEARNED_FLOOR,
+                        weight=0,
+                        detail=(
+                            f"{classifier_task_type} is often corrected upward; "
+                            f"started at {proposed.name}"
+                        ),
+                    )
+                )
+        if (
+            not manual
             and inherited
             and self.config.routing.continuation_capability_floor
             and context.previous_task_tier is not None

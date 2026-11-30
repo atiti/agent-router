@@ -887,3 +887,43 @@ def test_uncertainty_bump_never_exceeds_configured_ceiling():
     )
     assert decision.tier is Tier.SMART
     assert ReasonCode.UNCERTAINTY_BUMP not in decision.reason_codes
+
+
+def test_learned_floor_starts_a_repeatedly_corrected_task_type_higher():
+    config = default_config()
+    config.routing.classifier.enabled = True
+    config.routing.switching.upgrade_confidence = 0
+    classifier = FakeClassifier(tier=Tier.NORMAL, confidence=0.95, task_type="debugging")
+    decision = Router(config, classifier=classifier).route(
+        RouteContext(
+            session_id="learned",
+            latest_prompt="find why the job fails",
+            current_tier=Tier.NORMAL,
+            learned_task_floors={"debugging": "smart"},
+        )
+    )
+    assert decision.tier is Tier.SMART
+    assert ReasonCode.LEARNED_FLOOR in decision.reason_codes
+
+
+def test_learned_floor_ignores_other_task_types_and_manual_choices():
+    config = default_config()
+    config.routing.classifier.enabled = True
+    classifier = FakeClassifier(tier=Tier.NORMAL, confidence=0.95, task_type="communication")
+    other = Router(config, classifier=classifier).route(
+        RouteContext(
+            session_id="learned-other",
+            latest_prompt="write the update",
+            current_tier=Tier.NORMAL,
+            learned_task_floors={"debugging": "smart"},
+        )
+    )
+    assert other.tier is Tier.NORMAL
+    manual = Router(config).route(
+        RouteContext(
+            session_id="learned-manual",
+            latest_prompt="@normal find why the job fails",
+            learned_task_floors={"debugging": "smart"},
+        )
+    )
+    assert manual.tier is Tier.NORMAL

@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sys
+from datetime import datetime, timedelta, timezone
 from typing import Any, TextIO
 
 from . import __version__
@@ -23,6 +24,7 @@ from .claude_profiles import (
 from .config import AppConfig, codex_home, load_config
 from .context import context_receipt, reference_context, related_memories
 from .efficiency import execution_receipt
+from .learned_floors import learned_floors
 from .model_selection import DirectModelError, resolve_model
 from .models import ReasonCode, RouteContext, RouteDecision, ScoreContribution, Tier
 from .profiles import (
@@ -45,6 +47,24 @@ from .yolo import admitted as yolo_admitted
 from .yolo import effort_problem as yolo_effort_problem
 from .yolo import resolve_target as resolve_yolo_target
 
+
+
+def _learned_task_floors(config: AppConfig, store: AuditStore) -> dict[str, str]:
+    """Per-task-type floors from the user's own manual tier bumps; never blocks routing."""
+    settings = config.routing.learned_floors
+    if not settings.enabled:
+        return {}
+    try:
+        since = datetime.now(timezone.utc) - timedelta(days=settings.window_days)
+        floors = learned_floors(
+            store.rows_since(since),
+            min_samples=settings.min_samples,
+            min_bump_rate=settings.min_bump_rate,
+            max_tier=Tier.parse(settings.max_tier),
+        )
+    except Exception:
+        return {}
+    return {task_type: str(tier) for task_type, tier in floors.items()}
 
 def _prompt_help(config: AppConfig) -> str:
     """Render the configured prompt-tag reference for the terminal CLI."""
@@ -713,6 +733,7 @@ def codex_user_prompt_submit(
         if supervision:
             task_definition = supervision["objective"] or task_definition
         context = RouteContext(
+            learned_task_floors=_learned_task_floors(config, store),
             session_id=session_id,
             turn_id=str(payload["turn_id"]) if payload.get("turn_id") else None,
             provider="codex",
