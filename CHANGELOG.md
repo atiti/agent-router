@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.94 — 2026-11-30
 
 - Pause active goals for waits even when the last goal update is far back in a long session.
 
@@ -11,9 +11,6 @@
   turn is no longer pinned back to that provider. An `@provider` tag in the prompt is still honored.
 - Treat Grok HTTP 402 and quota or credit error codes like a 429 cooldown, and log the status and
   code of each Grok upstream failure without prompt text.
-
-## Unreleased
-
 - Add three optional routing options, all off by default: `routing.uncertainty_bump` (raise the
   tier one step when the classifier is unsure on consequential work), `routing.learned_floors`
   (start a task type one tier higher once it is repeatedly corrected upward, from the local audit
@@ -23,6 +20,9 @@
   inbox enrolled; the health set stays in the inbox. Teams without the native inbox are unchanged.
 - `agentroute doctor` adds a `state-access` check that warns when AgentRoute or Codex state is not
   writable from the running process and names the `writable_roots` fix.
+- Add opt-in recovery after ChatGPT account exhaustion: with `capacity.auto_continue_on_exhaustion` and
+  `features.agentroute_quota_continuation` on a compatible shared server, a failed turn is continued once
+  on a verified replacement account. See `docs/event-waits.md`.
 
 ## 0.5.93 — 2026-11-29
 
