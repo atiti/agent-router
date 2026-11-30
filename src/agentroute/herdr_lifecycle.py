@@ -354,6 +354,11 @@ def poll(team: str, stale_after: int, ack_after: int, now: float | None = None) 
                 monitor["notification_hold"] = (
                     f"Supervisor {supervisor_state}; inspection continues")
                 alerts.append(monitor["notification_hold"])
+            elif (supervisor_state == "working"
+                  and data.get("inbox_consumer", {}).get("version") == 1):
+                # The alert is durable in the native inbox. Do not interrupt active work
+                # with a wake prompt; the supervisor reads it at its next turn.
+                monitor["notification_hold"] = "Supervisor is working; alert stays in its inbox"
         if data.get("inbox_consumer", {}).get("version") != 1:
             live_review_recipients.clear()
         sync_packet_steps(data, items, now, live_review_recipients)
