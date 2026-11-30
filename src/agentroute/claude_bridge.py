@@ -62,7 +62,12 @@ from .claude_models import (
 from .claude_reasoning_summary import summary_delta
 from .claude_stream_progress import PROGRESS_TIMEOUT_SECONDS, ClaudeStreamError, observe_stream
 from .claude_thinking_store import ThinkingReplayError, load_thinking, store_thinking
-from .claude_tool_search import SEARCH_BLOCK_TYPES, defer_large_catalog, validate_search_block
+from .claude_tool_search import (
+    SEARCH_BLOCK_TYPES,
+    defer_large_catalog,
+    live_web_search,
+    validate_search_block,
+)
 from .config import ClaudeCacheConfig
 from .context_profile import (
     capture_enabled,
@@ -703,8 +708,7 @@ def _flatten_tools(
             yield from _flatten_tools(tool.get("tools"), child_namespace)
         elif tool.get("type") in ("function", "custom"):
             yield namespace, tool
-        # tool_search and web_search have no Anthropic equivalent. Omitting them
-        # keeps the tool list valid; the model simply cannot call them.
+        # Provider-hosted tools are handled separately from local tool identities.
 
 
 def collect_tool_catalog(
@@ -921,7 +925,9 @@ def neutralize_codex_identity(instructions: str) -> str:
     return "".join(result)
 
 
-def _reasoning_prefix_digests(body: dict[str, Any], input_items: list[Any]) -> list[str]:
+def _reasoning_prefix_digests(
+    body: dict[str, Any], input_items: list[Any], *, omit_assistant_ids: bool = False
+) -> list[str]:
     """Hash every history prefix with one serialization pass through the input list."""
     instructions = json.dumps(
         body.get("instructions"), sort_keys=True, separators=(",", ":"), default=str
@@ -935,11 +941,22 @@ def _reasoning_prefix_digests(body: dict[str, Any], input_items: list[Any]) -> l
         digests.append(completed.hexdigest())
         if index:
             prefix.update(b",")
+        if (
+            omit_assistant_ids and isinstance(item, dict)
+            and item.get("type") == "message" and item.get("role") == "assistant"
+        ):
+            item = {key: value for key, value in item.items() if key != "id"}
         prefix.update(json.dumps(item, sort_keys=True, separators=(",", ":"), default=str).encode())
     completed = prefix.copy()
     completed.update(f'],"instructions":{instructions},"tools":{tools}}}'.encode())
     digests.append(completed.hexdigest())
     return digests
+
+
+def _web_search_replay_block(block: dict[str, Any]) -> bool:
+    return block.get("type") in {"web_search_tool_result", "web_search_cited_text"} or (
+        block.get("type") == "server_tool_use" and block.get("name") == "web_search"
+    )
 
 
 def _decode_reasoning_item(
@@ -948,6 +965,7 @@ def _decode_reasoning_item(
     prefix_digest: str,
     profile_scope: str,
     legacy_profile_digests: tuple[str, ...] = (),
+    web_search_prefix_digest: str | None = None,
 ) -> dict[str, Any] | None:
     encoded = item.get("encrypted_content")
     if (
@@ -969,12 +987,15 @@ def _decode_reasoning_item(
     }
     if not isinstance(envelope, dict) or envelope.get("profile") not in accepted_scopes:
         return None
-    if envelope.get("prefix") != prefix_digest:
+    web_search_envelope = envelope.get("prefix_kind") == "web_search"
+    expected_prefix = web_search_prefix_digest if web_search_envelope else prefix_digest
+    if expected_prefix is None or envelope.get("prefix") != expected_prefix:
         return None
     if "block_ref" in envelope:
         stored = load_thinking(envelope["block_ref"])
         if any(
-            stored.get(key) != envelope.get(key) for key in ("profile", "prefix", "profile_name")
+            stored.get(key) != envelope.get(key)
+            for key in ("profile", "prefix", "profile_name", "prefix_kind")
         ):
             raise ThinkingReplayError("Claude thinking replay reference does not match its scope.")
         envelope = stored
@@ -982,8 +1003,11 @@ def _decode_reasoning_item(
     if not isinstance(block, dict) or block.get("type") not in {
         "thinking",
         "redacted_thinking",
+        "web_search_cited_text",
         *SEARCH_BLOCK_TYPES,
     }:
+        return None
+    if web_search_envelope != _web_search_replay_block(block):
         return None
     validate_search_block(block)
     return block
@@ -1000,6 +1024,9 @@ def translate_request(
     """Convert a Responses API request body into an Anthropic Messages payload."""
     catalog = collect_tool_catalog(body.get("tools"), body.get("input"))
     anthropic_tools, freeform, renames = catalog.tools, catalog.freeform, catalog.renames
+    search = live_web_search(body.get("tools"))
+    if search and all(tool["name"] != "web_search" for tool in anthropic_tools):
+        anthropic_tools.append(search)
 
     system_blocks: list[dict[str, Any]] = []
     if mode == "claude-code":
@@ -1028,6 +1055,9 @@ def translate_request(
 
     input_items = body.get("input") or []
     prefix_digests = _reasoning_prefix_digests(body, input_items)
+    web_search_prefix_digests = (
+        _reasoning_prefix_digests(body, input_items, omit_assistant_ids=True) if search else None
+    )
     for item_index, item in enumerate(input_items):
         if not isinstance(item, dict):
             push({"role": "user", "content": [{"type": "text", "text": str(item)}]})
@@ -1102,8 +1132,20 @@ def translate_request(
                 prefix_digest=prefix_digests[item_index],
                 profile_scope=profile_scope,
                 legacy_profile_digests=legacy_profile_digests,
+                web_search_prefix_digest=(
+                    web_search_prefix_digests[item_index] if web_search_prefix_digests else None
+                ),
             )
-            if block is not None:
+            if block is None:
+                continue
+            if block["type"] == "web_search_cited_text":
+                # The preceding Codex message contains clickable URLs. Restore the
+                # original text and signed citations for Claude on this same prefix.
+                if messages and messages[-1]["role"] == "assistant":
+                    messages[-1]["content"][-1] = {
+                        "type": "text", "text": block["text"], "citations": block["citations"],
+                    }
+            else:
                 push({"role": "assistant", "content": [block]})
             continue
 
@@ -1395,6 +1437,7 @@ class ResponsesStream:
                 "kind": "text",
                 "item_id": self._next_item_id("msg"),
                 "text": str(block.get("text") or ""),
+                "citations": list(block.get("citations") or []),
                 "output_index": None,
                 "announced": False,
                 "done": False,
@@ -1479,6 +1522,10 @@ class ResponsesStream:
             content["signature"] = str(content.get("signature") or "") + str(
                 delta.get("signature") or ""
             )
+        elif block["kind"] == "text" and delta_type == "citations_delta":
+            citation = delta.get("citation")
+            if isinstance(citation, dict) and citation.get("type") == "web_search_result_location":
+                block["citations"].append(citation)
         elif block["kind"] == "text" and delta_type == "text_delta":
             text = str(delta.get("text") or "")
             block["text"] += text
@@ -1527,18 +1574,32 @@ class ResponsesStream:
             # transcript ending on an assistant item, which Anthropic rejects
             # with "The conversation must end with a user message."
             yield from self._emit_text_item(block)
+            if block["text"] and block["citations"]:
+                self.blocks[int(data.get("index") or 0)] = {
+                    "kind": "thinking",
+                    "content": {
+                        "type": "web_search_cited_text",
+                        "text": block["text"],
+                        "citations": block["citations"],
+                    },
+                }
+                yield from self._on_content_block_stop(data)
             return
         if block.get("kind") != "tool_use":
             if block.get("kind") == "thinking":
                 if block.get("json"):
                     block["content"]["input"] = json.loads(block["json"])
+                web_search = _web_search_replay_block(block["content"])
                 envelope = {
                     "profile": hashlib.sha256(self.profile_scope.encode()).hexdigest()[:16],
-                    "prefix": _reasoning_prefix_digests(self.request_body, self.reasoning_history)[
-                        -1
-                    ],
+                    "prefix": _reasoning_prefix_digests(
+                        self.request_body, self.reasoning_history, omit_assistant_ids=web_search
+                    )[-1],
                     "block": block["content"],
                 }
+                if web_search:
+                    # Codex removes response message IDs when resending the prefix.
+                    envelope["prefix_kind"] = "web_search"
                 if self.profile_name:
                     envelope["profile_name"] = self.profile_name
                 encoded = json.dumps(envelope, separators=(",", ":")).encode()
@@ -1546,6 +1607,7 @@ class ResponsesStream:
                     validate_search_block(block["content"])
                     if (
                         block["content"].get("type") in SEARCH_BLOCK_TYPES
+                        or web_search
                         or len(encoded) > MAX_REASONING_BLOCK_BYTES
                     ):
                         # The signed block must be returned verbatim to Claude,
@@ -1726,6 +1788,26 @@ class ResponsesStream:
                         "role": "assistant",
                         "content": [{"type": "output_text", "text": ""}],
                     },
+                },
+            )
+        urls = dict.fromkeys(
+            citation["url"]
+            for citation in block["citations"]
+            if isinstance(citation.get("url"), str)
+            and re.fullmatch(r"https?://[^\s<>\x00-\x1f\x7f]+", citation["url"])
+        )
+        if urls:
+            links = " ".join(f"[{index}](<{url}>)" for index, url in enumerate(urls, 1))
+            suffix = " " + links
+            text += suffix
+            yield self.sse(
+                "response.output_text.delta",
+                {
+                    "type": "response.output_text.delta",
+                    "item_id": block["item_id"],
+                    "output_index": output_index,
+                    "content_index": 0,
+                    "delta": suffix,
                 },
             )
         item = {
