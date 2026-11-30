@@ -566,6 +566,14 @@ def translate_request(body):
         # Codex's local compactor sends auto with an empty tool list.
         body.pop("tool_choice", None)
         body.pop("parallel_tool_calls", None)
+    if isinstance(body.get("input"), list):
+        # GPT code-mode threads record their tool declarations as an `additional_tools`
+        # history item. Grok receives its tools in `tools`, and rejects the item with a 422.
+        body["input"] = [
+            item
+            for item in body["input"]
+            if not (isinstance(item, dict) and item.get("type") == "additional_tools")
+        ]
     for item in body.get("input", []):
         if not isinstance(item, dict):
             continue
