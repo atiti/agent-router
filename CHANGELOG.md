@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Keep the Computer Use and browser `js` tools loaded for Claude. Large tool catalogs are deferred
+  behind Anthropic tool search, which made Claude sessions lose Computer Use unless they searched
+  for it. Claude web search needs Codex live search (`web_search = "live"` in `config.toml`).
 - Fix the Grok HTTP 422 on threads that started on GPT in code mode. Those threads record an
   `additional_tools` history item that Grok rejects, so every Grok turn in them failed. The Grok
   bridge now drops that item before sending the request.
