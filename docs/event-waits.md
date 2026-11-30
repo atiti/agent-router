@@ -207,6 +207,9 @@ fresh event or user input resolves the blocker. Existing paused or limited goals
 
 Enable `capacity.auto_continue_on_exhaustion` in AgentRoute and
 `features.agentroute_quota_continuation` on a compatible shared Codex server.
+Run `agentroute maintenance status` to see the latest recovery check and the most
+recent admitted continuation, including the replacement profile and model. An
+admission means the server accepted the new turn. Check the thread for its result.
 The background maintenance pass considers recent exact account exhaustion
 receipts. It keeps the original model and effort, verifies the account that
 received the quota error, and checks the live capacity and model access of a

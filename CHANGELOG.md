@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.96 — 2026-11-30
+
+- Pin Codex runtime v76 for opt-in ChatGPT account exhaustion recovery. Eligible shared-server
+  threads can continue once on a verified replacement account with the same model and reasoning
+  effort. The native server rejects stale requests and changed replacement logins.
+- Report the latest quota recovery check and retain the most recent admission in maintenance status.
+
 ## 0.5.95 — 2026-11-30
 
 - Keep the Computer Use and browser `js` tools loaded for Claude. Large tool catalogs are deferred

@@ -80,6 +80,32 @@ def test_periodic_tick_recovers_wait_reader_but_dry_run_does_not_write_status(
     assert json.loads(m.status_path().read_text())["waits"]["pending_or_fired"] == 1
 
 
+def test_recovery_report_keeps_last_admission_across_idle_ticks(tmp_path, monkeypatch):
+    from agentroute import config, quota_continuation
+
+    settings = config.default_config()
+    settings.capacity.auto_continue_on_exhaustion = True
+    monkeypatch.setattr(config, "load_config", lambda: settings)
+    monkeypatch.setenv("AGENTROUTE_HOME", str(tmp_path))
+    monkeypatch.setattr(m, "status_path", lambda: tmp_path / "status.json")
+    monkeypatch.setattr(m, "packet_rows", lambda: iter(()))
+    monkeypatch.setattr(m, "read_teams", lambda: [])
+    monkeypatch.setattr(waits, "load", lambda: [])
+    monkeypatch.setattr(waits, "daemon_running", lambda: False)
+    admission = {"state": "admitted", "turn": "new-turn", "profile": "alternate", "model": "gpt"}
+    reconcile = Mock(side_effect=[admission, {"state": "no_candidate"}])
+    monkeypatch.setattr(quota_continuation, "reconcile", reconcile)
+
+    first = m.run_once(apply=True)
+    second = m.run_once(apply=True)
+
+    assert first["quota_continuation"]["last_admission"] == {"at": first["checked_at"], **admission}
+    assert second["quota_continuation"] == {
+        "state": "no_candidate",
+        "last_admission": first["quota_continuation"]["last_admission"],
+    }
+
+
 def test_existing_delivered_decision_is_reported_instead_of_requested_again(monkeypatch):
     row = item(time.time())
     row["next_step"] = {"state": "awaiting_user"}
