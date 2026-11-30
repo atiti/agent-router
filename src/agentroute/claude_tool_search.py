@@ -50,6 +50,10 @@ DIRECT_TOOLS = frozenset(
         "update_goal",
         "request_user_input",
         "request_user_input_async",
+        # Computer Use and the browser run through these. Keep them loaded so a
+        # session never has to rediscover them with tool search.
+        "mcp__cua_repl__js",
+        "mcp__node_repl__js",
     }
 )
 

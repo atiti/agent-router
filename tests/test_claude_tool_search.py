@@ -46,6 +46,21 @@ def test_large_catalog_keeps_all_schemas_but_loads_only_core_tools():
     assert body == original
 
 
+
+def test_computer_use_tools_stay_loaded_in_a_large_catalog():
+    body = large_request()
+    body["tools"].append(
+        {
+            "type": "namespace",
+            "name": "mcp__cua_repl",
+            "tools": [{"type": "function", "name": "js", "parameters": {"type": "object"}}],
+        }
+    )
+    payload, _, _ = translate_request(body)
+    loaded = [tool["name"] for tool in payload["tools"] if not tool.get("defer_loading")]
+    assert "mcp__cua_repl__js" in loaded
+    assert "mcp_invoice_0" not in loaded
+
 @pytest.mark.parametrize(
     "change",
     [
