@@ -142,6 +142,13 @@ def load() -> list[dict[str, Any]]:
 
 
 @contextmanager
+def locked_snapshot() -> Iterator[list[dict[str, Any]]]:
+    """Keep wait transitions ordered with a bounded admission operation."""
+    with _locked() as path:
+        yield _read(path)
+
+
+@contextmanager
 def mutate() -> Iterator[list[dict[str, Any]]]:
     with _locked() as path:
         waits = _read(path)

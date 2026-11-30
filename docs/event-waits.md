@@ -199,3 +199,33 @@ A turn ending does not complete the goal. Completion requires the bound owner's 
 completion, evidence, resolved operations and all delivery gates; the native independent reviewer
 also checks the goal. If that check cannot be established, automatic continuation is held until a
 fresh event or user input resolves the blocker. Existing paused or limited goals are preserved.
+
+
+## Opt-in ChatGPT account exhaustion recovery
+
+Enable `capacity.auto_continue_on_exhaustion` in AgentRoute and
+`features.agentroute_quota_continuation` on a compatible shared Codex server.
+The background maintenance pass considers recent exact account exhaustion
+receipts. It keeps the original model and effort, verifies the account that
+received the quota error, and checks the live capacity and model access of a
+distinct replacement account. It queues one separate continuation only while
+the failed turn is still current. An uncertain admission leaves a durable intent
+and receives no automatic retry.
+
+This first version covers loaded shared-server ChatGPT threads. Sessions with
+goals, pending waits, earlier tool activity in the failed turn, unknown account
+identity, or a provider other than ChatGPT remain held. The ordinary routing
+fallback chain is separate. Recovery is off by default.
+
+The compatible runtime writes only a short account fingerprint with the exact
+thread and failed turn IDs in its local quota-failure receipt. Its credential
+and raw account ID stay out of the receipt. Missing, untrusted, or mismatched
+receipts hold the turn. Quota errors during pre-sampling compaction require
+manual recovery in this version. Managed identities and runtime-auth requests
+do not produce this proof. Before sending any replacement inference request,
+Codex matches the verified workspace and user against the applied credentials.
+
+A localhost HTTP fixture verified that the replacement account completed in the
+same thread with retained context and no duplicate request. The fixture also
+verified that missing source proof and changed replacement credentials prevented
+a replacement generation request.
