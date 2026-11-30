@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.95 — 2026-11-30
 
 - Keep the Computer Use and browser `js` tools loaded for Claude. Large tool catalogs are deferred
   behind Anthropic tool search, which made Claude sessions lose Computer Use unless they searched
