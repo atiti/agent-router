@@ -509,6 +509,40 @@ entries and `max_tier: yolo` (an older release cannot parse it and fails open). 
 cannot parse a `yolo` audit tier, so its hook fails open in a session whose latest route was
 YOLO; start a new session there. Do not delete audit history or credentials. See [docs/yolo-tier.md](docs/yolo-tier.md) for the acceptance matrix.
 
+### Routing quality and autonomy options
+
+These options are off by default. Existing routing is unchanged until you enable them in
+`~/.agentroute/config.yaml`.
+
+```yaml
+routing:
+  # Go one tier up when the classifier is unsure on consequential work.
+  uncertainty_bump:
+    enabled: true
+    below_confidence: 0.70
+    task_types: [implementation, debugging, security, architecture]
+    max_tier: smart        # never raises past this tier, and never to MAX or YOLO
+
+  # Start a task type one tier higher once you keep correcting it upward.
+  learned_floors:
+    enabled: true
+    window_days: 30
+    min_samples: 20        # turns of that task type before anything is learned
+    min_bump_rate: 0.25    # share followed by a stronger manual tier
+    max_tier: smart
+
+  # Apply an agent's visible MODEL_REQUEST on an unattended goal continuation.
+  agent_requests:
+    auto_approve: true
+    max_tier: smart        # never YOLO
+    max_per_session: 3
+```
+
+`learned_floors` reads only your local audit history, so each installation learns from its own
+corrections. Manual tier choices such as `@normal` are never overridden by any of these options.
+Each raise appears in the decision's reason codes (`UNCERTAINTY_BUMP`, `LEARNED_FLOOR`,
+`AGENT_ESCALATION`).
+
 ### Daybreak Blue for security work
 
 For ChatGPT accounts that have [Daybreak Blue access in Codex](https://help.openai.com/en/articles/20001258-openai-daybreak-trusted-access-for-cyber-overview),
