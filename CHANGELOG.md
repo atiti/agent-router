@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Keep the Computer Use and browser `js` tools loaded for Claude. Large tool catalogs are deferred
+  behind Anthropic tool search, which made Claude sessions lose Computer Use unless they searched
+  for it. Claude web search needs Codex live search (`web_search = "live"` in `config.toml`).
+
 ## 0.5.94 — 2026-11-30
 
 - Pause active goals for waits even when the last goal update is far back in a long session.
