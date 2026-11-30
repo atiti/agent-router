@@ -7,9 +7,6 @@
   turn is no longer pinned back to that provider. An `@provider` tag in the prompt is still honored.
 - Treat Grok HTTP 402 and quota or credit error codes like a 429 cooldown, and log the status and
   code of each Grok upstream failure without prompt text.
-
-## Unreleased
-
 - Add three optional routing options, all off by default: `routing.uncertainty_bump` (raise the
   tier one step when the classifier is unsure on consequential work), `routing.learned_floors`
   (start a task type one tier higher once it is repeatedly corrected upward, from the local audit
