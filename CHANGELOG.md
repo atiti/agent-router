@@ -2,6 +2,8 @@
 
 ## 0.5.94 — 2026-11-30
 
+- Enable hosted web search and source links on Claude routes when Codex live search is enabled.
+
 - Retry on another provider after a provider error. The Grok and Claude bridges record the failed
   backend with its HTTP status and short error code, and the next turn after a failed or interrupted
   turn is no longer pinned back to that provider. An `@provider` tag in the prompt is still honored.
