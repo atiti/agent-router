@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.94 — 2026-11-30
+
+- Pin Codex runtime v76 for opt-in ChatGPT account exhaustion recovery. On eligible
+  shared-server threads, AgentRoute can continue on a verified replacement account
+  without replaying the failed turn. Recovery preserves the model and reasoning effort,
+  and the native server rejects an outdated request or changed replacement login.
+
 ## 0.5.93 — 2026-11-29
 
 - Pin the Codex runtime v75: refresh MCP runtimes lazily after credential renewals (avoids a
