@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Fix the Grok HTTP 422 on threads that started on GPT in code mode. Those threads record an
+  `additional_tools` history item that Grok rejects, so every Grok turn in them failed. The Grok
+  bridge now drops that item before sending the request.
+
 ## 0.5.94 — 2026-11-30
 
 - Pause active goals for waits even when the last goal update is far back in a long session.

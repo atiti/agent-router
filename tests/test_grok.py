@@ -757,3 +757,16 @@ def test_upstream_error_is_recorded_for_failover_without_leaking_its_body(
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+def test_additional_tools_history_item_is_not_sent_to_grok():
+    from agentroute.grok_bridge import translate_request
+
+    history_item = {
+        "type": "additional_tools",
+        "role": "developer",
+        "tools": [{"type": "function", "name": "exec", "parameters": {"type": "object"}}],
+    }
+    user_message = {"type": "message", "role": "user", "content": []}
+    body = translate_request({"model": "grok-4.6", "input": [history_item, user_message]})
+    assert body["input"] == [user_message]
