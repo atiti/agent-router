@@ -88,6 +88,30 @@ def _hooks_check() -> DoctorCheck:
     )
 
 
+
+def _state_access_check() -> DoctorCheck:
+    """Report AgentRoute state locations this process cannot write.
+
+    Agents running in a restricted sandbox hit these as repeated approval prompts or
+    silent audit and wait failures. The fix is to allow the directories once.
+    """
+    blocked: list[str] = []
+    for path in (agentroute_home(), codex_home()):
+        existing = path
+        while not existing.exists() and existing != existing.parent:
+            existing = existing.parent
+        if not os.access(existing, os.W_OK):
+            blocked.append(str(path))
+    if not blocked:
+        return DoctorCheck("state-access", "pass", "AgentRoute and Codex state are writable")
+    return DoctorCheck(
+        "state-access",
+        "warn",
+        "not writable from this process: " + ", ".join(blocked)
+        + "; if Codex runs in a sandbox, add them under [sandbox_workspace_write] "
+        "writable_roots in the Codex config.toml",
+    )
+
 def _desktop_check(destination: Path, build_id: str) -> DoctorCheck:
     embedded = destination / "Contents" / "Resources" / "codex-bin"
     app_build = "unknown"
@@ -500,6 +524,7 @@ def run_doctor_report(
         checks.append(DoctorCheck("runtime", "pass", build_id))
 
     checks.append(_hooks_check())
+    checks.append(_state_access_check())
     provider_path = codex_home() / "config.toml"
     provider_text = provider_path.read_text(encoding="utf-8") if provider_path.exists() else ""
     external_enabled = any(

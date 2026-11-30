@@ -1,11 +1,44 @@
 # Changelog
 
+## 0.5.96 — 2026-11-30
+
+- Pin Codex runtime v76 for opt-in ChatGPT account exhaustion recovery. Eligible shared-server
+  threads can continue once on a verified replacement account with the same model and reasoning
+  effort. The native server rejects stale requests and changed replacement logins.
+- Report the latest quota recovery check and retain the most recent admission in maintenance status.
+
+## 0.5.95 — 2026-11-30
+
+- Keep the Computer Use and browser `js` tools loaded for Claude. Large tool catalogs are deferred
+  behind Anthropic tool search, which made Claude sessions lose Computer Use unless they searched
+  for it. Claude web search needs Codex live search (`web_search = "live"` in `config.toml`).
+- Fix the Grok HTTP 422 on threads that started on GPT in code mode. Those threads record an
+  `additional_tools` history item that Grok rejects, so every Grok turn in them failed. The Grok
+  bridge now drops that item before sending the request.
+
 ## 0.5.94 — 2026-11-30
 
-- Pin Codex runtime v76 for opt-in ChatGPT account exhaustion recovery. On eligible
-  shared-server threads, AgentRoute can continue on a verified replacement account
-  without replaying the failed turn. Recovery preserves the model and reasoning effort,
-  and the native server rejects an outdated request or changed replacement login.
+- Pause active goals for waits even when the last goal update is far back in a long session.
+
+- Enable hosted web search and source links on Claude routes when Codex live search is enabled.
+
+- Retry on another provider after a provider error. The Grok and Claude bridges record the failed
+  backend with its HTTP status and short error code, and the next turn after a failed or interrupted
+  turn is no longer pinned back to that provider. An `@provider` tag in the prompt is still honored.
+- Treat Grok HTTP 402 and quota or credit error codes like a 429 cooldown, and log the status and
+  code of each Grok upstream failure without prompt text.
+- Add three optional routing options, all off by default: `routing.uncertainty_bump` (raise the
+  tier one step when the classifier is unsure on consequential work), `routing.learned_floors`
+  (start a task type one tier higher once it is repeatedly corrected upward, from the local audit
+  history) and `routing.agent_requests.auto_approve` (apply an agent's `MODEL_REQUEST` on an
+  unattended goal continuation within a tier ceiling and per-session limit, never YOLO).
+- The Herdr team monitor no longer sends a wake prompt to a working supervisor that has the native
+  inbox enrolled; the health set stays in the inbox. Teams without the native inbox are unchanged.
+- `agentroute doctor` adds a `state-access` check that warns when AgentRoute or Codex state is not
+  writable from the running process and names the `writable_roots` fix.
+- Add opt-in recovery after ChatGPT account exhaustion: with `capacity.auto_continue_on_exhaustion` and
+  `features.agentroute_quota_continuation` on a compatible shared server, a failed turn is continued once
+  on a verified replacement account. See `docs/event-waits.md`.
 
 ## 0.5.93 — 2026-11-29
 

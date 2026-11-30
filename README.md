@@ -509,6 +509,40 @@ entries and `max_tier: yolo` (an older release cannot parse it and fails open). 
 cannot parse a `yolo` audit tier, so its hook fails open in a session whose latest route was
 YOLO; start a new session there. Do not delete audit history or credentials. See [docs/yolo-tier.md](docs/yolo-tier.md) for the acceptance matrix.
 
+### Routing quality and autonomy options
+
+These options are off by default. Existing routing is unchanged until you enable them in
+`~/.agentroute/config.yaml`.
+
+```yaml
+routing:
+  # Go one tier up when the classifier is unsure on consequential work.
+  uncertainty_bump:
+    enabled: true
+    below_confidence: 0.70
+    task_types: [implementation, debugging, security, architecture]
+    max_tier: smart        # never raises past this tier, and never to MAX or YOLO
+
+  # Start a task type one tier higher once you keep correcting it upward.
+  learned_floors:
+    enabled: true
+    window_days: 30
+    min_samples: 20        # turns of that task type before anything is learned
+    min_bump_rate: 0.25    # share followed by a stronger manual tier
+    max_tier: smart
+
+  # Apply an agent's visible MODEL_REQUEST on an unattended goal continuation.
+  agent_requests:
+    auto_approve: true
+    max_tier: smart        # never YOLO
+    max_per_session: 3
+```
+
+`learned_floors` reads only your local audit history, so each installation learns from its own
+corrections. Manual tier choices such as `@normal` are never overridden by any of these options.
+Each raise appears in the decision's reason codes (`UNCERTAINTY_BUMP`, `LEARNED_FLOOR`,
+`AGENT_ESCALATION`).
+
 ### Daybreak Blue for security work
 
 For ChatGPT accounts that have [Daybreak Blue access in Codex](https://help.openai.com/en/articles/20001258-openai-daybreak-trusted-access-for-cyber-overview),
@@ -830,6 +864,17 @@ A fresh healthy ChatGPT account read can recover an old session lock. `@auto` cl
 route and follows the configured fallback chain; without a fallback configured it does not
 try every enabled backend. Use an explicit destination tag to switch directly, or configure
 `agentroute capacity fallback gpt azure-direct` for that automatic fallback.
+
+### Failing over after a provider error
+
+When the Grok or Claude bridge sees an upstream error, it records the backend, HTTP status and a
+short error code (never prompt or response text) in `~/.agentroute/state/provider-failures.json`.
+If you then retry after that failed or interrupted turn, AgentRoute does not pin the retry back to
+the provider that just failed: adaptive ranking or the configured fallback chain picks another
+provider, and the route banner says why. A provider you name in the prompt (`@grok`) is always
+retried as asked. The Grok bridge also treats HTTP 402 and quota or credit error codes like a 429
+and pauses routing to Grok until the cooldown ends. Bridge logs now show `grok upstream HTTP <status>
+code=<code>` for each failure.
 
 ### Multiple ChatGPT subscriptions, one Codex home
 

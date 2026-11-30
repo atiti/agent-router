@@ -2597,3 +2597,125 @@ def test_goal_continuation_records_opted_in_task_summary(tmp_path):
     row = store.latest()
     assert row["task_summary"] == "Implement the complete feature"
     assert json.loads(row["selection_receipt"])["current_tier_attribution"]["source"]
+
+
+def _goal_transcript_with_request(tmp_path, tier="SMART"):
+    transcript = tmp_path / "rollout.jsonl"
+    text = (
+        "Needs a stronger model.\n\n"
+        f"MODEL_REQUEST: {tier}\n"
+        "MODEL_REQUEST_REASON: Cross-service failure."
+    )
+    transcript.write_text(
+        json.dumps({"type": "session_meta", "payload": {"id": "same-thread"}})
+        + "\n"
+        + json.dumps(
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "content": [{"type": "output_text", "text": text}],
+                },
+            }
+        )
+        + "\n"
+    )
+    return transcript
+
+
+def _goal_pair(tmp_path, *, auto, tier="SMART", max_tier="smart"):
+    config = default_config()
+    config.enabled = True
+    config.routing.agent_requests.auto_approve = auto
+    config.routing.agent_requests.max_tier = max_tier
+    store = AuditStore(tmp_path / "audit.db")
+    invoke(config, store, "Implement objective", goal_id="goal-1")
+    transcript = _goal_transcript_with_request(tmp_path, tier)
+    invoke(
+        config, store, "Implement objective", goal_id="goal-1", turn_id="turn-2",
+        transcript_path=transcript,
+    )
+    return store.latest("same-thread")
+
+
+def test_agent_request_waits_for_the_user_by_default_on_goal_continuations(tmp_path):
+    row = _goal_pair(tmp_path, auto=False)
+    assert row["agent_requested_tier"] is None
+
+
+def test_agent_request_is_auto_approved_on_goal_continuation_when_enabled(tmp_path):
+    row = _goal_pair(tmp_path, auto=True)
+    assert row["agent_requested_tier"] == "smart"
+    assert row["classification_source"] == "agent_request"
+
+
+def test_auto_approval_respects_the_tier_ceiling(tmp_path):
+    row = _goal_pair(tmp_path, auto=True, tier="MAX", max_tier="smart")
+    assert row["agent_requested_tier"] is None
+
+
+def test_auto_approval_stops_after_the_per_session_limit(tmp_path):
+    config = default_config()
+    config.enabled = True
+    config.routing.agent_requests.auto_approve = True
+    config.routing.agent_requests.max_per_session = 1
+    store = AuditStore(tmp_path / "audit.db")
+    invoke(config, store, "Implement objective", goal_id="goal-1")
+    transcript = _goal_transcript_with_request(tmp_path)
+    for turn in ("turn-2", "turn-3"):
+        invoke(
+            config, store, "Implement objective", goal_id="goal-1", turn_id=turn,
+            transcript_path=transcript,
+        )
+    rows = [r for r in store.rows_since(session_id="same-thread")
+            if r["classification_source"] == "agent_request"]
+    assert len(rows) == 1
+
+
+def _interrupt_turn(store, turn_id="turn-1"):
+    payload = {"session_id": "same-thread", "turn_id": turn_id, "hook_event_name": "Interrupt"}
+    codex_interrupt(io.StringIO(json.dumps(payload)), io.StringIO(), store=store)
+
+
+def _failover_config(monkeypatch):
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "test-key")
+    config = default_config()
+    config.enabled = True
+    config.capacity.enabled = True
+    config.routing.classifier.enabled = False
+    config.backends["azure"].enabled = True
+    config.backends["azure"].base_url = "https://example.openai.azure.com/openai/v1"
+    config.backends["azure"].fallback_backend = "gpt"
+    config.routing.backend_by_tier = {name: "azure" for name in config.routing.backend_by_tier}
+    return config
+
+
+def test_retry_after_a_failed_turn_leaves_the_provider_that_failed(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTROUTE_HOME", str(tmp_path / "home"))
+    config = _failover_config(monkeypatch)
+    store = AuditStore(tmp_path / "audit.db")
+    invoke(config, store, "check status")
+    assert store.latest_route("same-thread")["backend"] == "azure"
+    _interrupt_turn(store)
+    from agentroute.provider_failures import record
+
+    record("azure", 422, "invalid_request")
+
+    retry = invoke(config, store, "check status", turn_id="turn-2")
+
+    assert retry["continue"] is True
+    assert store.latest_route("same-thread")["backend"] == "gpt"
+
+
+def test_retry_after_a_plain_interrupt_stays_on_the_same_provider(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTROUTE_HOME", str(tmp_path / "home"))
+    config = _failover_config(monkeypatch)
+    store = AuditStore(tmp_path / "audit.db")
+    invoke(config, store, "check status")
+    _interrupt_turn(store)
+
+    invoke(config, store, "check status", turn_id="turn-2")
+
+    assert store.latest_route("same-thread")["backend"] == "azure"

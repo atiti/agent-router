@@ -213,7 +213,13 @@ def reconcile(config, store, *, client_factory=None) -> dict:
                             ],
                         },
                     )["turn"]
-                return {"state": "admitted", "source_turn": original, "turn": turn["id"]}
+                return {
+                    "state": "admitted",
+                    "source_turn": original,
+                    "turn": turn["id"],
+                    "profile": profile.name,
+                    "model": profile.model,
+                }
             return {"state": "no_candidate"}
     except Exception as error:  # noqa: BLE001 - maintenance must continue on unavailable RPC
         return {"state": "held", "reason": type(error).__name__}

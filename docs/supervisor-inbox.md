@@ -76,6 +76,11 @@ stable persisted occurrence IDs and enqueues changed health sets through blocked
 panes and notification cooldowns. A fresh full poll dispositions superseded health
 sets only after the new set is durable; the evidence identifies the poll/digest.
 
+When the supervisor is actively working and the native inbox is enrolled, the monitor still
+records the health set in the inbox but sends no wake prompt, so it does not interrupt the
+turn. The supervisor reads the set at its next turn. Teams without the native inbox keep the
+existing prompting.
+
 Child entries have `id`, `state` (`running`, `queued`, `waiting`, `stopped`,
 `complete`, `unknown`), `observed_at`, `source`, `reconcile_required`, and
 `observation_ttl_seconds: 120`. The monitor records actual terminal observations;

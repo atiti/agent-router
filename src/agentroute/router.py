@@ -12,6 +12,7 @@ from .classifier import (
     OpenAICompatibleClassifier,
     TierClassifier,
     catalog_age_seconds,
+    normalize_task_type,
 )
 from .claude_models import EFFORT_MODELS, claude_effort
 from .config import AppConfig, ModelTarget, load_config, model_capabilities
@@ -26,7 +27,7 @@ from .models import (
     Tier,
 )
 from .profiles import TurnProfileSelection
-from .provider_selection import inferred_task_type, select_provider
+from .provider_selection import failed_capacity, inferred_task_type, select_provider
 from .providers import backend_readiness
 from .signals import (
     contains_credential,
@@ -277,7 +278,11 @@ class Router:
                 ScoreContribution(
                     code=ReasonCode.AGENT_ESCALATION,
                     weight=0,
-                    detail=f"user approved assistant request for {proposed}",
+                    detail=(
+                        f"auto-approved assistant request for {proposed}"
+                        if context.agent_request_auto
+                        else f"user approved assistant request for {proposed}"
+                    ),
                 )
             )
         elif continues_previous_task(context.latest_prompt):
@@ -406,6 +411,47 @@ class Router:
                     detail=f"{classifier_task_type or 'unknown'} requires at least NORMAL",
                 )
             )
+        bump = self.config.routing.uncertainty_bump
+        if (
+            not manual
+            and bump.enabled
+            and classifier_confidence is not None
+            and classifier_confidence < bump.below_confidence
+            and classifier_task_type is not None
+            and normalize_task_type(classifier_task_type).value in set(bump.task_types)
+            and Tier.FAST <= proposed < Tier.parse(bump.max_tier)
+        ):
+            proposed = Tier(int(proposed) + 1)
+            contributions.append(
+                ScoreContribution(
+                    code=ReasonCode.UNCERTAINTY_BUMP,
+                    weight=0,
+                    detail=(
+                        f"{classifier_task_type} classified at {classifier_confidence:.0%}; "
+                        f"raised to {proposed.name}"
+                    ),
+                )
+            )
+        if (
+            not manual
+            and context.learned_task_floors
+            and classifier_task_type is not None
+        ):
+            learned = context.learned_task_floors.get(
+                normalize_task_type(classifier_task_type).value
+            )
+            if learned is not None and proposed < Tier.parse(learned):
+                proposed = Tier.parse(learned)
+                contributions.append(
+                    ScoreContribution(
+                        code=ReasonCode.LEARNED_FLOOR,
+                        weight=0,
+                        detail=(
+                            f"{classifier_task_type} is often corrected upward; "
+                            f"started at {proposed.name}"
+                        ),
+                    )
+                )
         if (
             not manual
             and inherited
@@ -783,12 +829,22 @@ class Router:
             elif (profile_selection and profile_selection.current is not None
                   and profile_selection.current.capacity.status == "exhausted"):
                 capacity = profile_selection.current.capacity
+        # A provider that just failed the user's turn is skipped on the retry unless this
+        # prompt names a provider; an earlier session preference does not block the fallback.
+        failed_capacity_state = (
+            None if backend_override or context.requested_backend
+            else failed_capacity(context, backend_name)
+        )
+        if failed_capacity_state is not None:
+            capacity = failed_capacity_state
         capacity_blocked = False
         capacity_detail = capacity.detail
         capacity_trigger = capacity.trigger
         capacity_status = capacity.status
         capacity_locked = bool(
-            backend_override or context.requested_backend or context.sticky_backend == backend_name
+            backend_override
+            or context.requested_backend
+            or (context.sticky_backend == backend_name and failed_capacity_state is None)
         )
         if explicit_child_model_mismatch:
             capacity_blocked = True

@@ -293,8 +293,19 @@ def run_once(apply: bool = False) -> dict:
             from .quota_continuation import reconcile
 
             config = load_config()
-            if config.capacity.auto_continue_on_exhaustion:
-                report["quota_continuation"] = reconcile(config, AuditStore())
+            recovery = (
+                reconcile(config, AuditStore())
+                if config.capacity.auto_continue_on_exhaustion
+                else {"state": "disabled"}
+            )
+            try:
+                previous = json.loads(status_path().read_text()).get("quota_continuation", {})
+                last_admission = previous.get("last_admission")
+            except (OSError, ValueError, AttributeError):
+                last_admission = None
+            if recovery["state"] == "admitted":
+                last_admission = {"at": now, **recovery}
+            report["quota_continuation"] = {**recovery, "last_admission": last_admission}
             try:
                 report["waits"]["archived"] = waits.prune()["archived"]
             except (OSError, ValueError) as error:

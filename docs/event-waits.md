@@ -172,8 +172,10 @@ waits without a pause snapshot and mutation guard do not automatically resume a 
 the routing reminder permits independently runnable work and says to retain pending waits
 when the remaining prerequisite is unchanged.
 
-If the durable goal history is unavailable at registration, the wait is registered with
-the goal still active. If the pause succeeds but ownership confirmation fails, registration
+Registration reads the current goal from the app server and saves the pause snapshot
+and the position of its new event with the wait. Older transcript history is outside
+this check. If the session has no readable transcript boundary at registration, the wait
+is registered with the goal still active. If the pause succeeds but ownership confirmation fails, registration
 reports that manual goal resume is required. After a wake is delivered or a wait is cancelled,
 `agentroute wait show` reports the independent `goal_release` result, including an RPC retry,
 a remaining wait, or unverifiable pause ownership.
@@ -205,6 +207,9 @@ fresh event or user input resolves the blocker. Existing paused or limited goals
 
 Enable `capacity.auto_continue_on_exhaustion` in AgentRoute and
 `features.agentroute_quota_continuation` on a compatible shared Codex server.
+Run `agentroute maintenance status` to see the latest recovery check and the most
+recent admitted continuation, including the replacement profile and model. An
+admission means the server accepted the new turn. Check the thread for its result.
 The background maintenance pass considers recent exact account exhaustion
 receipts. It keeps the original model and effort, verifies the account that
 received the quota error, and checks the live capacity and model access of a

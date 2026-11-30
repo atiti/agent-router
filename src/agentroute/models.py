@@ -60,6 +60,8 @@ class ReasonCode(str, Enum):
     MODEL_REASONING_FLOOR = "MODEL_REASONING_FLOOR"
     SUPERVISOR_CAPABILITY_FLOOR = "SUPERVISOR_CAPABILITY_FLOOR"
     FAST_QUALITY_FLOOR = "FAST_QUALITY_FLOOR"
+    UNCERTAINTY_BUMP = "UNCERTAINTY_BUMP"
+    LEARNED_FLOOR = "LEARNED_FLOOR"
     CONTINUATION_CAPABILITY_FLOOR = "CONTINUATION_CAPABILITY_FLOOR"
     RISK_FLOOR = "RISK_FLOOR"
     SESSION_AFFINITY = "SESSION_AFFINITY"
@@ -133,12 +135,15 @@ class RouteContext(BaseModel):
     ongoing_objective: str | None = None
     agent_requested_tier: Tier | None = None
     agent_request_reason_hash: str | None = None
+    agent_request_auto: bool = False
     touched_files: int = 0
     changed_lines: int = 0
     tool_errors: int = 0
     repeated_errors: int = 0
     failed_tests: int = 0
     task_risk_flags: set[str] = Field(default_factory=set)
+    learned_task_floors: dict[str, str] = Field(default_factory=dict)
+    failed_backends: dict[str, str] = Field(default_factory=dict)
     account_id: str | None = None
     rate_limits: dict[str, object] = Field(default_factory=dict)
     backend_daily_spend: dict[str, float] = Field(default_factory=dict)

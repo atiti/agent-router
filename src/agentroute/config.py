@@ -200,6 +200,47 @@ class ProviderSelectionConfig(BaseModel):
     cost_weight: float = Field(default=0.5, ge=0, le=10)
 
 
+class UncertaintyBumpConfig(BaseModel):
+    """Raise the tier one step when the classifier is unsure on consequential work.
+
+    Disabled by default so existing routing is unchanged. The bump never reaches
+    MAX or YOLO and never applies to explicit or manual tier choices.
+    """
+
+    enabled: bool = False
+    below_confidence: float = Field(default=0.70, ge=0, le=1)
+    task_types: list[str] = Field(
+        default_factory=lambda: ["implementation", "debugging", "security", "architecture"]
+    )
+    max_tier: Literal["normal", "smart"] = "smart"
+
+
+class LearnedFloorsConfig(BaseModel):
+    """Start a task type one tier higher once it is repeatedly corrected upward.
+
+    Uses only the local audit history. Disabled by default.
+    """
+
+    enabled: bool = False
+    window_days: int = Field(default=30, ge=1, le=365)
+    min_samples: int = Field(default=20, ge=1)
+    min_bump_rate: float = Field(default=0.25, ge=0, le=1)
+    max_tier: Literal["normal", "smart"] = "smart"
+
+
+class AgentRequestConfig(BaseModel):
+    """Let an agent's visible MODEL_REQUEST apply on unattended goal continuations.
+
+    Off by default: requests otherwise wait for the user's explicit confirmation.
+    Auto-approval never reaches YOLO, stays within ``max_tier`` and stops after
+    ``max_per_session`` agent-request escalations in one session.
+    """
+
+    auto_approve: bool = False
+    max_tier: Literal["normal", "smart", "max"] = "smart"
+    max_per_session: int = Field(default=3, ge=1, le=50)
+
+
 class RoutingConfig(BaseModel):
     mode: Literal["heuristic", "hybrid", "llm"] = "hybrid"
     progress_review_live_switching: bool = False
@@ -210,6 +251,9 @@ class RoutingConfig(BaseModel):
     classifier: ClassifierConfig = Field(default_factory=ClassifierConfig)
     provider_selection: ProviderSelectionConfig = Field(default_factory=ProviderSelectionConfig)
     fast_quality_floor: bool = True
+    uncertainty_bump: UncertaintyBumpConfig = Field(default_factory=UncertaintyBumpConfig)
+    learned_floors: LearnedFloorsConfig = Field(default_factory=LearnedFloorsConfig)
+    agent_requests: AgentRequestConfig = Field(default_factory=AgentRequestConfig)
     continuation_capability_floor: bool = True
     security_daybreak_enabled: bool = False
     backend_by_tier: dict[str, str] = Field(

@@ -605,3 +605,17 @@ def test_doctor_treats_a_stale_account_catalog_as_unverified(tmp_path):
 
     assert check.status == "pass"
     assert "unverified" in check.detail
+
+
+def test_state_access_check_reports_unwritable_state_and_the_fix(tmp_path, monkeypatch):
+    from agentroute import doctor
+
+    monkeypatch.setenv("AGENTROUTE_HOME", str(tmp_path / "agentroute"))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    assert doctor._state_access_check().status == "pass"
+
+    monkeypatch.setattr(doctor.os, "access", lambda *_: False)
+    check = doctor._state_access_check()
+    assert check.status == "warn"
+    assert str(tmp_path / "agentroute") in check.detail
+    assert "writable_roots" in check.detail

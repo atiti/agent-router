@@ -576,3 +576,35 @@ def test_worker_register_preserves_original_binding_on_resume(team, monkeypatch,
         h.save("demo", data)
     with pytest.raises(typer.BadParameter, match="conflicts"):
         h.register("demo", "worker")
+
+
+def test_working_supervisor_with_native_inbox_is_not_prompted_but_keeps_the_alert(
+    team, monkeypatch
+):
+    data = h.load("demo")
+    data["anchor_terminal"] = "supervisor-terminal"
+    data["inbox_consumer"] = {"version": 1}
+    data["messages"]["legacy-unknown"] = {"member": "supervisor", "state": "unknown"}
+    h.save("demo", data)
+    monkeypatch.setattr(h.tui, "panes", lambda _: [{
+        "terminal_id": "supervisor-terminal", "agent_status": "working"}])
+    setup_poll(monkeypatch, {"id": "owned"},
+               {"address": "t1", "state": "live", "status": {"state": "working"}})
+    result = lifecycle.poll("demo", 900, 300)
+    monitor = h.load("demo")["monitor"]
+    assert "message legacy-unknown: delivery unknown; inspect, do not resend" in result["alerts"]
+    assert monitor["supervisor_state"] == "working"
+    assert "inbox" in monitor["notification_hold"]
+    assert not any("Supervisor is working" in alert for alert in result["alerts"])
+
+
+def test_working_supervisor_without_native_inbox_keeps_legacy_prompting(team, monkeypatch):
+    data = h.load("demo")
+    data["anchor_terminal"] = "supervisor-terminal"
+    h.save("demo", data)
+    monkeypatch.setattr(h.tui, "panes", lambda _: [{
+        "terminal_id": "supervisor-terminal", "agent_status": "working"}])
+    setup_poll(monkeypatch, {"id": "owned"},
+               {"address": "t1", "state": "live", "status": {"state": "working"}})
+    lifecycle.poll("demo", 900, 300)
+    assert "notification_hold" not in h.load("demo")["monitor"]

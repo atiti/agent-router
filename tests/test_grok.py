@@ -702,3 +702,71 @@ def test_interleaved_search_and_tool_calls_preserve_active_message():
     assert parsed[-1]["type"] == "response.completed"
     frames = [frame for frame in result.split(b"\n\n") if frame.strip()]
     assert all(frame.count(b"data: ") == 1 for frame in frames)
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "cooldown"),
+    [(422, "invalid_request", False), (402, "payment_required", True),
+     (403, "insufficient_credits", True)],
+)
+def test_upstream_error_is_recorded_for_failover_without_leaking_its_body(
+    tmp_path, monkeypatch, status, code, cooldown
+):
+    import threading
+    import time
+    import urllib.error
+    import urllib.request
+    from email.message import Message
+
+    import agentroute.grok_bridge as bridge
+    from agentroute.grok_usage import read_snapshot
+    from agentroute.provider_failures import failed_since
+
+    monkeypatch.setenv("AGENTROUTE_HOME", str(tmp_path / "route"))
+    monkeypatch.delenv("GROK_AUTH_PATH", raising=False)
+    login(tmp_path)
+    credential = GrokCredential("grok", tmp_path)
+    monkeypatch.setattr(credential, "version", lambda: "1.0.70")
+
+    def upstream(request, *, timeout):
+        body = json.dumps({"error": {"code": code, "message": "the user prompt text"}})
+        raise urllib.error.HTTPError(
+            request.full_url, status, "error", Message(), BytesIO(body.encode())
+        )
+
+    monkeypatch.setattr(bridge, "open_upstream", upstream)
+    server = bridge.GrokServer(0, credential)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    started = time.time() - 1
+    try:
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{server.server_port}/v1/responses",
+            data=json.dumps({"model": "grok-4.7"}).encode(),
+        )
+        with pytest.raises(urllib.error.HTTPError) as error:
+            urllib.request.urlopen(request)
+        assert error.value.code == status
+        assert b"prompt" not in error.value.read()
+        failure = failed_since("grok", started)
+        assert failure["status"] == status and failure["code"] == code
+        assert "prompt" not in json.dumps(failure)
+        blocked = read_snapshot(credential).get("blocked_until", 0) > time.time()
+        assert blocked is cooldown
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_additional_tools_history_item_is_not_sent_to_grok():
+    from agentroute.grok_bridge import translate_request
+
+    history_item = {
+        "type": "additional_tools",
+        "role": "developer",
+        "tools": [{"type": "function", "name": "exec", "parameters": {"type": "object"}}],
+    }
+    user_message = {"type": "message", "role": "user", "content": []}
+    body = translate_request({"model": "grok-4.6", "input": [history_item, user_message]})
+    assert body["input"] == [user_message]
