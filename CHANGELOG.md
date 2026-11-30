@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Pause active goals for waits even when the last goal update is far back in a long session.
+
 - Enable hosted web search and source links on Claude routes when Codex live search is enabled.
 
 - Retry on another provider after a provider error. The Grok and Claude bridges record the failed

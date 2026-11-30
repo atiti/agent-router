@@ -172,8 +172,10 @@ waits without a pause snapshot and mutation guard do not automatically resume a 
 the routing reminder permits independently runnable work and says to retain pending waits
 when the remaining prerequisite is unchanged.
 
-If the durable goal history is unavailable at registration, the wait is registered with
-the goal still active. If the pause succeeds but ownership confirmation fails, registration
+Registration reads the current goal from the app server and saves the pause snapshot
+and the position of its new event with the wait. Older transcript history is outside
+this check. If the session has no readable transcript boundary at registration, the wait
+is registered with the goal still active. If the pause succeeds but ownership confirmation fails, registration
 reports that manual goal resume is required. After a wake is delivered or a wait is cancelled,
 `agentroute wait show` reports the independent `goal_release` result, including an RPC retry,
 a remaining wait, or unverifiable pause ownership.
