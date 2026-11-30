@@ -245,7 +245,7 @@ def test_trigger_file_dropped_by_an_outside_app_fires_the_named_event():
 
 
 def test_cli_registration_pauses_goal_and_cancel_restores_it(monkeypatch):
-    monkeypatch.setattr(waits, "goal_log_position", lambda client, thread, goal: {"fixture": True})
+    monkeypatch.setattr(waits, "goal_log_position", lambda client, thread: {"fixture": True})
     monkeypatch.setattr(waits, "capture_pause_guard", lambda before, goal: before)
     monkeypatch.setattr(waits, "goal_log_unchanged", lambda *args: True)
     client = FakeClient(goal="active")
@@ -709,3 +709,58 @@ def test_retention_is_configurable(monkeypatch):
     assert waits.retention_seconds() == 2 * 86400
     monkeypatch.setenv("AGENTROUTE_WAIT_RETENTION", "nonsense")
     assert waits.retention_seconds() == waits.DEFAULT_RETENTION_SECONDS
+
+
+@pytest.mark.parametrize("user_paused_again", [False, True])
+def test_wait_parks_old_goal_and_only_resumes_its_own_pause(
+    tmp_path, monkeypatch, user_paused_again
+):
+    codex = tmp_path / "codex"
+    monkeypatch.setenv("CODEX_HOME", str(codex))
+    path = codex / "sessions" / "rollout.jsonl"
+    path.parent.mkdir(parents=True)
+
+    def append(kind, **payload):
+        with path.open("a") as stream:
+            stream.write(json.dumps({"type": "event_msg", "payload": {"type": kind, **payload}}))
+            stream.write("\n")
+
+    append("thread_goal_updated", goal={"status": "active"})
+    # A previous record larger than the old scan limit must not prevent parking.
+    append("agent_message", message="x" * waits.MAX_GOAL_TAIL_BYTES)
+
+    class LoggedClient(FakeClient):
+        def request(self, method, params=None):
+            if method == "thread/read":
+                return {"thread": {"path": str(path), "status": {"type": "idle"}, "turns": []}}
+            result = super().request(method, params)
+            if method == "thread/goal/set":
+                append("thread_goal_updated", goal=result["goal"])
+            return result
+
+    client = LoggedClient()
+    monkeypatch.setattr(wait_cli, "_client", lambda: client)
+    response = CliRunner().invoke(app, ["wait", "event", "deploy-done"])
+    assert response.exit_code == 0, response.output
+    wait_id = json.loads(response.output)["id"]
+    parked = waits.find(wait_id)[0]
+    assert client.goal == "paused"
+    assert parked["goal"]["mutation_guard"]
+    if user_paused_again:
+        append(
+            "user_message",
+            internal_chat_message_metadata_passthrough={"content_item_kinds": ["user.goal"]},
+        )
+        append("thread_goal_updated", goal={"status": "paused"})
+
+    waits.triggers_dir().mkdir(parents=True)
+    (waits.triggers_dir() / "deploy-done.json").write_text("{}")
+    waits.tick(lambda: client)
+
+    finished = waits.find(wait_id)[0]
+    assert finished["state"] == "delivered"
+    assert len(client.turn_texts) == 1
+    assert client.goal == ("paused" if user_paused_again else "active")
+    assert finished["goal"]["release"]["state"] == (
+        "ownership_unverified" if user_paused_again else "resumed"
+    )

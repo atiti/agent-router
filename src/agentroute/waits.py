@@ -1264,10 +1264,8 @@ def consume_events(now: float | None = None) -> int:
 MAX_GOAL_TAIL_BYTES = 2_000_000
 
 
-def goal_log_position(
-    client: Any, thread: str, goal: dict[str, Any] | None = None
-) -> dict[str, Any] | None:
-    """Bound the suffix we inspect; absent/rotated/truncated logs cannot prove ownership."""
+def goal_log_position(client: Any, thread: str) -> dict[str, Any] | None:
+    """Bookmark the transcript before reading the live goal and requesting a pause."""
     from .config import codex_home
 
     try:
@@ -1278,30 +1276,14 @@ def goal_log_position(
         path = Path(info["path"]).resolve()
         if not path.is_relative_to(codex_home().resolve() / "sessions"):
             return None
-        deadline = time.monotonic() + 1
-        while True:
-            stat = path.stat()
-            with path.open("rb") as stream:
-                stream.seek(max(0, stat.st_size - MAX_GOAL_TAIL_BYTES))
-                lines = stream.read(MAX_GOAL_TAIL_BYTES).splitlines()
-            if stat.st_size > MAX_GOAL_TAIL_BYTES:
-                lines = lines[1:]
-            entries = [json.loads(line) for line in lines if line]
-            mutations = [
-                e
-                for e in entries
-                if e.get("type") == "event_msg"
-                and (e.get("payload") or {}).get("type") == "thread_goal_updated"
-            ]
-            if goal is None or (
-                mutations
-                and goal_identity(mutations[-1]["payload"].get("goal") or {}) == goal_identity(goal)
-            ):
-                return {"path": str(path), "inode": stat.st_ino, "offset": stat.st_size}
-            if time.monotonic() >= deadline:
-                return None
-            time.sleep(0.05)
-    except (OSError, ValueError, KeyError):
+        with path.open("rb") as stream:
+            stat = os.fstat(stream.fileno())
+            if stat.st_size:
+                stream.seek(stat.st_size - 1)
+                if stream.read(1) != b"\n":
+                    return None
+        return {"path": str(path), "inode": stat.st_ino, "offset": stat.st_size}
+    except (OSError, ValueError, KeyError, TypeError):
         return None
 
 
@@ -1318,6 +1300,8 @@ def _goal_tail(guard: dict[str, Any]) -> list[dict[str, Any]] | None:
         with path.open("rb") as stream:
             stream.seek(guard["offset"])
             tail = stream.read(MAX_GOAL_TAIL_BYTES + 1)
+        if len(tail) > MAX_GOAL_TAIL_BYTES:
+            return None
         return [json.loads(line) for line in tail.splitlines() if line]
     except (OSError, ValueError, KeyError):
         return None
@@ -1375,6 +1359,11 @@ def capture_pause_guard(
     )
     if (
         user_edits
+        or any(
+            e.get("type") == "event_msg"
+            and (e.get("payload") or {}).get("type") == "thread_goal_cleared"
+            for e in tail
+        )
         or len(mutations) != 1
         or goal_identity(mutations[0]["payload"].get("goal") or {}) != goal_identity(paused)
     ):

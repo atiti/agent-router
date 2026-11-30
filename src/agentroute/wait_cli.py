@@ -45,20 +45,33 @@ def _pause_goal(wait: dict[str, Any]) -> str:
             )
             status = goal.get("status")
             if status == "active":
-                before = waits.goal_log_position(client, wait["thread_id"], goal)
+                before = waits.goal_log_position(client, wait["thread_id"])
                 if before is None:
                     return "active (wait registered without a verifiable goal pause)"
+                current = (
+                    client.request(
+                        "thread/goal/get", {"threadId": wait["thread_id"]}
+                    ).get("goal") or {}
+                )
+                if waits.goal_identity(current) != waits.goal_identity(goal):
+                    return "unchanged (goal changed during wait registration)"
                 result = client.request(
                     "thread/goal/set",
                     {"threadId": wait["thread_id"], "origin": "automatic", "status": "paused"},
                 )
                 paused = result.get("goal") or {}
+                expected = {**goal, "status": "paused"}
+                guard = (
+                    waits.capture_pause_guard(before, paused)
+                    if waits.goal_identity(paused) == waits.goal_identity(expected)
+                    else None
+                )
                 waits.update(
                     wait["id"],
                     lambda w: w["goal"].update(
                         paused_by_wait=True,
                         pause_snapshot=paused,
-                        mutation_guard=waits.capture_pause_guard(before, paused),
+                        mutation_guard=guard,
                     ),
                 )
                 current = next(w for w in waits.load() if w["id"] == wait["id"])
