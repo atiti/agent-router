@@ -128,6 +128,12 @@ its decision maker, and what answer will let the work resume. Use **Reply** for 
 and **Review decisions** for a scoped approval. The packet owner records the answer and next
 step. Ordinary conversations outside an enrolled team still need operator follow-up.
 
+**Wake maintenance** in Focus opens the latest scheduled report in Waits. It shows
+unconfirmed and failed wakes first, with their target conversation, any recorded packet
+owner, and the next check to make. Recent exact-receipt recoveries and obsolete-wake
+retirements carry separate evidence. Open the target session to verify its state before
+acting on an unresolved wake.
+
 ## Where the data comes from
 
 The server reads state other components already write. Replies add a record to the local wait

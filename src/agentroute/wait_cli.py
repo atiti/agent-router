@@ -118,8 +118,14 @@ def _register(
             # Observe once now: report a condition that already holds instead of parking,
             # and record the baseline so a change before the first poll is not missed.
             try:
+                if kind == "packet" and spec.get("retire_when_done") is True:
+                    item = waits.read_packet_item(spec)
+                    identity = [item.get("source"), item.get("outcome_key")]
+                    if not all(isinstance(value, str) and value for value in identity):
+                        raise waits.WaitError("packet outcome lacks a stable source identity")
+                    spec["retire_when_done"] = identity
                 met, summary, signature = waits.evaluate(probe)
-            except waits.WaitError as error:
+            except (ValueError, KeyError, TypeError) as error:
                 raise typer.BadParameter(str(error)) from error
             if met:
                 typer.echo(json.dumps({"already_met": True, "result": summary}, indent=2))
@@ -371,7 +377,7 @@ def wait_cancel(wait_id: str) -> None:
 
 @wait_app.command("retire")
 def wait_retire(wait_id: str, reason: str = typer.Option(..., "--reason")) -> None:
-    """Retire an obsolete uncertain wake without delivering it again."""
+    """Retire an obsolete uncertain or failed wake without delivering it again."""
     try:
         wait = waits.retire_unknown(wait_id, reason)
     except waits.WaitError as error:
@@ -511,6 +517,10 @@ def wait_packet(
     thread: str = THREAD,
     timeout: str = typer.Option("8h"),
     note: str = NOTE,
+    retire_when_done: bool = typer.Option(
+        False, "--retire-when-done", help="Allow cleanup of an unresolved completion wake "
+        "when the verified outcome is done and the wake has no follow-up or owned goal pause.",
+    ),
 ) -> None:
     """Wait on exact canonical outcome completion, released step or execution-state change."""
     import re
@@ -521,6 +531,8 @@ def wait_packet(
         raise typer.BadParameter("--until must be complete, released or changed")
     if until == "released" and (not step or not owner):
         raise typer.BadParameter("released requires exact --step and --owner")
+    if retire_when_done and (until != "complete" or note or step or owner):
+        raise typer.BadParameter("--retire-when-done requires a completion wait without follow-up")
     _register(
         "packet",
         {
@@ -530,6 +542,7 @@ def wait_packet(
             "until": until,
             "step": step,
             "owner": owner,
+            **({"retire_when_done": True} if retire_when_done else {}),
         },
         thread,
         timeout,

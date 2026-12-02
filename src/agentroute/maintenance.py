@@ -20,11 +20,12 @@ from . import dashboard_decisions as decisions
 from . import dashboard_packet_routes as routes
 from . import herdr_lifecycle, herdr_team, waits
 from .config import codex_home
-from .dashboard import _rows, packets_root
+from .dashboard import _rows, _wait_view, packets_root, redact
 from .shared_server import state_dir
 from .supervisor_inbox import atomic_write, supervisors
 
 MAX_MONITOR_STARTS = 1
+MAX_WAKE_RETIREMENTS = 5
 QUIET_SECONDS = 30 * 60
 TERMINAL_STATES = {"done", "cancelled"}
 WAIT_STATES = {"waiting_worker", "waiting_external", "coordination_required"}
@@ -268,6 +269,141 @@ def reconcile_packets(teams: list[dict], now: float, monitors: list[dict] | None
     return {"counts": dict(counts), "items": details}
 
 
+def wait_packet_key(wait: dict) -> tuple[str, str, str] | None:
+    spec = wait.get("spec") or {}
+    fields = ("namespace", "packet", "item")
+    if wait.get("kind") != "packet":
+        parts = spec.get("dashboard_packet")
+        if not isinstance(parts, list) or len(parts) != len(fields):
+            return None
+        spec = dict(zip(fields, parts, strict=True))
+    try:
+        return actions.packet_key(spec)
+    except actions.ActionError:
+        return None
+
+
+def retirement_candidate(wait: dict) -> tuple[tuple[str, str, str], dict]:
+    """Require explicit completion-only intent and current authoritative packet evidence."""
+    spec, delivery = wait["spec"], wait["delivery"]
+    identity = spec.get("retire_when_done")
+    if (wait["kind"] != "packet" or spec.get("until") != "complete"
+            or not isinstance(identity, list) or len(identity) != 2 or not all(identity)
+            or (wait.get("outcome") or {}).get("reason") != "condition"
+            or wait.get("note") or wait.get("recipient_read") or wait.get("disposition")
+            or (wait.get("goal") or {}).get("paused_by_wait")
+            or any(field.startswith("dashboard_") for field in spec)
+            or delivery.get("mode") == "native_supervisor_inbox"):
+        raise waits.WaitError("wake requires separate follow-up or lacks completion-only intent")
+    if delivery["state"] == "unknown" and not (delivery.get("history_scan") or {}).get("exhausted"):
+        raise waits.WaitError("receipt scan has not reached the end of history")
+    key = wait_packet_key(wait)
+    if key is None:
+        raise waits.WaitError("wake lacks an exact packet binding")
+    item = actions.read_item(key, root=Path.home() / "workspace")
+    if [item.get("source"), item.get("outcome_key")] != identity:
+        raise waits.WaitError("packet outcome identity changed")
+    if not herdr_lifecycle.completed(item):
+        raise waits.WaitError("completion is unverified or still has an owner or open effect")
+    return key, item
+
+
+def retire_completed_wake(wait: dict, apply: bool) -> str:
+    key, item = retirement_candidate(wait)
+    verified = waits.read_packet_item(wait["spec"], timeout=3)
+    if verified != item:
+        raise waits.WaitError("packet changed during completion verification")
+    reason = f"Verified completion of {'/'.join(key)} at revision {verified['revision']}."
+    if apply:
+        def evidence(current: dict) -> str:
+            if retirement_candidate(current) != (key, verified):
+                raise waits.WaitError("packet changed before retirement")
+            return reason
+
+        # Goal registration takes this lock before the wait registry lock.
+        with waits.goal_transition_lock(wait["thread_id"]):
+            waits.retire_unknown(wait["id"], evidence)
+    return reason
+
+
+def reconcile_wakes(records: list[dict], packets: list[dict], now: float, apply: bool) -> dict:
+    bindings = {row["packet"]: row for row in packets}
+    rows = []
+    retirements = 0
+    for wait in records:
+        delivery = wait.get("delivery") or {}
+        phase = delivery.get("last_error_phase")
+        failure, evidence = "", ""
+        if delivery.get("mode") == "reconciled_admission":
+            state = "recovered"
+            action = "Wake admission was verified in the target conversation."
+            evidence = "A matching user message was found in the thread history."
+        elif delivery.get("state") == "retired":
+            state = "retired"
+            action = "No further wake delivery is scheduled."
+            evidence = (delivery.get("retirement") or {}).get("reason", "")
+        elif wait["state"] == "undeliverable" or (wait["state"] == "fired" and (
+            delivery.get("state") == "unknown" or delivery.get("last_error")
+        )):
+            state = "needs_attention"
+            if delivery.get("state") == "unknown":
+                scan = delivery.get("history_scan") or {}
+                failure = "Wake admission is unconfirmed"
+                if scan.get("exhausted"):
+                    evidence = "The history scan ended without a matching wake receipt."
+                elif scan.get("cursor"):
+                    evidence = "Receipt search will continue from the last checked page."
+                if (phase == "reconcile"
+                        and delivery.get("failed_at", 0) >= delivery.get("reconciled_at", 0)):
+                    evidence += " A recent history read failed."
+                action = ("Check the target conversation and the work it was waiting on. "
+                          "Retire the wake after confirming it is obsolete."
+                          if delivery.get("reconciliation") == "unknown_hold" else
+                          "Check that AgentRoute can read the target conversation so receipt "
+                          "reconciliation can begin.")
+            else:
+                failure = "Wake could not be delivered" if wait["state"] == "undeliverable" else (
+                    "Wake is waiting for its target conversation"
+                )
+                action = ("Check the target conversation or supervisor binding and the work "
+                          "it was waiting on.")
+                if wait["state"] == "undeliverable":
+                    action += " Retire the wake after confirming it is obsolete."
+            if ((wait.get("spec") or {}).get("retire_when_done")
+                    and retirements < MAX_WAKE_RETIREMENTS
+                    and delivery.get("state") in {"unknown", "failed"}):
+                try:
+                    evidence = retire_completed_wake(wait, apply)
+                    retirements += 1
+                    if apply:
+                        state, failure = "retired", ""
+                        action = "No further wake delivery is scheduled."
+                    else:
+                        action = "Eligible for retirement on the next maintenance pass."
+                except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+                    evidence = f"{evidence} {error}".strip()
+        else:
+            continue
+        key = wait_packet_key(wait)
+        packet = "/".join(key) if key else ""
+        owner = bindings.get(packet) or {}
+        view = _wait_view(wait)
+        rows.append((waits.last_activity(wait), {
+            "id": wait["id"], "thread_id": wait["thread_id"],
+            "description": redact(view["description"].removeprefix(wait["id"] + " ")),
+            "note": view["note"], "state": state, "failure": failure, "action": action,
+            "owner": redact(str(owner.get("owner") or "")), "owner_thread": owner.get("thread"),
+            "packet": packet, "evidence": redact(evidence),
+        }))
+    rows.sort(key=lambda row: (row[1]["state"] != "needs_attention", -row[0]))
+    counts = Counter(row["state"] for _, row in rows)
+    return {
+        "counts": {state: counts[state] for state in ("recovered", "retired", "needs_attention")},
+        "items": [row for _, row in rows],
+        "checked_at": now,
+    }
+
+
 def run_once(apply: bool = False) -> dict:
     now = time.time()
     with exclusive(status_path().with_suffix(".lock")) as acquired:
@@ -278,6 +414,11 @@ def run_once(apply: bool = False) -> dict:
         report = {"checked_at": now, "apply": apply, "monitors": monitors,
                   "packets": reconcile_packets(teams, now, monitors)}
         wait_records = waits.load()
+        report["wake_maintenance"] = reconcile_wakes(
+            wait_records, report["packets"]["items"], now, apply
+        )
+        if apply and report["wake_maintenance"]["counts"]["retired"]:
+            wait_records = waits.load()
         pending = sum(w["state"] in {"pending", "fired"} for w in wait_records)
         goal_releases = sum(waits.goal_release_pending(w) for w in wait_records)
         started = waits.ensure_daemon() if apply and (pending or goal_releases) else False

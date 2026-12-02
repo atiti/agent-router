@@ -87,6 +87,19 @@ align-items:center;gap:14px;flex-wrap:wrap}
 .focus-heading{margin:10px 0 18px}
 .focus-heading h2{font-size:28px;letter-spacing:-.7px;line-height:1.1;margin:0}
 .focus-readonly,.focus-maintenance,.focus-section-head p,#focus-review-position{color:var(--dim);font-size:12px}
+.focus-maintenance-links,.wake-counts,.wake-item-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.wake-maintenance{margin:0 0 16px;padding:13px;border:1px solid var(--line);border-radius:10px;background:var(--panel)}
+.wake-maintenance h2{margin:0;font-size:16px}
+.wake-maintenance .meta{white-space:normal;overflow-wrap:anywhere}
+.wake-maintenance-header{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}
+.wake-counts{margin:8px 0}
+.wake-items{list-style:none;padding:0;margin:0}
+.wake-item{border-top:1px solid var(--line);padding:8px 0;overflow-wrap:anywhere}
+.wake-item:last-child{padding-bottom:0}
+.wake-item-head{margin-bottom:3px}
+.wake-item p{margin:4px 0}
+.wake-item details{color:var(--dim);margin-top:5px}
+
 .focus-lanes{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,150px),1fr));
 gap:8px;margin:0 0 24px}
 .focus-lane{display:flex;min-width:0;align-items:center;justify-content:space-between;gap:8px;
@@ -421,7 +434,7 @@ function render(changed){
       <b>${esc(item.title)}</b><em>${esc(item.reason)}</em></div>`).join("");
   $("tiles").hidden = $("attention").hidden = S.tab==="focus";
   if(S.tab==="map"){ if(!changed || changed.includes("agents")) renderMap(); return; }
-  const need = {focus:["focus","agents","packets"], board:["agents"], waits:["waits","agents"], packets:["packets","agents"], usage:["usage","agents","summary"]}[S.tab];
+  const need = {focus:["focus","agents","packets","wake_maintenance"], board:["agents"], waits:["waits","agents","wake_maintenance"], packets:["packets","agents"], usage:["usage","agents","summary"]}[S.tab];
   const view = $("view");
   if(!changed || need.some(name => changed.includes(name))){
     const focused = S.tab==="focus" && view.contains(document.activeElement) ? document.activeElement : null;
@@ -1248,7 +1261,10 @@ function focusView(){
     </button>`).join("");
   return `<div class="focus">
     <div class="focus-heading"><h2>Focus</h2>
-      ${f.maintenance?.fresh ? "" : '<span class="focus-maintenance">Maintenance update overdue</span>'}
+      <div class="focus-maintenance-links">
+        ${f.maintenance?.fresh ? "" : '<span class="focus-maintenance">Maintenance update overdue</span>'}
+        ${wakeMaintenanceLink(f.wake_maintenance || S.snap.wake_maintenance)}
+      </div>
     </div>
     ${packetActionToken ? "" : '<p class="focus-readonly">Read-only view. Open the private dashboard link from AgentRoute to reply or review decisions.</p>'}
     <div class="focus-lanes" role="group" aria-label="Filter by what needs attention">${labels}</div>
@@ -1355,8 +1371,66 @@ function boardView(){
   return columns ? `<div class="board">${columns}</div>` : `<div class="empty">No agents match.</div>`;
 }
 
-function agentLink(id){ const a = agentById(id);
-  return a ? `<a data-agent="${a.id}">${esc(a.title)}</a>` : `<span class="meta">${esc((id||"").slice(0,13))}</span>`; }
+function agentLink(id, label){ const a = agentById(id);
+  return a ? `<a data-agent="${esc(a.id)}">${esc(label || a.title)}</a>` :
+    `<span class="meta">${esc(label || (id||"").slice(0,13))}</span>`; }
+
+const WAKE_STATES = {
+  needs_attention:["Needs attention","blocked"], recovered:["Recovered","working"],
+  retired:["Retired","idle"],
+};
+function wakeCount(report, state){
+  const count = report.counts?.[state];
+  return Number.isSafeInteger(count) && count >= 0 ? count : 0;
+}
+function wakeMaintenanceLink(report){
+  if(!report) return "";
+  const count = wakeCount(report, "needs_attention");
+  return `<button type="button" class="reply-button" data-wake-maintenance aria-label="Wake maintenance${count ? `, ${count} need attention` : ""}">
+    Wake maintenance${count ? ` · ${count} need attention` : ""}
+  </button>`;
+}
+function wakeMaintenanceItem(item){
+  const [state,color] = Object.hasOwn(WAKE_STATES,item.state) ? WAKE_STATES[item.state] :
+    [String(item.state || "Reported").replace(/_/g," "),"idle"];
+  const target = item.thread_id ? agentLink(item.thread_id) : "";
+  const owner = item.owner_thread ? agentLink(item.owner_thread,item.owner) : esc(item.owner);
+  return `<li class="wake-item">
+    <div class="wake-item-head">
+      <span class="chip s" style="--c:var(--${color})">${esc(state)}</span>
+      <b>${esc(item.description || item.id || "Wake")}</b>
+      ${item.id && item.description ? `<code class="meta">${esc(item.id)}</code>` : ""}
+    </div>
+    ${item.failure ? `<p>${esc(item.failure)}</p>` : ""}
+    ${item.action ? `<p><b>Next:</b> ${esc(item.action)}</p>` : ""}
+    ${owner || item.packet || target ? `<p class="meta">${[owner ? `Owner: ${owner}` : "",
+      item.packet ? `Packet: ${esc(item.packet)}` : "", target ? `Session: ${target}` : ""]
+      .filter(Boolean).join(" · ")}</p>` : ""}
+    ${item.note ? `<p class="meta">${esc(item.note)}</p>` : ""}
+    ${item.evidence ? `<details><summary>Evidence</summary><p>${esc(item.evidence)}</p></details>` : ""}
+  </li>`;
+}
+function wakeMaintenanceView(report){
+  if(!report) return "";
+  const time = report.checked_at;
+  const items = Array.isArray(report.items) ? report.items.filter(item => item && typeof item === "object") : [];
+  const actionable = items.filter(item => item.state === "needs_attention");
+  const history = items.filter(item => item.state !== "needs_attention");
+  return `<section class="wake-maintenance" aria-labelledby="wake-maintenance-title">
+    <div class="wake-maintenance-header">
+      <h2 id="wake-maintenance-title" tabindex="-1">Wake maintenance</h2>
+      ${Number.isFinite(time) && time > 0 ? `<span class="meta">Checked ${stamp(time)}</span>` : ""}
+    </div>
+    <div class="wake-counts">
+      ${Object.entries(WAKE_STATES).map(([state,[label,color]]) =>
+        `<span class="chip s" style="--c:var(--${color})">${wakeCount(report,state)} ${label.toLowerCase()}</span>`).join("")}
+    </div>
+    ${actionable.length ? `<ul class="wake-items">${actionable.map(wakeMaintenanceItem).join("")}</ul>` : ""}
+    ${history.length ? `<details class="grp" data-group="wake-history" ${S.expanded.has("g-wake-history") ? "open" : ""}>
+      <summary>Recent maintenance outcomes</summary><ul class="wake-items">${history.map(wakeMaintenanceItem).join("")}</ul>
+    </details>` : ""}
+  </section>`;
+}
 function waitsView(){
   const rows = S.snap.waits.map(w => {
     const left = w.deadline_at - Date.now()/1000, c = w.state==="pending" ? "waiting" : w.state==="undeliverable" ? "blocked" : "idle";
@@ -1367,8 +1441,10 @@ function waitsView(){
       <td class="n">${w.state==="pending" ? (left>0 ? "in "+span(left) : "overdue "+span(-left)) :
         esc(w.outcome||"")+(w.disposition?" → "+esc(w.disposition):"")}<div class="meta">${stamp(w.deadline_at)}</div></td></tr>`;
   }).join("");
-  return rows ? `<table><tr><th>State</th><th>Kind</th><th>Agent and note</th><th>Last check</th><th class="n">Deadline / result</th></tr>${rows}</table>`
-    : `<div class="empty">No waits in this window.</div>`;
+  const maintenance = wakeMaintenanceView(S.snap.wake_maintenance || S.snap.focus?.wake_maintenance);
+  return maintenance + (rows ?
+    `<table><tr><th>State</th><th>Kind</th><th>Agent and note</th><th>Last check</th><th class="n">Deadline / result</th></tr>${rows}</table>` :
+    `<div class="empty">No waits in this window.</div>`);
 }
 
 function packetsView(){
@@ -1533,6 +1609,13 @@ document.addEventListener("click", event => {
   const hit = name => event.target.closest(`[data-${name}]`);
   let el;
   if(hit("review-decisions")) return openDecisionQueue();
+  if(hit("wake-maintenance")){
+    S.tab = "waits";
+    history.replaceState(null,"","#waits");
+    render();
+    $("wake-maintenance-title")?.focus();
+    return;
+  }
   if((el = hit("focus-lane"))){
     S.focusLane = el.dataset.focusLane;
     render();

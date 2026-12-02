@@ -356,6 +356,26 @@ def test_snapshot_joins_threads_routes_goals_waits_and_packets(state):
                                 "stale": 0, "ready": 0}]
 
 
+def test_snapshot_exposes_latest_wake_maintenance_in_focus_and_waits(state):
+    from agentroute.maintenance import status_path
+
+    path = status_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    report = {"checked_at": time.time(), "counts": {"needs_attention": 1}, "items": [
+        {"id": "w-87654321", "state": "needs_attention", "thread_id": WAITER}
+    ]}
+    path.write_text(json.dumps({"checked_at": report["checked_at"], "wake_maintenance": report}))
+    snapshot = state.snapshot()
+    assert snapshot["wake_maintenance"] == snapshot["focus"]["wake_maintenance"] == report
+    assert snapshot["focus"]["maintenance"]["fresh"]
+    sent = {}
+    dashboard_server.changed_sections(snapshot, sent)
+    updated = {**report, "checked_at": report["checked_at"] + 60}
+    patch = dashboard_server.changed_sections({**snapshot, "wake_maintenance": updated}, sent)
+    assert patch == {"wake_maintenance": updated}
+
+
+
 def test_agent_detail_lists_events_turns_and_wait_history(state):
     detail = state.agent(ROOT)
     assert [entry["tool"] for entry in detail["events"]] == [

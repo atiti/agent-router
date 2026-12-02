@@ -42,7 +42,8 @@ MAX_PAYLOAD = 4000
 MAX_STRUCTURED_OUTPUT = 2_000_000
 MAX_DELIVERY_ATTEMPTS = 20
 WAKE_HISTORY_PAGE_SIZE = 5
-WAKE_HISTORY_MAX_PAGES = 8
+WAKE_HISTORY_MAX_PAGES = 2
+WAKE_RECONCILE_INTERVAL = 60
 TICK_SECONDS = 5.0
 IDLE_EXIT_SECONDS = 60.0
 RETAIN_FINISHED_SECONDS = 7 * 24 * 3600
@@ -340,20 +341,22 @@ def cancel(wait_id: str) -> dict[str, Any]:
     return update(wait_id, change)
 
 
-def retire_unknown(wait_id: str, reason: str) -> dict[str, Any]:
-    """Retire an obsolete uncertain wake without asserting whether it ran."""
-    reason = reason.strip()
-    if not reason or len(reason) > MAX_NOTE:
-        raise WaitError(f"give a retirement reason of 1–{MAX_NOTE} characters")
-
+def retire_unknown(
+    wait_id: str, reason: str | Callable[[dict[str, Any]], str]
+) -> dict[str, Any]:
+    """Retire an obsolete wake with its evidence intact."""
     def change(wait: dict[str, Any]) -> None:
         delivery = wait["delivery"]
-        if wait["state"] != "fired" or delivery["state"] != "unknown":
-            raise WaitError(f"wait {wait_id} has no uncertain wake to retire")
-        if delivery.get("reconciliation") != "unknown_hold":
-            raise WaitError(f"wait {wait_id} has not finished its first reconciliation")
+        if (wait["state"], delivery["state"]) == ("fired", "unknown"):
+            if delivery.get("reconciliation") != "unknown_hold":
+                raise WaitError(f"wait {wait_id} has not finished its first reconciliation")
+        elif (wait["state"], delivery["state"]) != ("undeliverable", "failed"):
+            raise WaitError(f"wait {wait_id} has no unresolved wake to retire")
+        evidence = (reason(wait) if callable(reason) else reason).strip()
+        if not evidence or len(evidence) > MAX_NOTE:
+            raise WaitError(f"give a retirement reason of 1–{MAX_NOTE} characters")
         wait["state"] = "cancelled"
-        delivery.update(state="retired", retirement={"reason": reason, "at": time.time()})
+        delivery.update(state="retired", retirement={"reason": evidence, "at": time.time()})
 
     return update(wait_id, change)
 
@@ -414,37 +417,48 @@ def _count(states: dict[str, str]) -> str:
     )
 
 
+def read_packet_item(
+    spec: dict[str, Any], runner: Runner = run_command, *, timeout: float = 30
+) -> dict[str, Any]:
+    script = Path.home() / "workspace/tools/scripts/work_packets.py"
+    code, output = runner(
+        [
+            sys.executable,
+            str(script),
+            "--root",
+            str(Path.home() / "workspace"),
+            "--namespace",
+            spec["namespace"],
+            "status",
+            "--packet",
+            spec["packet"],
+        ],
+        timeout,
+        None,
+    )
+    if code:
+        raise WaitError(f"packet read failed: {output[-300:]}")
+    data = json.loads(output)
+    matches = [i for i in data.get("items", []) if i.get("id") == spec["item"]]
+    if (
+        data.get("namespace") != spec["namespace"]
+        or data.get("id") != spec["packet"]
+        or len(matches) != 1
+    ):
+        raise WaitError("packet identity or outcome not found")
+    return matches[0]
+
+
 def evaluate(wait: dict[str, Any], runner: Runner = run_command) -> tuple[bool, str, str | None]:
     """Return (met, summary, signature). Raises WaitError for a failed observation."""
     spec = wait["spec"]
     kind = wait["kind"]
     if kind == "packet":
-        script = Path.home() / "workspace/tools/scripts/work_packets.py"
-        code, output = runner(
-            [
-                sys.executable,
-                str(script),
-                "--root",
-                str(Path.home() / "workspace"),
-                "--namespace",
-                spec["namespace"],
-                "status",
-                "--packet",
-                spec["packet"],
-            ],
-            30,
-            None,
-        )
-        if code:
-            raise WaitError(f"packet read failed: {output[-300:]}")
-        data = json.loads(output)
-        item = next((i for i in data.get("items", []) if i.get("id") == spec["item"]), None)
-        if (
-            data.get("namespace") != spec["namespace"]
-            or data.get("id") != spec["packet"]
-            or not item
-        ):
-            raise WaitError("packet identity or outcome not found")
+        item = read_packet_item(spec, runner)
+        if spec.get("retire_when_done") and spec["retire_when_done"] != [
+            item.get("source"), item.get("outcome_key")
+        ]:
+            raise WaitError("packet outcome source identity changed")
         step = item.get("next_step") or {}
         pending = any(
             op.get("state") in {"prepared", "unknown"} for op in item.get("operations", {}).values()
@@ -684,33 +698,54 @@ def wake_text(wait: dict[str, Any]) -> str:
     )
 
 
-def _delivered_already(client: Any, wait: dict[str, Any]) -> bool:
+def _scan_wake_history(client: Any, wait: dict[str, Any], scan: dict) -> str | None:
+    from .shared_server import SharedServerError
+
     message_id = wait["delivery"].get("client_message_id")
-    expected_content = [{"type": "text", "text": wake_text(wait)}]
-    cursor = None
+    expected_text = wake_text(wait) if not message_id else None
     for _ in range(WAKE_HISTORY_MAX_PAGES):
-        page = client.request(
-            "thread/turns/list",
-            {"threadId": wait["thread_id"], "cursor": cursor,
-             "limit": WAKE_HISTORY_PAGE_SIZE, "itemsView": "full"},
-        )
+        cursor = scan.get("cursor")
+        try:
+            page = client.request(
+                "thread/turns/list",
+                {"threadId": wait["thread_id"], "cursor": cursor,
+                 "limit": WAKE_HISTORY_PAGE_SIZE, "itemsView": "full"},
+            )
+        except SharedServerError as error:
+            if cursor and "invalid cursor" in str(error).lower():
+                # Compaction or rollback can remove the anchor. Start a fresh sweep.
+                scan.update(cursor=None, exhausted=False)
+            raise
         for turn in page["data"]:
             for item in turn.get("items") or []:
                 if item.get("type") != "userMessage":
                     continue
                 if message_id:
-                    if item.get("clientId") == message_id:
-                        return True
-                elif not item.get("clientId"):
+                    matched = item.get("clientId") == message_id
+                else:
                     content = item.get("content") or []
-                    if len(content) == 1 and all(
-                        content[0].get(k) == v for k, v in expected_content[0].items()
-                    ):
-                        return True
-        cursor = page.get("nextCursor")
-        if not cursor:
+                    matched = (not item.get("clientId") and len(content) == 1
+                               and content[0].get("type") == "text"
+                               and content[0].get("text") == expected_text)
+                if matched:
+                    return turn["id"]
+        next_cursor = page.get("nextCursor")
+        if next_cursor and next_cursor == cursor:
+            scan.update(cursor=None, exhausted=False)
+            raise WaitError("wake history cursor did not advance")
+        scan.update(cursor=next_cursor, exhausted=not next_cursor)
+        if not next_cursor:
             break
-    return False
+    return None
+
+
+def _delivery_ready_at(delivery: dict[str, Any]) -> float:
+    def retry_at(counter: str, timestamp: str) -> float:
+        count = delivery.get(counter, 0)
+        return delivery.get(timestamp, 0) + min(300, 5 * 2 ** min(count, 6)) if count else 0
+
+    # Failures before turn/start may leave the attempt counter at zero.
+    return max(retry_at("attempts", "at"), retry_at("failures", "failed_at"))
 
 
 def deliver(
@@ -730,13 +765,7 @@ def deliver(
                 release_goal(find(wait["id"])[0], client_factory, now)
             return owner
     if delivery["state"] != "delivered":
-        backoff = min(300, 5 * 2 ** min(delivery["attempts"], 6)) if delivery["attempts"] else 0
-        if now - delivery.get("at", 0) < backoff:
-            return "backoff"
-        # Transport failures (e.g. thread/resume refused because another process holds the
-        # thread's writer lock) never reach the attempt counter, so back them off separately.
-        failures = delivery.get("failures", 0)
-        if failures and now - delivery.get("failed_at", 0) < min(300, 5 * 2 ** min(failures, 6)):
+        if now < _delivery_ready_at(delivery):
             return "backoff"
         if delivery["state"] != "unknown" and delivery["attempts"] >= MAX_DELIVERY_ATTEMPTS:
 
@@ -747,27 +776,30 @@ def deliver(
             update(wait["id"], give_up)
             return "failed"
     phase = "connect"
+    scan = dict(delivery.get("history_scan") or {})
+    if scan.get("cursor") is None:
+        scan["exhausted"] = False
     try:
         with client_factory() as client:
             if delivery["state"] == "unknown":
-                if now - delivery.get("reconciled_at", 0) < 60:
+                if now - delivery.get("reconciled_at", 0) < WAKE_RECONCILE_INTERVAL:
                     return "unknown_hold"
                 phase = "reconcile"
-                admitted = _delivered_already(client, wait)
+                turn_id = _scan_wake_history(client, wait, scan)
 
                 def reconcile(current: dict[str, Any]) -> None:
                     # Preserve a retirement recorded while history was being read.
                     if current["state"] != "fired" or current["delivery"]["state"] != "unknown":
                         return
-                    if admitted:
+                    current["delivery"].update(history_scan=scan, reconciled_at=now)
+                    if turn_id:
                         current["delivery"].update(
-                            state="delivered", at=now, mode="reconciled_admission"
+                            state="delivered", at=now, mode="reconciled_admission",
+                            turn_id=turn_id,
                         )
                         current["state"] = "delivered"
                     else:
-                        current["delivery"].update(
-                            reconciliation="unknown_hold", reconciled_at=now
-                        )
+                        current["delivery"]["reconciliation"] = "unknown_hold"
 
                 wait = update(wait["id"], reconcile)
                 if wait["state"] != "delivered":
@@ -830,15 +862,21 @@ def deliver(
         return "delivered"
     except Exception as error:  # noqa: BLE001 - every transport failure is retried with backoff
         message = str(error)[:300]
-        update(
-            wait["id"],
-            lambda w: w["delivery"].update(
+
+        def record_failure(current: dict[str, Any]) -> None:
+            if current["state"] != "fired":
+                return
+            current_delivery = current["delivery"]
+            current_delivery.update(
                 last_error=message,
                 last_error_phase=phase,
-                failures=w["delivery"].get("failures", 0) + 1,
+                failures=current_delivery.get("failures", 0) + 1,
                 failed_at=now,
-            ),
-        )
+            )
+            if phase == "reconcile":
+                current_delivery.update(history_scan=scan, reconciled_at=now)
+
+        update(wait["id"], record_failure)
         return "error"
 
 
@@ -947,7 +985,7 @@ def last_activity(wait: dict[str, Any]) -> float:
 
 def archivable(wait: dict[str, Any], now: float, retention: float) -> bool:
     """Only settled terminal waits past retention; anything unresolved stays."""
-    if wait.get("state") not in TERMINAL_STATES:
+    if wait.get("state") not in TERMINAL_STATES or wait["state"] == "undeliverable":
         return False
     if (wait.get("delivery") or {}).get("state", "none") not in SETTLED_DELIVERY_STATES:
         return False
@@ -1051,7 +1089,16 @@ def tick(
     """One daemon pass. Returns the number of waits still needing attention."""
     consume_triggers()
     check_pending(runner, now)
-    for wait in [w for w in load() if w["state"] == "fired"]:
+    fired = [w for w in load() if w["state"] == "fired"]
+    # Process due work before history reads. Old uncertain records cannot monopolize a pass.
+    for wait in fired:
+        if wait["delivery"]["state"] != "unknown":
+            deliver(wait, client_factory, now)
+    now = time.time() if now is None else now
+    due = (w for w in fired if w["delivery"]["state"] == "unknown"
+           and now >= _delivery_ready_at(w["delivery"])
+           and now - w["delivery"].get("reconciled_at", 0) >= WAKE_RECONCILE_INTERVAL)
+    for wait in sorted(due, key=lambda w: w["delivery"].get("reconciled_at", 0))[:1]:
         deliver(wait, client_factory, now)
     for wait in load():
         if goal_release_pending(wait):

@@ -978,11 +978,15 @@ class Collector:
         annotate_supervision(focus, now)
         from .shared_server import state_dir
 
+        wake_maintenance = None
         try:
             maintenance = json.loads((state_dir() / "maintenance" / "status.json").read_text())
             checked = maintenance.get("checked_at")
             if isinstance(checked, (int, float)):
                 focus["maintenance"] = {"checked_at": checked, "fresh": 0 <= now - checked <= 150}
+            if isinstance(maintenance.get("wake_maintenance"), dict):
+                wake_maintenance = maintenance["wake_maintenance"]
+                focus["wake_maintenance"] = wake_maintenance
         except (OSError, ValueError, AttributeError):
             pass
         return {
@@ -1009,6 +1013,7 @@ class Collector:
                 key=lambda wait: (wait["state"] != "pending", -wait["created_at"])),
             "packets": packets,
             "focus": focus,
+            "wake_maintenance": wake_maintenance,
             "usage": usage,
             "sources": {
                 "codex_threads": state.exists(),

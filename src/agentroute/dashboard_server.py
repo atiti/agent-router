@@ -27,7 +27,8 @@ PUSH_SECONDS = 2.0
 ACTIONS = "/api/packet-actions"
 MAX_ACTION_BODY = 24_576
 LOOPBACK_NAMES = {"127.0.0.1", "localhost", "::1"}
-SECTIONS = ("summary", "focus", "agents", "attention", "waits", "packets", "usage", "sources")
+SECTIONS = ("summary", "focus", "agents", "attention", "waits", "wake_maintenance",
+            "packets", "usage", "sources")
 
 
 def changed_sections(snapshot: dict[str, Any], sent: dict[str, str]) -> dict[str, Any]:

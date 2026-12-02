@@ -4,6 +4,9 @@
 
 - Add `agentroute wait retire` for obsolete uncertain wakes and record the failing
   phase of wake delivery. An ambiguous direct wake stays on its original reconciliation path.
+- Resume uncertain wake receipt scans across daemon restarts. Periodic maintenance retires
+  opted-in completion-only wakes with verified packet evidence, and Focus and Waits show
+  unresolved wakes and recent recovery receipts.
 
 ## 0.5.96 — 2026-11-30
 
