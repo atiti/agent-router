@@ -29,6 +29,7 @@ class FakeClient:
         self.fail_turn = fail_turn
         self.calls: list[tuple[str, Any]] = []
         self.turn_texts: list[str] = []
+        self.message_client_id: str | None = None
 
     def __enter__(self):
         return self
@@ -49,6 +50,7 @@ class FakeClient:
             self.loaded = True
             return {}
         if method == "turn/start":
+            self.message_client_id = params["clientUserMessageId"]
             if self.fail_turn:
                 raise TimeoutError("timed out waiting for turn/start")
             self.turn_texts.append(params["input"][0]["text"])
@@ -57,9 +59,22 @@ class FakeClient:
             return {
                 "thread": {
                     "status": {"type": "idle"},
-                    "turns": [{"items": [{"text": text} for text in self.turn_texts]}],
                 }
             }
+        if method == "thread/turns/list":
+            if params["cursor"] is None:
+                # The receipt is on a later page. An exact copy with another ID
+                # must not be used to settle the wake.
+                return {"data": [{"items": [
+                    {"type": "userMessage", "clientId": "other-id",
+                     "content": [{"type": "text", "text": text}]}
+                    for text in self.turn_texts
+                ]}], "nextCursor": "next"}
+            return {"data": [{"items": [
+                {"type": "userMessage", "clientId": self.message_client_id,
+                 "content": [{"type": "text", "text": text}]}
+                for text in self.turn_texts if text.startswith("[agentroute wait-event ")
+            ]}], "nextCursor": None}
         raise AssertionError(method)
 
     def methods(self) -> list[str]:
@@ -205,6 +220,9 @@ def test_unknown_delivery_is_reconciled_before_any_resend():
     client.turn_texts.append(waits.wake_text(wait))
     waits.tick(lambda: client, now=1100)
     assert waits.load()[0]["state"] == "delivered" and len(client.turn_texts) == 1
+    calls = [p for method, p in client.calls if method == "thread/turns/list"]
+    assert [p["cursor"] for p in calls] == [None, "next"]
+    assert all(p["limit"] == 5 and p["itemsView"] == "full" for p in calls)
 
 
 def test_refused_resume_backs_off_instead_of_retrying_every_tick():
@@ -428,14 +446,54 @@ def test_keyed_event_before_registration_retries_and_new_generation():
 
 
 def test_unknown_admission_with_missing_history_never_resends():
-    waits.register(THREAD, "timer", {}, timeout=1, now=1000)
+    wait = waits.register(THREAD, "timer", {}, timeout=1, now=1000)
     client = FakeClient(fail_turn=True)
     waits.tick(lambda: client, now=1002)
     client.fail_turn = False
+    client.turn_texts.append(waits.wake_text(wait))
+    client.message_client_id = "other-id"
     for now in (1100, 1500, 2000):
         waits.tick(lambda: client, now=now)
     assert client.methods().count("turn/start") == 1
     assert waits.load()[0]["delivery"]["reconciliation"] == "unknown_hold"
+
+
+def test_retire_obsolete_wake_preserves_failure_and_current_wait(monkeypatch):
+    old = waits.register(THREAD, "timer", {}, timeout=1, now=1000)
+    client = FakeClient(fail_turn=True)
+    waits.tick(lambda: client, now=1002)
+    original = waits.lookup(old["id"])
+    assert original["delivery"]["last_error_phase"] == "start_turn"
+    with pytest.raises(waits.WaitError, match="first reconciliation"):
+        waits.retire_unknown(old["id"], "Obsolete")
+
+    def reject_inbox(*args):
+        pytest.fail("Unknown direct admission cannot switch to inbox delivery")
+
+    monkeypatch.setattr(waits, "deliver_supervisor_inbox", reject_inbox)
+    client.fail_turn = False
+    waits.tick(lambda: client, now=1100)
+    stale = waits.lookup(old["id"])
+    current = waits.register(THREAD, "event", {"name": "activation"})
+    result = CliRunner().invoke(app, ["wait", "retire", old["id"], "--reason", "New handoff"])
+    assert result.exit_code == 0, result.output
+    retired = waits.lookup(old["id"])
+    assert retired["state"] == "cancelled"
+    assert retired["delivery"]["state"] == "retired"
+    assert retired["delivery"]["last_error"] == original["delivery"]["last_error"]
+    assert retired["outcome"] == original["outcome"]
+    assert retired["delivery"]["retirement"]["reason"] == "New handoff"
+    assert waits.lookup(current["id"]) == current
+    assert waits.archivable(retired, waits.last_activity(retired) + 60, 60)
+
+    def late_receipt(*args):
+        return True
+
+    monkeypatch.setattr(waits, "_delivered_already", late_receipt)
+    assert waits.deliver(stale, lambda: client, now=1200) == "cancelled"
+    assert waits.lookup(old["id"]) == retired
+    assert client.methods().count("turn/start") == 1
+    assert "thread/goal/set" not in client.methods()
 
 
 def test_recipient_receipts_require_target_and_admission():

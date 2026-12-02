@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Add `agentroute wait retire` for obsolete uncertain wakes and record the failing
+  phase of wake delivery. An ambiguous direct wake stays on its original reconciliation path.
+
 ## 0.5.96 — 2026-11-30
 
 - Pin Codex runtime v76 for opt-in ChatGPT account exhaustion recovery. Eligible shared-server
