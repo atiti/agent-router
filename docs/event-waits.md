@@ -143,6 +143,12 @@ one-day behavior and are intended for simple one-shot signals.
 
 ## Verify receipt and follow-up
 
+When an uncertain wake is obsolete and the operator has reconciled the underlying
+work, run `agentroute wait retire WAIT_ID --reason "Evidence that the wake is obsolete"`.
+This keeps the trigger result and delivery error in the wait record and stops further
+delivery checks. AgentRoute releases a goal pause only if it can verify this wait owns it.
+Fresh delivery failures include the failed phase in `delivery.last_error_phase`.
+
 ```sh
 agentroute wait show w-1a2b3c4d
 agentroute wait resolve w-1a2b3c4d --action waiting --reason "Owner handoff still pending"

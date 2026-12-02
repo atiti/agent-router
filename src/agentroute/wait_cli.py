@@ -369,6 +369,19 @@ def wait_cancel(wait_id: str) -> None:
     typer.echo(f"Cancelled {wait_id}")
 
 
+@wait_app.command("retire")
+def wait_retire(wait_id: str, reason: str = typer.Option(..., "--reason")) -> None:
+    """Retire an obsolete uncertain wake without delivering it again."""
+    try:
+        wait = waits.retire_unknown(wait_id, reason)
+    except waits.WaitError as error:
+        raise typer.BadParameter(str(error)) from error
+    waits.release_goal(wait, _client)
+    if waits.goal_release_pending(waits.find(wait_id)[0]):
+        waits.ensure_daemon()
+    typer.echo(f"Retired {wait_id}")
+
+
 def _payload(message: str, message_file: Path | None) -> str:
     if message_file is not None:
         with message_file.open(errors="replace") as stream:

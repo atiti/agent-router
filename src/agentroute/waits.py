@@ -50,7 +50,7 @@ RETAIN_FINISHED_SECONDS = 7 * 24 * 3600
 DEFAULT_RETENTION_SECONDS = 6 * 3600
 PRUNE_INTERVAL_SECONDS = 5 * 60
 TERMINAL_STATES = frozenset({"delivered", "cancelled", "undeliverable"})
-SETTLED_DELIVERY_STATES = frozenset({"none", "delivered", "failed"})
+SETTLED_DELIVERY_STATES = frozenset({"none", "delivered", "failed", "retired"})
 ARCHIVE_NAME = "waits-archive.jsonl"
 WAIT_ID_PATTERN = re.compile(r"^w-[0-9a-f]{8}$")
 DEFAULT_INTERVALS = {"pr": 60, "run": 60, "file": 5, "url": 60, "command": 60, "packet": 5}
@@ -334,6 +334,24 @@ def cancel(wait_id: str) -> dict[str, Any]:
             raise WaitError(f"wait {wait_id} is already {wait['state']}")
         wait["state"] = "cancelled"
         wait["outcome"] = {"reason": "cancelled", "evidence": "", "at": time.time()}
+
+    return update(wait_id, change)
+
+
+def retire_unknown(wait_id: str, reason: str) -> dict[str, Any]:
+    """Retire an obsolete uncertain wake without asserting whether it ran."""
+    reason = reason.strip()
+    if not reason or len(reason) > MAX_NOTE:
+        raise WaitError(f"give a retirement reason of 1–{MAX_NOTE} characters")
+
+    def change(wait: dict[str, Any]) -> None:
+        delivery = wait["delivery"]
+        if wait["state"] != "fired" or delivery["state"] != "unknown":
+            raise WaitError(f"wait {wait_id} has no uncertain wake to retire")
+        if delivery.get("reconciliation") != "unknown_hold":
+            raise WaitError(f"wait {wait_id} has not finished its first reconciliation")
+        wait["state"] = "cancelled"
+        delivery.update(state="retired", retirement={"reason": reason, "at": time.time()})
 
     return update(wait_id, change)
 
@@ -668,7 +686,14 @@ def _delivered_already(client: Any, wait: dict[str, Any]) -> bool:
     thread = client.request("thread/read", {"threadId": wait["thread_id"], "includeTurns": True})[
         "thread"
     ]
-    return WAKE_MARKER.format(id=wait["id"]) in json.dumps(thread.get("turns") or [])
+    prefix = WAKE_MARKER.format(id=wait["id"]) + " Automatic wake from AgentRoute,"
+    return any(
+        part.get("type") == "text" and part.get("text", "").startswith(prefix)
+        for turn in thread.get("turns") or []
+        for item in turn.get("items") or []
+        if item.get("type") == "userMessage"
+        for part in item.get("content") or []
+    )
 
 
 def deliver(
@@ -677,7 +702,11 @@ def deliver(
     """Start one turn for a fired wait and reactivate a goal this wait paused."""
     now = time.time() if now is None else now
     delivery = wait["delivery"]
-    if delivery["state"] != "delivered":
+    if wait["state"] != "fired":
+        return wait["state"]
+    # An ambiguous direct admission must reconcile on its original route even
+    # if this thread has since enrolled in the supervisor inbox.
+    if delivery["state"] not in {"delivered", "unknown"}:
         owner = deliver_supervisor_inbox(wait, now)
         if owner is not None:
             if owner == "delivered":
@@ -692,7 +721,7 @@ def deliver(
         failures = delivery.get("failures", 0)
         if failures and now - delivery.get("failed_at", 0) < min(300, 5 * 2 ** min(failures, 6)):
             return "backoff"
-        if delivery["attempts"] >= MAX_DELIVERY_ATTEMPTS:
+        if delivery["state"] != "unknown" and delivery["attempts"] >= MAX_DELIVERY_ATTEMPTS:
 
             def give_up(current: dict[str, Any]) -> None:
                 current["delivery"]["state"] = "failed"
@@ -700,26 +729,35 @@ def deliver(
 
             update(wait["id"], give_up)
             return "failed"
+    phase = "connect"
     try:
         with client_factory() as client:
             if delivery["state"] == "unknown":
                 if now - delivery.get("reconciled_at", 0) < 60:
                     return "unknown_hold"
-                if not _delivered_already(client, wait):
-                    update(
-                        wait["id"],
-                        lambda w: w["delivery"].update(
+                phase = "reconcile"
+                admitted = _delivered_already(client, wait)
+
+                def reconcile(current: dict[str, Any]) -> None:
+                    # Preserve a retirement recorded while history was being read.
+                    if current["state"] != "fired" or current["delivery"]["state"] != "unknown":
+                        return
+                    if admitted:
+                        current["delivery"].update(
+                            state="delivered", at=now, mode="reconciled_admission"
+                        )
+                        current["state"] = "delivered"
+                    else:
+                        current["delivery"].update(
                             reconciliation="unknown_hold", reconciled_at=now
-                        ),
-                    )
-                    return "unknown_hold"
-                delivery = update(
-                    wait["id"],
-                    lambda w: w["delivery"].update(
-                        state="delivered", at=now, mode="reconciled_admission"
-                    ),
-                )["delivery"]
+                        )
+
+                wait = update(wait["id"], reconcile)
+                if wait["state"] != "delivered":
+                    return "unknown_hold" if wait["state"] == "fired" else wait["state"]
+                delivery = wait["delivery"]
             if delivery["state"] != "delivered":
+                phase = "prepare_thread"
                 loaded = client.request("thread/loaded/list", {})
                 loaded_ids = loaded.get("data", loaded) if isinstance(loaded, dict) else loaded
                 if wait["thread_id"] not in loaded_ids:
@@ -737,12 +775,14 @@ def deliver(
                     else ("new_turn" if status == "idle" else "admitted_unknown_mode")
                 )
                 # Persist intent first: an unknown outcome is reconciled, never blindly resent.
+                phase = "write_intent"
                 update(
                     wait["id"],
                     lambda w: w["delivery"].update(
                         state="unknown", attempts=w["delivery"]["attempts"] + 1, at=now
                     ),
                 )
+                phase = "start_turn"
                 result = client.request(
                     "turn/start",
                     {
@@ -752,13 +792,20 @@ def deliver(
                     },
                 )
                 turn_id = (result.get("turn") or {}).get("id")
-                update(
+                phase = "write_receipt"
+                wait = update(
                     wait["id"],
-                    lambda w: w["delivery"].update(
-                        state="delivered", turn_id=turn_id, at=now, mode=mode
+                    lambda w: (
+                        w["delivery"].update(
+                            state="delivered", turn_id=turn_id, at=now, mode=mode
+                        ),
+                        w.update(state="delivered"),
                     ),
                 )
-        wait = update(wait["id"], lambda w: w.update(state="delivered"))
+        if wait["state"] != "delivered":
+            # Recover a receipt written by older versions before the final state update.
+            wait = update(wait["id"], lambda w: w.update(state="delivered"))
+        phase = "release_goal"
         release_goal(wait, client_factory, now)
         return "delivered"
     except Exception as error:  # noqa: BLE001 - every transport failure is retried with backoff
@@ -767,6 +814,7 @@ def deliver(
             wait["id"],
             lambda w: w["delivery"].update(
                 last_error=message,
+                last_error_phase=phase,
                 failures=w["delivery"].get("failures", 0) + 1,
                 failed_at=now,
             ),
@@ -869,6 +917,7 @@ def last_activity(wait: dict[str, Any]) -> float:
         (wait.get("outcome") or {}).get("at"),
         (wait.get("delivery") or {}).get("at"),
         (wait.get("delivery") or {}).get("failed_at"),
+        ((wait.get("delivery") or {}).get("retirement") or {}).get("at"),
         (wait.get("recipient_read") or {}).get("at"),
         (wait.get("disposition") or {}).get("at"),
         (goal.get("release") or {}).get("at"),
