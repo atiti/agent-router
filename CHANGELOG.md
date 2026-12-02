@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Honor routing tags after a portable checkpoint falls outside the previous 64 MiB scan window.
+  Scan backward in bounded chunks and keep native ownership checks for unverified histories.
+
 ## 0.5.96 — 2026-11-30
 
 - Pin Codex runtime v76 for opt-in ChatGPT account exhaustion recovery. Eligible shared-server
