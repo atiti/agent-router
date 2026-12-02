@@ -143,14 +143,28 @@ one-day behavior and are intended for simple one-shot signals.
 
 ## Verify receipt and follow-up
 
-When an uncertain wake is obsolete and the operator has reconciled the underlying
-work, run `agentroute wait retire WAIT_ID --reason "Evidence that the wake is obsolete"`.
-This keeps the trigger result and delivery error in the wait record and stops further
-delivery checks. AgentRoute releases a goal pause only if it can verify this wait owns it.
-Fresh delivery failures include the failed phase in `delivery.last_error_phase`.
-New wakes carry a client message ID so a lost reply can be reconciled against
-paginated recent history. A search without a matching receipt leaves the wake
-uncertain and does not authorize a retry.
+When an uncertain or undeliverable wake is obsolete and the operator has reconciled
+its work, run `agentroute wait retire WAIT_ID --reason "Evidence that the wake is obsolete"`.
+This keeps the trigger result and delivery error and stops further delivery checks.
+AgentRoute releases a goal pause only if it can verify this wait owns it.
+
+New wakes carry a client message ID. After a lost reply, the daemon checks for that
+exact receipt in bounded pages, saving its cursor across passes and daemon restarts.
+It records the matching turn if found. If a history sweep finds no receipt, delivery
+stays uncertain. An uncertain wake is never sent again.
+
+The existing macOS maintenance schedule checks cleanup every minute. A new packet
+completion wait can opt in with `agentroute wait packet --namespace N --packet P
+--item I --retire-when-done`. Use this only when the wake has no separate follow-up.
+Maintenance requires the same canonical outcome with verified criteria and gates,
+no current owner claim or unresolved external operation, and no wait-owned goal pause.
+An uncertain wake also needs a completed history sweep. Deadline wakes, dashboard
+requests and older waits without this opt-in stay visible for review. Failed wakes
+stay in the active registry until explicitly retired or otherwise reconciled.
+
+See Focus → **Wake maintenance** or `agentroute maintenance status` for unresolved
+wakes and recent recovery and retirement receipts. `agentroute maintenance run`
+previews maintenance without changing wait state.
 
 ```sh
 agentroute wait show w-1a2b3c4d

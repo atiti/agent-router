@@ -95,8 +95,10 @@ def run(
     from . import maintenance
 
     result = maintenance.run_once(apply=apply)
-    if summary and "packets" in result:
-        result["packets"] = {k: v for k, v in result["packets"].items() if k != "items"}
+    if summary:
+        for section in ("packets", "wake_maintenance"):
+            if section in result:
+                result[section].pop("items", None)
     typer.echo(json.dumps(result, indent=None if summary else 2, default=str))
 
 

@@ -65,12 +65,12 @@ class FakeClient:
             if params["cursor"] is None:
                 # The receipt is on a later page. An exact copy with another ID
                 # must not be used to settle the wake.
-                return {"data": [{"items": [
+                return {"data": [{"id": "turn-1", "items": [
                     {"type": "userMessage", "clientId": "other-id",
                      "content": [{"type": "text", "text": text}]}
                     for text in self.turn_texts
                 ]}], "nextCursor": "next"}
-            return {"data": [{"items": [
+            return {"data": [{"id": "turn-1", "items": [
                 {"type": "userMessage", "clientId": self.message_client_id,
                  "content": [{"type": "text", "text": text}]}
                 for text in self.turn_texts if text.startswith("[agentroute wait-event ")
@@ -414,6 +414,25 @@ def test_packet_wait_ignores_checkpoints_and_requires_exact_safe_handoff():
     assert len(current["observations"]["history"]) == 3
 
 
+def test_completion_only_wait_binds_outcome_source_and_rejects_follow_up(monkeypatch):
+    monkeypatch.setattr(wait_cli, "_client", lambda: FakeClient(goal=None))
+    packet = packet_payload()
+    item = packet["items"][0]
+    item.update(source="source", outcome_key="outcome")
+    monkeypatch.setattr(waits, "read_packet_item", lambda *args: item)
+    args = ["wait", "packet", "--namespace", "private", "--packet", "fixture",
+            "--item", "worker", "--retire-when-done"]
+    rejected = CliRunner().invoke(app, [*args, "--note", "Deploy afterward"])
+    assert rejected.exit_code == 2
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0, result.output
+    [wait] = waits.load()
+    assert wait["spec"]["retire_when_done"] == ["source", "outcome"]
+    item["outcome_key"] = "replacement"
+    with pytest.raises(waits.WaitError, match="identity changed"):
+        waits.evaluate(wait)
+
+
 def test_probe_errors_survive_recovery_and_history_is_bounded():
     waits.register(
         THREAD, "pr", {"repo": "a/b", "number": 1, "until": "checks"}, timeout=1000, now=1000
@@ -458,6 +477,77 @@ def test_unknown_admission_with_missing_history_never_resends():
     assert waits.load()[0]["delivery"]["reconciliation"] == "unknown_hold"
 
 
+def test_receipt_scan_keeps_progress_across_daemon_restarts():
+    wait = waits.register(THREAD, "timer", {}, timeout=1, now=1000)
+    first_client = FakeClient(fail_turn=True)
+    waits.tick(lambda: first_client, now=1002)
+    message_id = waits.lookup(wait["id"])["delivery"]["client_message_id"]
+
+    class HistoryClient(FakeClient):
+        def request(self, method, params=None):
+            if method == "thread/turns/list":
+                self.calls.append((method, params))
+                page = int(params["cursor"] or "0")
+                item = {"type": "userMessage", "clientId": message_id if page == 10 else "other"}
+                return {"data": [{"id": f"turn-{page}", "items": [item]}],
+                        "nextCursor": str(page + 1)}
+            return super().request(method, params)
+
+    for page in range(0, 11, 2):
+        client = HistoryClient()
+        waits.tick(lambda client=client: client, now=1100 + 60 * page)
+        scanned = [int(params["cursor"] or "0") for method, params in client.calls
+                   if method == "thread/turns/list"]
+        assert scanned == ([page, page + 1] if page < 10 else [10])
+        assert "turn/start" not in client.methods()
+        if page < 10:
+            assert waits.lookup(wait["id"])["delivery"]["history_scan"]["cursor"] == str(page + 2)
+    receipt = waits.lookup(wait["id"])
+    assert receipt["state"] == "delivered"
+    assert receipt["delivery"]["turn_id"] == "turn-10"
+    assert first_client.methods().count("turn/start") == 1
+
+
+def test_invalid_history_cursor_restarts_search_without_admitting_another_wake():
+    from agentroute.shared_server import SharedServerError
+
+    wait = waits.register(THREAD, "timer", {}, timeout=1, now=1000)
+    client = FakeClient(fail_turn=True)
+    waits.tick(lambda: client, now=1002)
+    waits.update(wait["id"], lambda w: w["delivery"].update(history_scan={"cursor": "old"}))
+
+    class ResetClient(FakeClient):
+        def request(self, method, params=None):
+            assert method == "thread/turns/list"
+            self.calls.append((method, params))
+            if params["cursor"] == "old":
+                raise SharedServerError("thread/turns/list: invalid cursor: anchor turn is gone")
+            return {"data": [], "nextCursor": None}
+
+    reset = ResetClient()
+    waits.tick(lambda: reset, now=1100)
+    scan = waits.lookup(wait["id"])["delivery"]["history_scan"]
+    assert scan == {"cursor": None, "exhausted": False}
+    waits.tick(lambda: reset, now=1200)
+    assert [params["cursor"] for _, params in reset.calls] == ["old", None]
+    assert waits.lookup(wait["id"])["state"] == "fired"
+
+
+def test_due_timer_delivers_before_bounded_uncertain_history_scans():
+    uncertain = [waits.register(THREAD, "timer", {}, timeout=1, now=1000) for _ in range(2)]
+    failed = FakeClient(fail_turn=True)
+    waits.tick(lambda: failed, now=1002)
+    timer = waits.register(THREAD, "timer", {}, timeout=1, now=1098)
+    client = FakeClient()
+    waits.tick(lambda: client, now=1100)
+    assert waits.lookup(timer["id"])["state"] == "delivered"
+    assert client.methods().index("turn/start") < client.methods().index("thread/turns/list")
+    assert client.methods().count("thread/turns/list") <= waits.WAKE_HISTORY_MAX_PAGES
+    assert sum(bool(waits.lookup(w["id"])["delivery"].get("reconciled_at")) for w in uncertain) == 1
+    waits.tick(lambda: client, now=1105)
+    assert all(waits.lookup(w["id"])["delivery"].get("reconciled_at") for w in uncertain)
+
+
 def test_retire_obsolete_wake_preserves_failure_and_current_wait(monkeypatch):
     old = waits.register(THREAD, "timer", {}, timeout=1, now=1000)
     client = FakeClient(fail_turn=True)
@@ -487,9 +577,9 @@ def test_retire_obsolete_wake_preserves_failure_and_current_wait(monkeypatch):
     assert waits.archivable(retired, waits.last_activity(retired) + 60, 60)
 
     def late_receipt(*args):
-        return True
+        return "late-turn"
 
-    monkeypatch.setattr(waits, "_delivered_already", late_receipt)
+    monkeypatch.setattr(waits, "_scan_wake_history", late_receipt)
     assert waits.deliver(stale, lambda: client, now=1200) == "cancelled"
     assert waits.lookup(old["id"]) == retired
     assert client.methods().count("turn/start") == 1

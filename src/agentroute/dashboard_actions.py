@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from pathlib import Path
 
 from websockets.exceptions import WebSocketException
 
@@ -30,9 +31,9 @@ def packet_key(data: dict) -> tuple[str, str, str]:
     return key
 
 
-def read_item(key: tuple[str, str, str]) -> dict:
+def read_item(key: tuple[str, str, str], *, root: Path | None = None) -> dict:
     namespace, packet, item = key
-    root = (packets_root() / "tasks" / "packets").resolve()
+    root = ((root if root is not None else packets_root()) / "tasks" / "packets").resolve()
     path = root / namespace / f"{packet}.json"
     try:
         if path.resolve() != path:

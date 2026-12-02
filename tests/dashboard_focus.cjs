@@ -100,6 +100,36 @@ async function main() {
   }
   run('packetActionToken = ""');
   assert.match(run("focusView()"), /Read-only view/);
+  run("S.snap.waits = []");
+  assert.doesNotMatch(run("focusView()"), /data-wake-maintenance/);
+  assert.doesNotMatch(run("waitsView()"), /Wake maintenance/);
+
+  context.wakeReport = {
+    counts: {needs_attention: 1, recovered: 2, retired: 3}, checked_at: 1701200100,
+    items: [
+      {state: "retired", description: "Completed owner cleanup"},
+      {state: "needs_attention", id: "w-123", description: "Missing session <script>",
+        note: "Run after test", failure: "Something failed", action: "Reopen the owner",
+        owner: "Owner <name>", owner_thread: owner, packet: "private/demo/you",
+        evidence: "First delivery failed & was not retried"},
+    ],
+  };
+  run('S.snap.wake_maintenance = wakeReport; S.snap.agents = [{id:"' + owner + '",title:"Active owner"}]');
+  assert.match(run("focusView()"), /Wake maintenance · 1 need attention/);
+  const waits = run("waitsView()");
+  assert.match(waits, /2 recovered/);
+  assert.match(waits, /3 retired/);
+  assert.match(waits, /Checked/);
+  assert.match(waits, /Missing session &lt;script&gt;/);
+  assert.match(waits, /<b>Next:<\/b> Reopen the owner/);
+  assert.match(waits, /Owner: <a data-agent="[^"]+">Owner &lt;name&gt;<\/a>/);
+  assert.match(waits, /Packet: private\/demo\/you/);
+  assert.match(waits, /First delivery failed &amp; was not retried/);
+  assert.match(waits, /No waits in this window/);
+  assert.ok(waits.indexOf("Missing session") < waits.indexOf("Completed owner cleanup"));
+  run("S.snap.focus.wake_maintenance = wakeReport; delete S.snap.wake_maintenance");
+  assert.match(run("waitsView()"), /Wake maintenance/);
+
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });
