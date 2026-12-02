@@ -29,6 +29,7 @@ class FakeClient:
         self.fail_turn = fail_turn
         self.calls: list[tuple[str, Any]] = []
         self.turn_texts: list[str] = []
+        self.message_client_id: str | None = None
 
     def __enter__(self):
         return self
@@ -49,6 +50,7 @@ class FakeClient:
             self.loaded = True
             return {}
         if method == "turn/start":
+            self.message_client_id = params["clientUserMessageId"]
             if self.fail_turn:
                 raise TimeoutError("timed out waiting for turn/start")
             self.turn_texts.append(params["input"][0]["text"])
@@ -57,12 +59,22 @@ class FakeClient:
             return {
                 "thread": {
                     "status": {"type": "idle"},
-                    "turns": [{"items": [
-                        {"type": "userMessage", "content": [{"type": "text", "text": text}]}
-                        for text in self.turn_texts
-                    ]}],
                 }
             }
+        if method == "thread/turns/list":
+            if params["cursor"] is None:
+                # The receipt is on a later page. An exact copy with another ID
+                # must not be used to settle the wake.
+                return {"data": [{"items": [
+                    {"type": "userMessage", "clientId": "other-id",
+                     "content": [{"type": "text", "text": text}]}
+                    for text in self.turn_texts
+                ]}], "nextCursor": "next"}
+            return {"data": [{"items": [
+                {"type": "userMessage", "clientId": self.message_client_id,
+                 "content": [{"type": "text", "text": text}]}
+                for text in self.turn_texts if text.startswith("[agentroute wait-event ")
+            ]}], "nextCursor": None}
         raise AssertionError(method)
 
     def methods(self) -> list[str]:
@@ -208,6 +220,9 @@ def test_unknown_delivery_is_reconciled_before_any_resend():
     client.turn_texts.append(waits.wake_text(wait))
     waits.tick(lambda: client, now=1100)
     assert waits.load()[0]["state"] == "delivered" and len(client.turn_texts) == 1
+    calls = [p for method, p in client.calls if method == "thread/turns/list"]
+    assert [p["cursor"] for p in calls] == [None, "next"]
+    assert all(p["limit"] == 5 and p["itemsView"] == "full" for p in calls)
 
 
 def test_refused_resume_backs_off_instead_of_retrying_every_tick():
@@ -435,7 +450,8 @@ def test_unknown_admission_with_missing_history_never_resends():
     client = FakeClient(fail_turn=True)
     waits.tick(lambda: client, now=1002)
     client.fail_turn = False
-    client.turn_texts.append(f"Investigate {waits.WAKE_MARKER.format(id=wait['id'])}")
+    client.turn_texts.append(waits.wake_text(wait))
+    client.message_client_id = "other-id"
     for now in (1100, 1500, 2000):
         waits.tick(lambda: client, now=now)
     assert client.methods().count("turn/start") == 1

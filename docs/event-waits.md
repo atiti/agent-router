@@ -148,6 +148,9 @@ work, run `agentroute wait retire WAIT_ID --reason "Evidence that the wake is ob
 This keeps the trigger result and delivery error in the wait record and stops further
 delivery checks. AgentRoute releases a goal pause only if it can verify this wait owns it.
 Fresh delivery failures include the failed phase in `delivery.last_error_phase`.
+New wakes carry a client message ID so a lost reply can be reconciled against
+paginated recent history. A search without a matching receipt leaves the wake
+uncertain and does not authorize a retry.
 
 ```sh
 agentroute wait show w-1a2b3c4d

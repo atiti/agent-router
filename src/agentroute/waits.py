@@ -41,6 +41,8 @@ MAX_PAYLOAD = 4000
 # GitHub responses are structured data, not user-visible payloads.
 MAX_STRUCTURED_OUTPUT = 2_000_000
 MAX_DELIVERY_ATTEMPTS = 20
+WAKE_HISTORY_PAGE_SIZE = 5
+WAKE_HISTORY_MAX_PAGES = 8
 TICK_SECONDS = 5.0
 IDLE_EXIT_SECONDS = 60.0
 RETAIN_FINISHED_SECONDS = 7 * 24 * 3600
@@ -683,17 +685,32 @@ def wake_text(wait: dict[str, Any]) -> str:
 
 
 def _delivered_already(client: Any, wait: dict[str, Any]) -> bool:
-    thread = client.request("thread/read", {"threadId": wait["thread_id"], "includeTurns": True})[
-        "thread"
-    ]
-    prefix = WAKE_MARKER.format(id=wait["id"]) + " Automatic wake from AgentRoute,"
-    return any(
-        part.get("type") == "text" and part.get("text", "").startswith(prefix)
-        for turn in thread.get("turns") or []
-        for item in turn.get("items") or []
-        if item.get("type") == "userMessage"
-        for part in item.get("content") or []
-    )
+    message_id = wait["delivery"].get("client_message_id")
+    expected_content = [{"type": "text", "text": wake_text(wait)}]
+    cursor = None
+    for _ in range(WAKE_HISTORY_MAX_PAGES):
+        page = client.request(
+            "thread/turns/list",
+            {"threadId": wait["thread_id"], "cursor": cursor,
+             "limit": WAKE_HISTORY_PAGE_SIZE, "itemsView": "full"},
+        )
+        for turn in page["data"]:
+            for item in turn.get("items") or []:
+                if item.get("type") != "userMessage":
+                    continue
+                if message_id:
+                    if item.get("clientId") == message_id:
+                        return True
+                elif not item.get("clientId"):
+                    content = item.get("content") or []
+                    if len(content) == 1 and all(
+                        content[0].get(k) == v for k, v in expected_content[0].items()
+                    ):
+                        return True
+        cursor = page.get("nextCursor")
+        if not cursor:
+            break
+    return False
 
 
 def deliver(
@@ -776,10 +793,12 @@ def deliver(
                 )
                 # Persist intent first: an unknown outcome is reconciled, never blindly resent.
                 phase = "write_intent"
+                message_id = secrets.token_hex(16)
                 update(
                     wait["id"],
                     lambda w: w["delivery"].update(
-                        state="unknown", attempts=w["delivery"]["attempts"] + 1, at=now
+                        state="unknown", attempts=w["delivery"]["attempts"] + 1, at=now,
+                        client_message_id=message_id,
                     ),
                 )
                 phase = "start_turn"
@@ -787,6 +806,7 @@ def deliver(
                     "turn/start",
                     {
                         "threadId": wait["thread_id"],
+                        "clientUserMessageId": message_id,
                         "turnTrigger": f"wait_event:{wait['id']}",
                         "input": [{"type": "text", "text": wake_text(wait)}],
                     },
