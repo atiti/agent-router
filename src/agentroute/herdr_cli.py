@@ -376,10 +376,13 @@ def restore_command(session: str = SESSION, attach: bool = False) -> None:
             typer.echo(f'{row["pane"]}  {row["thread"]}  {row["status"]}')
         if not results:
             typer.echo("No saved AgentRoute pane bindings for this Herdr session.")
-        if any(row["status"].startswith("error: ") for row in results):
-            raise typer.Exit(1)
+        failed = any(row["status"].startswith("error: ") for row in results)
         if attach:
+            if failed:
+                typer.echo(f"Some panes could not be restored. Attaching to Herdr session {session}.", err=True)
             os.execvp(binary, [binary, "--session", session])
+        if failed:
+            raise typer.Exit(1)
     except chats.ERRORS as error:
         raise typer.BadParameter(str(error)) from error
 

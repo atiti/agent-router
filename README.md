@@ -1486,6 +1486,9 @@ It starts the shared owner and Herdr, then reopens recorded Codex threads in the
 original panes. Omit `--attach` to restore from a script. The command leaves existing
 clients and occupied panes alone and reports missing panes. The restore records are
 local to the Herdr session and Codex home.
+If an individual pane fails to restore, `ar r` reports the error and still
+attaches to the Herdr session. `ar restore` without `--attach` exits nonzero
+on a pane error so scripts can detect a partial restore.
 
 AgentRoute records threads opened with `ar new`, `ar open`, bare `codex`, or
 `codex resume <thread-id>` in a Herdr pane. Unnamed new chats start with the title

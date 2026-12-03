@@ -146,3 +146,29 @@ def test_restore_shortcut_routes_to_restore_and_attaches(monkeypatch):
     result = CliRunner().invoke(h.herdr_app, ["r", "--session", "test"])
     assert result.exit_code == 0, result.output
     restore.assert_called_once_with(session="test", attach=True)
+
+
+def test_pane_restore_error_still_attaches_interactively(monkeypatch):
+    from typer.testing import CliRunner
+
+    monkeypatch.setattr(h, "load_config", lambda: SimpleNamespace(
+        shared_server=SimpleNamespace(enabled=True)))
+    monkeypatch.setattr(h, "_start", Mock())
+    monkeypatch.setattr(h, "start_herdr", lambda _: ("herdr", False))
+    monkeypatch.setattr(h, "restore_panes", lambda *_args, **_kwargs: [
+        {"pane": "w1:p1", "thread": THREAD, "status": "error: pane_not_found"}])
+    monkeypatch.setattr("agentroute.herdr_team.restore_team_views", Mock(return_value=[]))
+    # execvp replaces the process on success, so the test double exits immediately.
+    attach = Mock(side_effect=SystemExit(0))
+    monkeypatch.setattr(h.os, "execvp", attach)
+
+    runner = CliRunner()
+    result = runner.invoke(h.herdr_app, ["restore", "--session", "test"])
+    assert result.exit_code == 1
+    assert "pane_not_found" in result.output
+    attach.assert_not_called()
+
+    result = runner.invoke(h.herdr_app, ["r", "--session", "test"])
+    assert result.exit_code == 0, result.output
+    assert "pane_not_found" in result.output
+    attach.assert_called_once_with("herdr", ["herdr", "--session", "test"])
