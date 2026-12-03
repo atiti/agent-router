@@ -74,10 +74,6 @@ def waiting(thread: str, records: list[dict]) -> bool:
     )
 
 
-
-def has_wait(thread: str) -> bool:
-    return waiting(thread, waits.load())
-
 def enqueue(config: AppConfig, store: AuditStore, payload: dict) -> None:
     """Record the exact model request produced by this completed foreground turn."""
     if not config.enabled or not config.routing.agent_requests.auto_approve:
@@ -136,6 +132,28 @@ def consume(prompt: str, thread: str) -> Upgrade | None:
         return None
 
 
+
+def consume_goal(config: AppConfig, store: AuditStore, thread: str, source) -> Upgrade | None:
+    """Use only the exact completed source when a persistent goal starts a new turn."""
+    if source is None or source["turn_outcome"] != "completed":
+        return None
+    parent = source["turn_id"]
+    if not isinstance(parent, str) or not TURN_ID.fullmatch(parent):
+        return None
+    path = intent_dir() / f"{parent}.json"
+    attempt = path.with_suffix(".attempted")
+    with waits.locked_snapshot() as records:
+        if waiting(thread, records) or not path.is_file() or attempt.exists():
+            return None
+        intent = json.loads(path.read_text())
+        tier = Tier.parse(intent["tier"])
+        if (intent["thread"] != thread or not 0 <= time.time() - intent["at"] <= MAX_AGE
+                or not eligible(config, store, thread, tier, source)):
+            return None
+        path.rename(attempt)
+        return Upgrade(parent, tier, intent["reason_hash"], 0)
+
+
 def reconcile(config: AppConfig, store: AuditStore, *, client_factory=None) -> dict:
     """Start at most one continuation via Codex's idle and source-turn guard."""
     if not config.enabled or not config.routing.agent_requests.auto_approve:
@@ -177,8 +195,7 @@ def reconcile(config: AppConfig, store: AuditStore, *, client_factory=None) -> d
                     continue
                 goal = client.request("thread/goal/get", {"threadId": thread}).get("goal")
                 if goal and goal.get("status") != "complete":
-                    # The native goal lifecycle owns continuation for this thread.
-                    path.unlink(missing_ok=True)
+                    # The native goal continuation can consume the completed turn's request.
                     continue
                 with waits.locked_snapshot() as records:
                     if waiting(thread, records):

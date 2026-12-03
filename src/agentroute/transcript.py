@@ -31,7 +31,7 @@ def parse_agent_model_request(text: str | None) -> AgentModelRequest | None:
     return AgentModelRequest(tier=match.group(1).lower(), reason=match.group(2).strip())
 
 
-def previous_assistant_task(transcript_path: object, *, keep_end: bool = False) -> str | None:
+def previous_assistant_task(transcript_path: object) -> str | None:
     """Return the latest assistant final answer from a bounded local transcript tail."""
     if not isinstance(transcript_path, str) or not transcript_path:
         return None
@@ -72,8 +72,6 @@ def previous_assistant_task(transcript_path: object, *, keep_end: bool = False) 
             if isinstance(item, dict) and item.get("type") == "output_text"
         ]
         text = "\n".join(part for part in parts if isinstance(part, str)).strip()
-        if text and keep_end:
-            return text[-MAX_TASK_DEFINITION_CHARS:]
         if text:
             return text[:MAX_TASK_DEFINITION_CHARS]
     return None

@@ -754,17 +754,11 @@ def codex_user_prompt_submit(
                 return 0
             requested_tier, request_reason_hash = upgrade.tier, upgrade.reason_hash
             agent_request_auto = True
-        elif (goal_continuation and config.routing.agent_requests.auto_approve
-              and not model_upgrade.has_wait(session_id)):
-            candidate = parse_agent_model_request(
-                previous_assistant_task(payload.get("transcript_path"), keep_end=True)
-            )
-            if candidate:
-                tier = Tier.parse(candidate.tier)
-                if model_upgrade.eligible(config, store, session_id, tier, previous_route):
-                    requested_tier = tier
-                    request_reason_hash = hashlib.sha256(candidate.reason.encode()).hexdigest()
-                    agent_request_auto = True
+        elif goal_continuation and config.routing.agent_requests.auto_approve:
+            goal_upgrade = model_upgrade.consume_goal(config, store, session_id, previous_route)
+            if goal_upgrade:
+                requested_tier, request_reason_hash = goal_upgrade.tier, goal_upgrade.reason_hash
+                agent_request_auto = True
         # Spend affects API budget routing only while capacity management is enabled.
         daily_spend, monthly_spend = (
             backend_spend(store.rows_since(), config) if config.capacity.enabled else ({}, {})

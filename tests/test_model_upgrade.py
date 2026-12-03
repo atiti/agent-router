@@ -138,3 +138,37 @@ def test_automatic_gpt_max_request_keeps_the_compatibility_guard(routing):
     config, store, _ = routing
     config.routing.agent_requests.max_tier = "max"
     assert not model_upgrade.eligible(config, store, THREAD, Tier.MAX, store.latest_route(THREAD))
+
+
+
+@pytest.mark.parametrize("mode", ["eligible", "disabled", "stale", "ceiling", "limit"])
+def test_goal_upgrade_requires_the_immediately_preceding_stop_receipt(routing, mode):
+    config, store, stop = routing
+    objective = "Implement the current objective"
+    store.remember_goal_route(
+        THREAD, "root", None, "goal-1", sha256(objective.encode()).hexdigest()
+    )
+    if mode == "disabled":
+        config.routing.agent_requests.auto_approve = False
+    elif mode == "ceiling":
+        config.routing.agent_requests.max_tier = "normal"
+    elif mode == "stale":
+        newer = Router(config).route(RouteContext(
+            session_id=THREAD, turn_id=CHILD, current_tier=Tier.NORMAL,
+            latest_prompt="continue",
+        ))
+        store.record(newer, Tier.NORMAL)
+        store.record_completion(THREAD, CHILD, newer.model, None)
+    elif mode == "limit":
+        config.routing.agent_requests.max_per_session = 1
+        # A lower-tier, previously accepted request uses up the configured budget.
+        with store.connection() as conn:
+            conn.execute("UPDATE routing_decisions SET classification_source='agent_request' "
+                         "WHERE turn_id=?", (PARENT,))
+    payload = {**stop, "turn_id": "latest-goal-turn", "goal_id": "goal-1", "prompt": objective}
+    output = io.StringIO()
+    hook.codex_user_prompt_submit(
+        io.StringIO(json.dumps(payload)), output, config=config, store=store
+    )
+    row = store.latest_route(THREAD)
+    assert row["agent_requested_tier"] == ("smart" if mode == "eligible" else None)
