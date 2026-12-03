@@ -1121,6 +1121,9 @@ def codex_user_prompt_submit(
                         if config.routing.agent_requests.auto_approve
                         else "it is applied only after explicit user confirmation."
                     )
+                    + " Before the two lines, tell the user they can reply 'approve model upgrade' "
+                    "to accept the requested tier, or start their next instruction with the "
+                    "matching tier tag, for example '@smart'."
                     + related_context
                     + (
                         wait_hook_context(session_id, goal_continuation)
