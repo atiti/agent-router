@@ -130,7 +130,7 @@ def reconcile(config: AppConfig, store: AuditStore, *, client_factory=None) -> d
         if not pending:
             return {"state": "no_candidate"}
         with client_factory() as client:
-            features = client.request("experimentalFeature/list", {"limit": 200})
+            features = client.request("experimentalFeature/list", {})
             if not any(row.get("name") == FEATURE and row.get("enabled") is True
                        for row in features["data"]):
                 return {"state": "guard_unavailable"}
