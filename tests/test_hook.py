@@ -2126,7 +2126,14 @@ def test_llm_context_telemetry_distinguishes_sent_from_inherited(tmp_path, monke
     assert receipt["classifier"]["request_hash"] == row["classifier_request_hash"]
 
 
-def test_explicit_confirmation_approves_agent_request(tmp_path):
+@pytest.mark.parametrize("prompt,selection", [
+    ("ok do it", "agent_request"),
+    ("approve model upgrade", "agent_request"),
+    ("@smart you can flash it", "manual_override"),
+    ("you can flash it", None),
+    ("do not approve model upgrade", None),
+])
+def test_explicit_confirmation_approves_agent_request(tmp_path, prompt, selection):
     transcript = tmp_path / "rollout.jsonl"
     assistant_text = (
         "This needs a stronger review.\n\n"
@@ -2155,9 +2162,17 @@ def test_explicit_confirmation_approves_agent_request(tmp_path):
     config.enabled = True
     store = AuditStore(tmp_path / "audit.db")
 
-    output = invoke(config, store, "ok do it", transcript_path=transcript)
+    output = invoke(config, store, prompt, transcript_path=transcript)
     row = store.latest("same-thread")
 
+    assert "approve model upgrade" in output["hookSpecificOutput"]["additionalContext"]
+    if selection != "agent_request":
+        assert row["agent_requested_tier"] is None
+        assert "AGENT REQUEST APPROVED" not in output["hookSpecificOutput"]["routeMessage"]
+        if selection == "manual_override":
+            assert output["hookSpecificOutput"]["model"] == "gpt-6.2-sol"
+            assert output["hookSpecificOutput"]["stripPromptPrefixBytes"] == len("@smart ")
+        return
     assert "AGENT REQUEST APPROVED" in output["hookSpecificOutput"]["routeMessage"]
     assert output["hookSpecificOutput"]["model"] == "gpt-6.2-sol"
     assert row is not None

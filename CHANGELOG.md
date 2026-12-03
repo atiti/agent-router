@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Show how to accept an assistant model request with `approve model upgrade` or select a tier
+  explicitly alongside the next instruction.
+
 - Add `agentroute wait retire` for obsolete uncertain wakes and record the failing
   phase of wake delivery. An ambiguous direct wake stays on its original reconciliation path.
 - Resume uncertain wake receipt scans across daemon restarts. Periodic maintenance retires

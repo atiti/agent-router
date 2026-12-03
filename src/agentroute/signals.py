@@ -69,7 +69,7 @@ CONFIRMATION_BODY = (
     rf"(?:please\s+)?(?:{APPROVAL}(?:{APPROVAL_SEPARATOR}(?:please\s+)?"
     rf"{CONTINUATION})?|{CONTINUATION})(?:[,\s]+please)?"
 )
-CONFIRMATION = re.compile(rf"^\s*{CONFIRMATION_BODY}[.!]?\s*$", re.I)
+CONFIRMATION = re.compile(rf"^\s*(?:{CONFIRMATION_BODY}|approve model upgrade)[.!]?\s*$", re.I)
 CONTEXT_FOLLOWUP = re.compile(
     r"^\s*(?:check|try|run|look|test)\s+(?:it\s+)?again[.!?]?\s*$"
     r"|^\s*so\s+how\s+(?:do\s+we\s+|to\s+)?fix(?:\s+(?:it|that|this))?[?]?\s*$"

@@ -418,9 +418,11 @@ MODEL_REQUEST: SMART
 MODEL_REQUEST_REASON: The production failure spans several services.
 ```
 
-AgentRoute accepts the request only when the next user turn is an explicit confirmation such as
-`ok`, `ok do it`, or `proceed`. Policy caps, risk floors, and Codex model-compatibility checks still
-apply. The requested tier and a SHA-256 hash of the reason are audited; the reason text is not.
+Reply `approve model upgrade` on the next turn to accept the requested tier. Short confirmations
+such as `ok do it` and `proceed` also work. To select a tier and give an instruction in the same
+message, start it with a tier tag such as `@smart you can flash it`. Policy caps, risk floors,
+and Codex model compatibility checks still apply. The routing audit records the requested tier
+and a SHA-256 hash of the reason.
 
 | Tier | Default Codex target | Typical work |
 |---|---|---|
