@@ -54,6 +54,9 @@ def eligible(
         return False
     if not Tier.parse(row["selected_tier"]) < tier <= Tier.parse(settings.max_tier):
         return False
+    # The router keeps GPT MAX transitions manual because its tool safety policy differs.
+    if tier is Tier.MAX and (row["actual_backend"] or row["backend"]) == "gpt":
+        return False
     used = sum(
         row["classification_source"] == "agent_request"
         for row in store.rows_since(session_id=thread)
@@ -156,7 +159,7 @@ def reconcile(config: AppConfig, store: AuditStore, *, client_factory=None) -> d
             if not any(row.get("name") == FEATURE and row.get("enabled") is True
                        for row in features["data"]):
                 return {"state": "guard_unavailable"}
-            loaded = set(client.request("thread/loaded/list", {"limit": 256})["data"])
+            loaded = set(client.request("thread/loaded/list", {})["data"])
             for path in pending:
                 intent = json.loads(path.read_text())
                 thread, parent = intent["thread"], path.stem

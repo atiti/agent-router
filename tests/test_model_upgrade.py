@@ -131,3 +131,10 @@ def test_automatic_upgrade_does_not_steer_or_replay(routing, mode):
     for _ in range(2):
         model_upgrade.reconcile(config, store, client_factory=lambda: nullcontext(owner))
     assert len(owner.starts) == int(mode == "lost_reply")
+
+
+
+def test_automatic_gpt_max_request_keeps_the_compatibility_guard(routing):
+    config, store, _ = routing
+    config.routing.agent_requests.max_tier = "max"
+    assert not model_upgrade.eligible(config, store, THREAD, Tier.MAX, store.latest_route(THREAD))

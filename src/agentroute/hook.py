@@ -1137,13 +1137,14 @@ def codex_user_prompt_submit(
                 ),
             },
         }
+        if agent_request_auto and (
+            decision.classification_source != "agent_request"
+            or (requested_tier is not None and decision.tier < requested_tier)
+        ):
+            output["continue"] = False
+            output["stopReason"] = "AgentRoute could not apply the automatic model upgrade."
         if upgrade:
-            specific = output["hookSpecificOutput"]
-            specific["stripPromptPrefixBytes"] = upgrade.prefix_bytes
-            if (decision.classification_source != "agent_request"
-                    or decision.tier < upgrade.tier):
-                output["continue"] = False
-                output["stopReason"] = "AgentRoute could not apply the automatic model upgrade."
+            output["hookSpecificOutput"]["stripPromptPrefixBytes"] = upgrade.prefix_bytes
         elif routed_prompt != prompt:
             output["hookSpecificOutput"]["stripPromptPrefixBytes"] = len(
                 prompt.encode("utf-8")
