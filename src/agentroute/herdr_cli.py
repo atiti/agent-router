@@ -379,7 +379,10 @@ def restore_command(session: str = SESSION, attach: bool = False) -> None:
         failed = any(row["status"].startswith("error: ") for row in results)
         if attach:
             if failed:
-                typer.echo(f"Some panes could not be restored. Attaching to Herdr session {session}.", err=True)
+                typer.echo(
+                    f"Some panes could not be restored. Attaching to Herdr session {session}.",
+                    err=True,
+                )
             os.execvp(binary, [binary, "--session", session])
         if failed:
             raise typer.Exit(1)
