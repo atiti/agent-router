@@ -739,27 +739,32 @@ def codex_user_prompt_submit(
             parse_agent_model_request(task_definition) if is_confirmation(routing_input) else None
         )
         agent_request_auto = False
-        if upgrade or (
-            goal_continuation and config.routing.agent_requests.auto_approve
-            and not model_upgrade.has_wait(session_id)
-        ):
-            candidate = parse_agent_model_request(
-                previous_assistant_task(payload.get("transcript_path"))
-            )
-            matches_intent = upgrade is None or (
-                candidate is not None and candidate.tier == upgrade[1]
-                and previous_route is not None and previous_route["turn_id"] == upgrade[0]
-            )
-            if candidate and matches_intent and model_upgrade.eligible(
-                config, store, session_id, Tier.parse(candidate.tier), previous_route
-            ):
-                agent_request = candidate
-                agent_request_auto = True
-            elif upgrade:
+        requested_tier = Tier.parse(agent_request.tier) if agent_request else None
+        request_reason_hash = (
+            hashlib.sha256(agent_request.reason.encode()).hexdigest() if agent_request else None
+        )
+        if upgrade:
+            if (previous_route is None or previous_route["turn_id"] != upgrade.parent
+                    or not model_upgrade.eligible(
+                        config, store, session_id, upgrade.tier, previous_route
+                    )):
                 json.dump({"continue": False, "stopReason": "Model upgrade is no longer eligible."},
                           sink)
                 sink.write("\n")
                 return 0
+            requested_tier, request_reason_hash = upgrade.tier, upgrade.reason_hash
+            agent_request_auto = True
+        elif (goal_continuation and config.routing.agent_requests.auto_approve
+              and not model_upgrade.has_wait(session_id)):
+            candidate = parse_agent_model_request(
+                previous_assistant_task(payload.get("transcript_path"), keep_end=True)
+            )
+            if candidate:
+                tier = Tier.parse(candidate.tier)
+                if model_upgrade.eligible(config, store, session_id, tier, previous_route):
+                    requested_tier = tier
+                    request_reason_hash = hashlib.sha256(candidate.reason.encode()).hexdigest()
+                    agent_request_auto = True
         # Spend affects API budget routing only while capacity management is enabled.
         daily_spend, monthly_spend = (
             backend_spend(store.rows_since(), config) if config.capacity.enabled else ({}, {})
@@ -824,13 +829,9 @@ def codex_user_prompt_submit(
             task_definition=task_definition,
             coordination_role="supervisor" if supervision else None,
             ongoing_objective=supervision["objective"] if supervision else None,
-            agent_requested_tier=(Tier.parse(agent_request.tier) if agent_request else None),
+            agent_requested_tier=requested_tier,
             agent_request_auto=agent_request_auto,
-            agent_request_reason_hash=(
-                hashlib.sha256(agent_request.reason.encode("utf-8")).hexdigest()
-                if agent_request
-                else None
-            ),
+            agent_request_reason_hash=request_reason_hash,
             account_id=current_account_id,
             rate_limits=rate_limits,
             backend_daily_spend=daily_spend,
@@ -1138,9 +1139,9 @@ def codex_user_prompt_submit(
         }
         if upgrade:
             specific = output["hookSpecificOutput"]
-            specific["stripPromptPrefixBytes"] = upgrade[2]
+            specific["stripPromptPrefixBytes"] = upgrade.prefix_bytes
             if (decision.classification_source != "agent_request"
-                    or decision.tier < Tier.parse(upgrade[1])):
+                    or decision.tier < upgrade.tier):
                 output["continue"] = False
                 output["stopReason"] = "AgentRoute could not apply the automatic model upgrade."
         elif routed_prompt != prompt:

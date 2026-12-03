@@ -32,7 +32,8 @@ def routing(tmp_path, monkeypatch):
     transcript.write_text("\n".join(map(json.dumps, [
         {"type": "session_meta", "payload": {"id": THREAD}},
         {"type": "response_item", "payload": {"type": "message", "role": "assistant",
-         "phase": "final_answer", "content": [{"type": "output_text", "text": REQUEST}]}},
+         "phase": "final_answer", "content": [{"type": "output_text",
+         "text": "Long answer. " * 1000 + "\n" + REQUEST}]}},
     ])) + "\n")
     decision = Router(config).route(RouteContext(
         session_id=THREAD, turn_id=PARENT, current_tier=Tier.NORMAL,
@@ -110,14 +111,18 @@ def test_ordinary_model_upgrade_admits_once_and_routes_without_confirmation(rout
     )["state"] == "no_candidate"
 
 
-@pytest.mark.parametrize("mode", ["busy", "guard", "waiting", "paused", "lost_reply", "superseded"])
+@pytest.mark.parametrize("mode", [
+    "busy", "guard", "waiting", "unresolved_wake", "paused", "lost_reply", "superseded",
+])
 def test_automatic_upgrade_does_not_steer_or_replay(routing, mode):
     config, store, _ = routing
     owner = Owner(status="active" if mode == "busy" else "idle", guard=mode != "guard",
                   lose_reply=mode == "lost_reply",
                   goal={"status": "paused"} if mode == "paused" else None)
-    if mode == "waiting":
-        waits.register(THREAD, "timer", {}, timeout=180)
+    if mode in {"waiting", "unresolved_wake"}:
+        wait = waits.register(THREAD, "timer", {}, timeout=180)
+        if mode == "unresolved_wake":
+            waits.update(wait["id"], lambda current: current.update(state="delivered"))
     elif mode == "superseded":
         store.record(Router(config).route(RouteContext(
             session_id=THREAD, turn_id=CHILD, current_tier=Tier.NORMAL,

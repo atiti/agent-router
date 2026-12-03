@@ -6,6 +6,8 @@ import json
 import re
 import secrets
 import time
+from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -31,6 +33,14 @@ MARKER = re.compile(rf"^{re.escape(PREFIX)}({TURN_ID.pattern}) ([0-9a-f]{{32}})\
 MAX_AGE = 180
 
 
+@dataclass(frozen=True)
+class Upgrade:
+    parent: str
+    tier: Tier
+    reason_hash: str
+    prefix_bytes: int
+
+
 def intent_dir() -> Path:
     return agentroute_home() / "state" / "model-upgrades"
 
@@ -53,7 +63,10 @@ def eligible(
 
 def waiting(thread: str, records: list[dict]) -> bool:
     return any(
-        w["thread_id"] == thread and w["state"] in {"pending", "fired"}
+        w["thread_id"] == thread and (
+            w["state"] in {"pending", "fired"}
+            or (w["state"] == "delivered" and not w.get("disposition"))
+        )
         for w in records
     )
 
@@ -87,11 +100,16 @@ def enqueue(config: AppConfig, store: AuditStore, payload: dict) -> None:
     with waits.locked_snapshot() as records:
         if waiting(thread, records) or path.exists() or path.with_suffix(".attempted").exists():
             return
-        atomic_write(path, {"thread": thread, "tier": request.tier,
-                            "nonce": secrets.token_hex(16), "at": time.time()})
+        atomic_write(path, {
+            "thread": thread,
+            "tier": request.tier,
+            "reason_hash": sha256(request.reason.encode()).hexdigest(),
+            "nonce": secrets.token_hex(16),
+            "at": time.time(),
+        })
 
 
-def consume(prompt: str, thread: str) -> tuple[str, str, int] | None:
+def consume(prompt: str, thread: str) -> Upgrade | None:
     """Match one dispatcher intent to a hook invocation and consume it once."""
     marker = MARKER.match(prompt)
     if marker is None or prompt[marker.end():] != CONTINUATION:
@@ -104,9 +122,13 @@ def consume(prompt: str, thread: str) -> tuple[str, str, int] | None:
                 or not 0 <= time.time() - intent["at"] <= MAX_AGE
                 or waiting(thread, waits.load())):
             return None
+        reason_hash = intent["reason_hash"]
+        if not re.fullmatch(r"[0-9a-f]{64}", reason_hash):
+            return None
+        upgrade = Upgrade(parent, Tier.parse(intent["tier"]), reason_hash, marker.end())
         with path.with_suffix(".consumed").open("x"):
             pass
-        return parent, intent["tier"], marker.end()
+        return upgrade
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
