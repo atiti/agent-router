@@ -260,7 +260,9 @@ class Router:
             proposed = context.previous_task_tier
             confidence = 0.99
             classification_source = "interrupted_turn_affinity"
-        elif is_confirmation(context.latest_prompt) and context.agent_requested_tier is not None:
+        elif context.agent_requested_tier is not None and (
+            context.agent_request_auto or is_confirmation(context.latest_prompt)
+        ):
             inherited = True
             task_context_used = context.task_definition is not None
             if context.task_definition:

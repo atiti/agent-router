@@ -103,6 +103,8 @@ def server_argv(binary: Path, config: AppConfig) -> list[str]:
     return [
         str(binary.resolve()),
         *BASE_CODEX_ARGS,
+        *(["-c", "features.agentroute_model_upgrade=true"]
+           if config.routing.agent_requests.auto_approve else []),
         *route,
         *progress_review_route_args(config, []),
         *(arg for setting in config.shared_server.startup_config for arg in ("-c", setting)),

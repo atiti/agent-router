@@ -229,7 +229,7 @@ class LearnedFloorsConfig(BaseModel):
 
 
 class AgentRequestConfig(BaseModel):
-    """Let an agent's visible MODEL_REQUEST apply on unattended goal continuations.
+    """Continue work automatically when an agent requests a higher model tier.
 
     Off by default: requests otherwise wait for the user's explicit confirmation.
     Auto-approval never reaches YOLO, stays within ``max_tier`` and stops after
