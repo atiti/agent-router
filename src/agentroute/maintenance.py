@@ -429,11 +429,16 @@ def run_once(apply: bool = False) -> dict:
             "running": waits.daemon_running(),
         }
         if apply:
+            from . import model_upgrade
             from .audit import AuditStore
             from .config import load_config
             from .quota_continuation import reconcile
 
             config = load_config()
+            report["model_upgrade"] = (
+                model_upgrade.reconcile(config, AuditStore())
+                if config.routing.agent_requests.auto_approve else {"state": "disabled"}
+            )
             recovery = (
                 reconcile(config, AuditStore())
                 if config.capacity.auto_continue_on_exhaustion

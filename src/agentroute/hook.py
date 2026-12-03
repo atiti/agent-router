@@ -8,7 +8,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 from typing import Any, TextIO
 
-from . import __version__
+from . import __version__, model_upgrade
 from .audit import AuditStore
 from .bridge_service import service_credential
 from .capacity import backend_spend, local_time_description, subscription_state
@@ -64,33 +64,6 @@ def _failed_previous_backends(previous_route) -> dict[str, str]:
         return {}
     code = failure.get("code")
     return {backend: f"HTTP {failure.get('status')}" + (f" {code}" if code else "")}
-
-def _auto_approved_request(
-    config: AppConfig, store: AuditStore, session_id: str, transcript_path: object
-):
-    """An agent's own model request, applied on an unattended goal continuation.
-
-    Returns None unless auto-approval is enabled and the request is within the
-    configured tier ceiling and per-session limit. YOLO is never auto-approved.
-    """
-    settings = config.routing.agent_requests
-    if not settings.auto_approve:
-        return None
-    request = parse_agent_model_request(previous_assistant_task(transcript_path))
-    if request is None:
-        return None
-    try:
-        tier = Tier.parse(request.tier)
-        if tier is Tier.YOLO or tier > Tier.parse(settings.max_tier):
-            return None
-        used = sum(
-            1
-            for row in store.rows_since(session_id=session_id)
-            if row["classification_source"] == "agent_request"
-        )
-    except Exception:
-        return None
-    return request if used < settings.max_per_session else None
 
 def _learned_task_floors(config: AppConfig, store: AuditStore) -> dict[str, str]:
     """Per-task-type floors from the user's own manual tier bumps; never blocks routing."""
@@ -523,20 +496,35 @@ def codex_user_prompt_submit(
         current_model, current_claude_profile = split_profile_model(str(payload.get("model", "")))
         store = store or AuditStore()
         session_id = str(payload["session_id"])
+        automatic_upgrade = prompt.startswith(model_upgrade.PREFIX)
+        explicit_intent = explicit_intent or automatic_upgrade
+        upgrade = (
+            model_upgrade.consume(prompt, session_id)
+            if automatic_upgrade and route_scope == "root" else None
+        )
+        if automatic_upgrade and upgrade is None:
+            json.dump(
+                {"continue": False, "stopReason": "Model upgrade request is unavailable."}, sink
+            )
+            sink.write("\n")
+            return 0
         checkpoint_path = (
             payload.get("agent_transcript_path") or payload.get("transcript_path")
             if route_scope == "subagent"
             else payload.get("transcript_path")
         )
+        checkpoint = latest_checkpoint(checkpoint_path, session_id) if checkpoint_path else None
+        if upgrade and (not checkpoint_path or checkpoint):
+            json.dump(
+                {"continue": False, "stopReason": "Model upgrade cannot verify history."}, sink
+            )
+            sink.write("\n")
+            return 0
         if not checkpoint_path:
             # Some native auxiliary sessions have no durable transcript. Leave
             # their native settings untouched; never guess history or route them.
             _abstain(sink, prompt, config, "no conversation transcript is available")
             return 0
-        checkpoint = latest_checkpoint(
-            checkpoint_path,
-            session_id,
-        )
         if checkpoint and config.enabled:
             # The native runtime owns checkpoint validation. Abstain from every
             # route override, including explicit tags, rather than blocking valid
@@ -751,11 +739,27 @@ def codex_user_prompt_submit(
             parse_agent_model_request(task_definition) if is_confirmation(routing_input) else None
         )
         agent_request_auto = False
-        if agent_request is None and goal_continuation:
-            agent_request = _auto_approved_request(
-                config, store, session_id, payload.get("transcript_path")
+        if upgrade or (
+            goal_continuation and config.routing.agent_requests.auto_approve
+            and not model_upgrade.has_wait(session_id)
+        ):
+            candidate = parse_agent_model_request(
+                previous_assistant_task(payload.get("transcript_path"))
             )
-            agent_request_auto = agent_request is not None
+            matches_intent = upgrade is None or (
+                candidate is not None and candidate.tier == upgrade[1]
+                and previous_route is not None and previous_route["turn_id"] == upgrade[0]
+            )
+            if candidate and matches_intent and model_upgrade.eligible(
+                config, store, session_id, Tier.parse(candidate.tier), previous_route
+            ):
+                agent_request = candidate
+                agent_request_auto = True
+            elif upgrade:
+                json.dump({"continue": False, "stopReason": "Model upgrade is no longer eligible."},
+                          sink)
+                sink.write("\n")
+                return 0
         # Spend affects API budget routing only while capacity management is enabled.
         daily_spend, monthly_spend = (
             backend_spend(store.rows_since(), config) if config.capacity.enabled else ({}, {})
@@ -1115,15 +1119,14 @@ def codex_user_prompt_submit(
                     + " and "
                     "MODEL_REQUEST_REASON: <one-line reason>. Request only when needed; "
                     + (
-                        "it applies automatically on an unattended goal continuation within "
-                        f"{config.routing.agent_requests.max_tier.upper()}, otherwise after "
-                        "explicit user confirmation."
+                        "AgentRoute will continue automatically for eligible requests up to "
+                        f"{config.routing.agent_requests.max_tier.upper()}. Use the request "
+                        "only when authorized work can continue without further user input."
                         if config.routing.agent_requests.auto_approve
-                        else "it is applied only after explicit user confirmation."
+                        else "Before the two lines, tell the user they can reply "
+                        "'approve model upgrade' or start their next instruction with the "
+                        "matching tier tag."
                     )
-                    + " Before the two lines, tell the user they can reply 'approve model upgrade' "
-                    "to accept the requested tier, or start their next instruction with the "
-                    "matching tier tag, for example '@smart'."
                     + related_context
                     + (
                         wait_hook_context(session_id, goal_continuation)
@@ -1133,7 +1136,14 @@ def codex_user_prompt_submit(
                 ),
             },
         }
-        if routed_prompt != prompt:
+        if upgrade:
+            specific = output["hookSpecificOutput"]
+            specific["stripPromptPrefixBytes"] = upgrade[2]
+            if (decision.classification_source != "agent_request"
+                    or decision.tier < Tier.parse(upgrade[1])):
+                output["continue"] = False
+                output["stopReason"] = "AgentRoute could not apply the automatic model upgrade."
+        elif routed_prompt != prompt:
             output["hookSpecificOutput"]["stripPromptPrefixBytes"] = len(
                 prompt.encode("utf-8")
             ) - len(routed_prompt.encode("utf-8"))
@@ -1145,7 +1155,7 @@ def codex_user_prompt_submit(
                 else decision.model
             )
             specific["modelProvider"] = decision.model_provider
-            if decision.requested_model:
+            if decision.requested_model or upgrade or agent_request_auto:
                 specific["requireAppliedRoute"] = True
             if (
                 profile_selection is not None
@@ -1226,7 +1236,8 @@ def codex_user_prompt_submit(
                     else ""
                 )
                 + (
-                    " · AGENT REQUEST APPROVED"
+                    (" · AUTOMATIC MODEL UPGRADE" if agent_request_auto
+                     else " · AGENT REQUEST APPROVED")
                     if ReasonCode.AGENT_ESCALATION in decision.reason_codes
                     else ""
                 )
@@ -1430,6 +1441,10 @@ def codex_stop(
             route_scope,
             agent_id,
         )
+        if (route_scope == "root" and payload.get("hook_event_name") == "Stop"
+                and not payload.get("stop_hook_active") and outcome == "completed"
+                and parse_agent_model_request(payload.get("last_assistant_message"))):
+            model_upgrade.enqueue(load_config(), store, payload)
         json.dump({"continue": True, "suppressOutput": True}, sink, separators=(",", ":"))
         sink.write("\n")
         return 0

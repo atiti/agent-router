@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Continue shared Codex chats automatically on an agent-requested higher tier when automatic
+  upgrades are enabled. Reuse the active goal continuation when a goal owns the next turn.
+
 - Show how to accept an assistant model request with `approve model upgrade` or select a tier
   explicitly alongside the next instruction.
 

@@ -418,7 +418,12 @@ MODEL_REQUEST: SMART
 MODEL_REQUEST_REASON: The production failure spans several services.
 ```
 
-Reply `approve model upgrade` on the next turn to accept the requested tier. Short confirmations
+When `routing.agent_requests.auto_approve` is enabled, AgentRoute continues eligible shared Codex
+chats from maintenance and upgrades existing goals on their next native continuation. The tier
+must increase and stay within the configured ceiling and session limit. Waits and newer turns take
+priority. Use an agent request only when work can continue under the existing authorization.
+
+With auto approval disabled, reply `approve model upgrade` on the next turn to accept the tier. Short confirmations
 such as `ok do it` and `proceed` also work. To select a tier and give an instruction in the same
 message, start it with a tier tag such as `@smart you can flash it`. Policy caps, risk floors,
 and Codex model compatibility checks still apply. The routing audit records the requested tier
@@ -533,7 +538,7 @@ routing:
     min_bump_rate: 0.25    # share followed by a stronger manual tier
     max_tier: smart
 
-  # Apply an agent's visible MODEL_REQUEST on an unattended goal continuation.
+  # Continue automatically on a higher tier after an eligible agent model request.
   agent_requests:
     auto_approve: true
     max_tier: smart        # never YOLO
