@@ -5,6 +5,7 @@ import pytest
 import typer
 
 from agentroute import herdr_team as h
+from agentroute import progress_evidence
 from agentroute import supervisor_inbox as inbox
 from agentroute.config import default_config
 from agentroute.models import ReasonCode, RouteContext, Tier
@@ -18,6 +19,7 @@ OTHER = "22222222-2222-2222-2222-222222222222"
 def team(tmp_path, monkeypatch):
     monkeypatch.setattr(h, "state_dir", lambda: tmp_path / "state")
     monkeypatch.setattr(inbox, "codex_home", lambda: tmp_path / "codex")
+    monkeypatch.setattr(progress_evidence, "state_dir", lambda: tmp_path / "progress")
     monkeypatch.setenv("CODEX_THREAD_ID", THREAD)
     data = {"id": "demo", "namespace": "markster", "packet": "packet", "item": "item",
             "core_session": "ar123", "tui_session": "agentroute", "brief": "Deliver safely",
@@ -465,7 +467,7 @@ def test_due_owned_step_wakes_supervisor_without_creating_an_unclaimed_child(tea
         if action == "next":
             return "[]"
         return json.dumps({"protocol_version": 1, "namespace": "markster", "packet": "packet",
-                           "item": "owned", "revision": 7, "actionable": True,
+                           "item": "owned", "revision": owned["revision"], "actionable": True,
                            "claimable": False, "assignment": assignment,
                            "pending_operations": pending, "next_step": owned["next_step"]})
 
@@ -479,12 +481,28 @@ def test_due_owned_step_wakes_supervisor_without_creating_an_unclaimed_child(tea
     tick(now)
     row, = snapshot()["events"]
     assert row["kind"] == "owner_followup"
-    assert "existing-worker" in row["message"] and "verify pickup" in row["message"]
+    assert "existing-worker" in row["message"] and "released the claim" in row["message"]
     assert not any(child["state"] == "queued" for child in snapshot()["live_children"])
+    inbox.inbox_ack("demo", row["id"], "boss")
+    owned["revision"] += 1
+    owned["checkpoint"] = {"at": "2026-11-25T12:00:30Z", "session": "existing-worker"}
+    owned["next_review"] = "2099-01-01T00:00:00Z"
+    owned["next_step"]["action"] = "Verify the same deployment again"
     tick(now + 60)
     assert [entry["id"] for entry in snapshot()["events"]] == [row["id"]]
-    pending.append("deploy-unknown")
+    owned["revision"] += 1
+    owned["operations"] = {"test": {"state": "verified", "fingerprint": "commit-a",
+                                    "target": "regression test", "evidence": ["test receipt"]}}
+    from agentroute import progress_evidence
+    monkeypatch.setattr(progress_evidence, "_receipts", lambda *args: {"source-verified run"})
     tick(now + 120)
+    assert not snapshot()["events"]
+    tick(now + 1921)
+    later, = snapshot()["events"]
+    assert later["id"] != row["id"]
+    assert "Passing CI for the observed Git revision" in later["message"]
+    pending.append("deploy-unknown")
+    tick(now + 1981)
     assert not snapshot()["events"]
 
 
@@ -639,7 +657,9 @@ def test_only_due_explicit_external_worker_waits_create_stable_review_events(tea
         "user": {"id": "user", "status": "blocked", "next_review": "1970-01-01T00:00:01Z",
                  "outcome_wait": {**wait, "state": "awaiting_user"}},
         "done": {"id": "done", "status": "done", "next_review": "1970-01-01T00:00:01Z",
-                 "outcome_wait": wait}}
+                 "outcome_wait": wait},
+        "prep": {"id": "prep", "status": "blocked", "next_review": "1970-01-01T00:00:01Z",
+                 "outcome_wait": wait, "next_step": {"state": "ready"}}}
     with h.locked("demo") as data:
         inbox.sync_due_reviews(data, items, 1)
         h.save("demo", data)
@@ -657,11 +677,33 @@ def test_only_due_explicit_external_worker_waits_create_stable_review_events(tea
         h.save("demo", data)
     assert not snapshot()["events"]  # No repeated inference for the same reviewed deadline.
     items["due"]["next_review"] = "1970-01-01T00:00:04Z"
-    items["due"]["next_step"]["state"] = "waiting_worker"
+    items["due"]["next_step"]["wait"] = {**wait, "reason": "Still waiting on the same watch"}
     with h.locked("demo") as data:
         inbox.sync_due_reviews(data, items, 4)
         h.save("demo", data)
+    assert not snapshot()["events"]
+    items["due"]["next_step"]["wait"]["event_ref"] = "watch-handle-2"
+    with h.locked("demo") as data:
+        inbox.sync_due_reviews(data, items, 5)
+        h.save("demo", data)
     assert snapshot()["events"][0]["id"] != first["id"]
+
+
+def test_future_worker_review_cannot_defer_stalled_handoff_forever(team):
+    item = {"id": "handoff", "status": "active", "revision": 1,
+            "assignment": {"session": OTHER, "at": "1970-01-01T00:00:00Z"},
+            "next_step": {"id": "accept", "state": "waiting_worker",
+                          "wait": {"owner": OTHER, "event_ref": "result-1"}},
+            "next_review": "2099-01-01T00:00:00Z"}
+    with h.locked("demo") as data:
+        inbox.sync_due_reviews(data, {"handoff": item}, 120)
+        assert not data["messages"]
+        inbox.sync_due_reviews(data, {"handoff": item}, 1801)
+        key, = data["messages"]
+        item.update(revision=2, next_review="2099-02-01T00:00:00Z")
+        inbox.sync_due_reviews(data, {"handoff": item}, 1861)
+        assert list(data["messages"]) == [key]
+        assert item["assignment"]["session"] == OTHER
 
 
 def test_malformed_explicit_review_deadline_has_one_stable_diagnostic(team):
@@ -878,3 +920,20 @@ def test_undated_worker_wait_notifies_only_a_live_supervisor_once(team):
         items["handoff"]["next_review"] = "2099-01-01T00:00:00Z"
         inbox.sync_due_reviews(data, items, 4, {"boss"})
         assert message["coordination_event"]["disposition"]["action"] == "superseded"
+
+
+def test_corrected_diagnostic_does_not_consume_first_deadline_review(team):
+    wait = {"owner": "worker", "reason": "Waiting", "resume_when": "Work result"}
+    items = {"handoff": {"id": "handoff", "status": "ready", "revision": 1,
+                         "next_step": {"id": "deliver", "state": "waiting_worker", "wait": wait}}}
+    with h.locked("demo") as data:
+        inbox.sync_due_reviews(data, items, 1, {"boss"})
+        diagnostic, = data["messages"].values()
+        assert diagnostic["coordination_event"]["kind"] == "deadline_diagnostic"
+        items["handoff"]["next_review"] = "1970-01-01T00:00:04Z"
+        inbox.sync_due_reviews(data, items, 2, {"boss"})
+        assert diagnostic["coordination_event"]["state"] == "dispositioned"
+        inbox.sync_due_reviews(data, items, 4, {"boss"})
+        assert [message["coordination_event"]["kind"] for message in data["messages"].values()] == [
+            "deadline_diagnostic", "deadline_review",
+        ]

@@ -720,6 +720,50 @@ def annotate_supervision(focus: dict[str, Any], now: float) -> None:
             )
 
 
+def annotate_stalled_handoffs(focus: dict, packets: list[dict], maintenance: dict) -> None:
+    by_key = {(packet["namespace"], packet["id"], item["id"]): item
+              for packet in packets for item in packet["items"]}
+    group = next((group for group in focus["others"] if group["kind"] == "coordination"), None)
+    existing = {(row.get("namespace"), row.get("packet"), row.get("item"))
+                for lane in [focus["needs_you"], focus["unowned"],
+                             *(group["items"] for group in focus["others"])] for row in lane}
+    for progress in maintenance.get("packets", {}).get("items", []):
+        stalled = progress.get("progress_due")
+        missing_source = progress.get("blocker_needs_source")
+        if not (stalled or missing_source):
+            continue
+        key = tuple(progress["packet"].split("/"))
+        item = by_key.get(key)
+        if not item or item.get("revision") != progress["revision"]:
+            continue
+        if key in existing:
+            if missing_source:
+                for lane in focus["others"]:
+                    for row in lane["items"]:
+                        if (row.get("namespace"), row.get("packet"), row.get("item")) == key:
+                            row["unblock"] = "Register the exact event that resumes work."
+            continue
+        if group is None:
+            group = {"kind": "coordination", "items": []}
+            focus["others"].append(group)
+        namespace, packet, item_id = key
+        focus["counts"]["others"] += 1
+        group["items"].append({
+            "type": "outcome", "kind": "coordination", "blocking": True,
+            "namespace": namespace, "packet": packet, "item": item_id,
+            "revision": progress["revision"], "title": item["objective"] or item_id,
+            "priority": item["priority"], "owner": redact(str(progress.get("owner") or "")),
+            "agent": progress.get("thread"), "session": item.get("session"),
+            "since": progress.get("progress_since"), "review_overdue": True,
+            "reason": ("Assigned work has stalled without new verified progress." if stalled
+                       else "The external blocker has no registered source event."),
+            "detail": progress.get("last_verified_progress") or "No new evidence since assignment.",
+            "next_action": item["next_action"],
+            "unblock": ("Check for a new result or verify the owner stopped and released the claim."
+                        if stalled else "Register the exact event that resumes work."),
+        })
+
+
 def build_focus(packets: list[dict[str, Any]], agents: list[dict[str, Any]],
                 failed_waits: list[dict[str, Any]], names: list[str],
                 now: float) -> dict[str, Any]:
@@ -967,7 +1011,8 @@ class Collector:
         ]
         overdue = [wait for wait in map(_wait_view, all_waits)
                    if wait["state"] == "undeliverable"
-                   or (wait["state"] == "pending" and wait["deadline_at"] < now)]
+                   or (wait["state"] == "pending" and wait["deadline_at"] < now
+                       and not wait.get("deadline_suppressed"))]
         attention += [{"agent": wait["thread_id"], "title": wait["description"],
                        "state": "wait", "reason": f"wait {wait['state']} past its deadline"
                        if wait["state"] == "pending" else "wake could not be delivered"}
@@ -983,7 +1028,10 @@ class Collector:
             maintenance = json.loads((state_dir() / "maintenance" / "status.json").read_text())
             checked = maintenance.get("checked_at")
             if isinstance(checked, (int, float)):
-                focus["maintenance"] = {"checked_at": checked, "fresh": 0 <= now - checked <= 150}
+                fresh = 0 <= now - checked <= 150
+                focus["maintenance"] = {"checked_at": checked, "fresh": fresh}
+                if fresh:
+                    annotate_stalled_handoffs(focus, packets, maintenance)
             if isinstance(maintenance.get("wake_maintenance"), dict):
                 wake_maintenance = maintenance["wake_maintenance"]
                 focus["wake_maintenance"] = wake_maintenance
@@ -1072,6 +1120,7 @@ def _wait_view(wait: dict[str, Any]) -> dict[str, Any]:
         "deadline_at": wait.get("deadline_at") or 0,
         "last_check": redact(str((wait.get("last_check") or {}).get("summary") or ""), 160),
         "last_check_at": (wait.get("last_check") or {}).get("at"),
+        "deadline_suppressed": bool(wait.get("deadline_suppressed")),
         "outcome": (wait.get("outcome") or {}).get("reason"),
         "disposition": (wait.get("disposition") or {}).get("action"),
     }

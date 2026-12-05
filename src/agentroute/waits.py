@@ -27,6 +27,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
@@ -182,6 +183,8 @@ def describe(wait: dict[str, Any]) -> str:
         target = f"status {spec['status']}"
     else:
         target = ""
+    if wait["state"] == "pending" and wait.get("deadline_suppressed"):
+        return f"{wait['id']} {kind} {target}".strip() + " (waiting for changed evidence)"
     deadline = time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(wait["deadline_at"]))
     return f"{wait['id']} {kind} {target}".strip() + f" (deadline {deadline})"
 
@@ -536,7 +539,7 @@ def evaluate(wait: dict[str, Any], runner: Runner = run_command) -> tuple[bool, 
                 "--repo",
                 spec["repo"],
                 "--json",
-                "status,conclusion,jobs",
+                "status,conclusion,jobs,headSha",
             ],
             30,
             None,
@@ -552,7 +555,8 @@ def evaluate(wait: dict[str, Any], runner: Runner = run_command) -> tuple[bool, 
             f"status {data.get('status')}; conclusion {data.get('conclusion') or 'none'}; "
             f"jobs: {_count(jobs)}"
         )
-        signature = json.dumps([data.get("status"), data.get("conclusion"), sorted(jobs.items())])
+        signature = json.dumps([data.get("status"), data.get("conclusion"), sorted(jobs.items()),
+                                data.get("headSha")])
         if spec["until"] == "change":
             return _changed(wait, signature), summary, signature
         return str(data.get("status")) == "completed", summary, signature
@@ -590,10 +594,51 @@ def evaluate(wait: dict[str, Any], runner: Runner = run_command) -> tuple[bool, 
 
 def _changed(wait: dict[str, Any], signature: str) -> bool:
     baseline = (wait.get("spec") or {}).get("baseline")
+    if baseline is not None and wait["kind"] == "run":
+        previous = json.loads(baseline)
+        current = json.loads(signature)
+        if len(previous) == 3:
+            return previous != current[:3]
     return baseline is not None and baseline != signature
 
 
 # --- daemon ---------------------------------------------------------------------------
+
+
+def _condition_identity(wait: dict[str, Any]) -> tuple[str, str, dict[str, Any], str | None]:
+    spec = {key: value for key, value in wait["spec"].items() if key != "baseline"}
+    kind = wait["kind"]
+    if kind in {"pr", "run"}:
+        spec["repo"] = spec["repo"].lower()
+    if kind == "event" and not spec.get("event_id"):
+        spec.pop("event_id", None)
+    return wait["thread_id"], kind, spec, wait.get("cwd") if kind == "command" else None
+
+
+def _prior_deadline(wait: dict[str, Any], records: Iterator[dict[str, Any]]) -> str | None:
+    identity = _condition_identity(wait)
+    prior = max(
+        (other for other in records if other["id"] != wait["id"]
+         and other.get("kind") == wait["kind"] and other.get("thread_id") == wait["thread_id"]
+         and (other.get("outcome") or {}).get("reason") in {"deadline", "condition", "external"}
+         and _condition_identity(other) == identity),
+        key=lambda other: other["outcome"].get("at", 0),
+        default=None,
+    )
+    if prior is None or prior["outcome"]["reason"] != "deadline":
+        return None
+    current_check = wait.get("last_check") or {}
+    prior_check = prior.get("last_check") or {}
+    current_source = current_check.get("source_signature")
+    prior_source = prior_check.get("source_signature")
+    if current_source is not None:
+        if prior_source is not None and current_source != prior_source:
+            return None
+        # Older records only carried the successful summary. Diagnostic text can
+        # change on every retry, so only compare summaries of observations.
+        if prior_source is None and current_check.get("summary") != prior_check.get("summary"):
+            return None
+    return prior["id"]
 
 
 def consume_triggers() -> int:
@@ -628,13 +673,22 @@ def check_pending(runner: Runner = run_command, now: float | None = None) -> Non
         last = wait.get("last_check") or {}
         outcome: dict[str, Any] | None = None
         check: dict[str, Any] | None = None
+        deadline_due = now >= wait["deadline_at"] and not wait.get("deadline_suppressed")
         if (
             wait["kind"] not in {"timer", "event", "external"}
-            and now - last.get("at", 0) >= wait["interval"]
+            and (deadline_due or now - last.get("at", 0) >= wait["interval"])
         ):
             try:
                 met, summary, signature = evaluate(wait, runner)
-                check = {"at": now, "summary": summary, "error": None}
+                check = {
+                    "at": now,
+                    "summary": summary,
+                    "error": None,
+                    "source_signature": (
+                        hashlib.sha256(signature.encode()).hexdigest()
+                        if signature is not None else None
+                    ),
+                }
                 if (
                     wait["spec"].get("until") in {"change", "changed"}
                     and wait["spec"].get("baseline") is None
@@ -642,23 +696,35 @@ def check_pending(runner: Runner = run_command, now: float | None = None) -> Non
                     check["baseline"] = signature
                 if met:
                     outcome = {"reason": "condition", "evidence": summary, "at": now}
+                    if wait["kind"] == "run" and signature is not None:
+                        status, conclusion, _, head = json.loads(signature)
+                        if status == "completed" and conclusion == "success" and head:
+                            outcome["verified_head"] = head
             except (WaitError, ValueError) as error:
-                check = {"at": now, "summary": last.get("summary"), "error": str(error)[:400]}
-        if outcome is None and now >= wait["deadline_at"]:
+                check = {
+                    "at": now,
+                    "summary": last.get("summary"),
+                    "error": str(error)[:400],
+                    "source_signature": last.get("source_signature"),
+                }
+        if outcome is None and deadline_due:
             reason = "timer" if wait["kind"] == "timer" else "deadline"
             evidence = (check or last).get("error") or (check or last).get("summary") or ""
             outcome = {"reason": reason, "evidence": evidence, "at": now}
         if check is None and outcome is None:
             continue
 
-        def change(current: dict[str, Any], check=check, outcome=outcome) -> None:
-            if current["state"] != "pending":
-                return
+        with mutate() as records:
+            current = next((record for record in records if record["id"] == wait["id"]), None)
+            if current is None or current["state"] != "pending":
+                continue
+            previous = current.get("last_check") or {}
+            if previous.get("at", 0) > now:
+                continue
             if check is not None:
                 baseline = check.pop("baseline", None)
                 if baseline is not None:
                     current["spec"]["baseline"] = baseline
-                previous = current.get("last_check") or {}
                 metrics = current.setdefault(
                     "observations", {"checks": 0, "errors": 0, "changes": 0, "history": []}
                 )
@@ -677,10 +743,16 @@ def check_pending(runner: Runner = run_command, now: float | None = None) -> Non
                     metrics["history"] = (metrics["history"] + [dict(check)])[-12:]
                 current["last_check"] = check
             if outcome is not None:
+                if outcome["reason"] == "deadline" and current["kind"] != "external":
+                    if current.get("deadline_suppressed"):
+                        continue
+                    live_ids = {record["id"] for record in records}
+                    history = (record for record in load_archive() if record["id"] not in live_ids)
+                    if prior := _prior_deadline(current, chain(records, history)):
+                        current["deadline_suppressed"] = {"at": now, "prior_wait": prior}
+                        continue
                 current["state"] = "fired"
                 current["outcome"] = outcome
-
-        update(wait["id"], change)
 
 
 def wake_text(wait: dict[str, Any]) -> str:
@@ -1188,7 +1260,8 @@ def hook_context(thread_id: str, goal_continuation: bool) -> str:
             "If the only remaining work is waiting on external state (CI, a deploy, a file, a "
             "worker), prefer `agentroute wait packet` or `agentroute wait event` with a long "
             "fallback deadline; register the actual prerequisite and end the turn. The thread "
-            "is woken on the event or deadline without spending turns."
+            "is woken on the event or first deadline. Repeated deadlines with unchanged "
+            "evidence stay quiet."
         )
     return ("\n" + "\n".join(lines)) if lines else ""
 

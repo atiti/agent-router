@@ -283,3 +283,61 @@ def test_maintenance_requires_canonical_tracker_validation(wake_reconciliation, 
     assert result["counts"]["needs_attention"] == 1
     assert "canonical tracker rejected" in result["items"][0]["evidence"]
     assert waits.lookup(wait_id) == initial
+
+
+def test_progress_survives_repeat_checkpoints_and_requires_new_git_evidence(tmp_path, monkeypatch):
+    import subprocess
+
+    from agentroute import progress_evidence
+
+    monkeypatch.setattr(progress_evidence, "state_dir", lambda: tmp_path / "state")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+
+    def commit(message):
+        subprocess.run(
+            ["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.test",
+             "commit", "-q", "--allow-empty", "-m", message], check=True,
+        )
+
+    now = time.time()
+    commit("Baseline")
+    row = item(now)
+    row["repositories"] = [{"path": str(repo)}]
+    first = progress_evidence.observe(KEY, row, now)
+    row.update(revision=8, checkpoint={"at": datetime.now(timezone.utc).isoformat()},
+               next_review="2099-01-01T00:00:00Z")
+    repeated = progress_evidence.observe(KEY, row, now + 1)
+    assert repeated["generation"] == first["generation"]
+    assert m.classify(row, now + 1, repeated) == ("work_due", None)
+    commit("Empty checkpoint")
+    empty = progress_evidence.observe(KEY, row, now + 1.5)
+    assert empty["generation"] == first["generation"]
+    (repo / "artifact.txt").write_text("Verified implementation")
+    subprocess.run(["git", "-C", str(repo), "add", "artifact.txt"], check=True)
+    commit("Verified progress")
+    advanced = progress_evidence.observe(KEY, row, now + 2)
+    assert advanced["generation"] != first["generation"]
+    assert advanced["since"] == now + 2
+    assert m.classify(row, now + 2, advanced) == ("recent_or_unverified", None)
+
+
+def test_attestation_alone_does_not_count_as_source_verified_progress(monkeypatch):
+    from agentroute import progress_evidence
+
+    head = "a" * 40
+    entry = item(time.time())
+    spec = {"repo": "owner/repo", "run_id": 17}
+    entry["operations"] = {"test": {"state": "verified", "evidence": ["test passed"]}}
+    assert progress_evidence._receipts(entry, {"repo": head}) == set()
+    entry["operations"]["test"]["evidence"] = ["agentroute:wait/w-12345678"]
+    record = {"kind": "run", "thread_id": "another-thread", "spec": spec,
+              "outcome": {"reason": "condition", "verified_head": head}}
+    monkeypatch.setattr(waits, "lookup", lambda _: record)
+    assert progress_evidence._receipts(entry, {"repo": head}) == set()
+    record["thread_id"] = THREAD
+    assert progress_evidence._receipts(entry, {"repo": "b" * 40}) == set()
+    assert progress_evidence._receipts(entry, {"repo": head}) == {
+        json.dumps(["owner/repo", 17, head])
+    }
