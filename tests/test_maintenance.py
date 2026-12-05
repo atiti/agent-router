@@ -341,3 +341,13 @@ def test_attestation_alone_does_not_count_as_source_verified_progress(monkeypatc
     assert progress_evidence._receipts(entry, {"repo": head}) == {
         json.dumps(["owner/repo", 17, head])
     }
+
+
+def test_worker_handoff_expiry_ignores_future_review():
+    now = time.time()
+    row = item(now)
+    row["next_step"] = {"state": "waiting_worker"}
+    row["next_review"] = "2099-01-01T00:00:00Z"
+    assert m.classify(row, now, {"since": now - m.QUIET_SECONDS}) == (
+        "worker_handoff_stalled", "verifier"
+    )

@@ -144,6 +144,10 @@ def classify(item: dict, now: float, progress: dict | None = None) -> tuple[str,
         blocker and blocker.get("event_ref")
     ):
         return "blocker_needs_source", "verifier"
+    if progress is not None and (state == "waiting_worker" or (
+        outcome.get("state") == "waiting_worker" and state not in {"ready", "active"}
+    )) and now - progress["since"] >= QUIET_SECONDS:
+        return "worker_handoff_stalled", "verifier"
     raw_date = item.get("next_review")
     review = stamp(raw_date)
     if raw_date is not None and review is None:
@@ -282,10 +286,12 @@ def reconcile_packets(teams: list[dict], now: float, monitors: list[dict] | None
                         "monitored": monitored_packet, "suggested_role": role,
                         "last_verified_progress": progress.get("last_evidence"),
                         "progress_since": progress["since"],
-                        "progress_due": reason in {"needs_idle_admission", "supervisor_followup",
-                                                   "already_has_wait",
-                                                   "no_verified_conversation", "owner_check_failed"}
-                        and now - progress["since"] >= QUIET_SECONDS,
+                        "progress_due": reason == "worker_handoff_stalled" or (
+                            reason in {"needs_idle_admission", "supervisor_followup",
+                                       "already_has_wait", "no_verified_conversation",
+                                       "owner_check_failed"}
+                            and now - progress["since"] >= QUIET_SECONDS
+                        ),
                         "blocker_needs_source": reason == "blocker_needs_source",
                         "feedback": feedback})
     return {"counts": dict(counts), "items": details}

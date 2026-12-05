@@ -737,11 +737,16 @@ def annotate_stalled_handoffs(focus: dict, packets: list[dict], maintenance: dic
         if not item or item.get("revision") != progress["revision"]:
             continue
         if key in existing:
-            if missing_source:
-                for lane in focus["others"]:
-                    for row in lane["items"]:
-                        if (row.get("namespace"), row.get("packet"), row.get("item")) == key:
-                            row["unblock"] = "Register the exact event that resumes work."
+            for lane in focus["others"]:
+                for row in lane["items"]:
+                    if (row.get("namespace"), row.get("packet"), row.get("item")) != key:
+                        continue
+                    if missing_source:
+                        row["unblock"] = "Register the exact event that resumes work."
+                    elif stalled and lane["kind"] == "worker":
+                        row["supervision"] = "Handoff stalled without new verified progress"
+                        row["unblock"] = "Check for a new result or verify stop and claim release."
+                        row["review_overdue"] = True
             continue
         if group is None:
             group = {"kind": "coordination", "items": []}
