@@ -10,7 +10,6 @@ import subprocess
 import time
 from collections import Counter, defaultdict
 from contextlib import contextmanager, redirect_stdout
-from datetime import datetime
 from pathlib import Path
 
 import typer
@@ -18,9 +17,10 @@ import typer
 from . import dashboard_actions as actions
 from . import dashboard_decisions as decisions
 from . import dashboard_packet_routes as routes
-from . import herdr_lifecycle, herdr_team, waits
+from . import herdr_lifecycle, herdr_team, progress_evidence, waits
 from .config import codex_home
 from .dashboard import _rows, _wait_view, packets_root, redact
+from .progress_evidence import timestamp as stamp
 from .shared_server import state_dir
 from .supervisor_inbox import atomic_write, supervisors
 
@@ -57,14 +57,6 @@ def held(path: Path) -> bool:
     except FileNotFoundError:
         pass
     return False
-
-
-def stamp(text: str | None) -> float | None:
-    try:
-        parsed = datetime.fromisoformat((text or "").replace("Z", "+00:00"))
-        return parsed.timestamp() if parsed.tzinfo else None
-    except (ValueError, OverflowError, TypeError, AttributeError):
-        return None
 
 
 def read_teams() -> list[dict]:
@@ -131,7 +123,7 @@ def reconcile_monitors(teams: list[dict], apply: bool) -> list[dict]:
     return result
 
 
-def classify(item: dict, now: float) -> tuple[str, str | None]:
+def classify(item: dict, now: float, progress: dict | None = None) -> tuple[str, str | None]:
     step = item.get("next_step") or {}
     state = step.get("state")
     outcome = item.get("outcome_wait") or {}
@@ -144,11 +136,23 @@ def classify(item: dict, now: float) -> tuple[str, str | None]:
         return "unresolved_operation", "verifier"
     if (item.get("goal_review") or {}).get("advances_goal") is False:
         return "requires_replan", "reviewer"
+    blocker = step.get("wait") if state == "waiting_external" else (
+        outcome if outcome.get("state") == "waiting_external" and state not in {"ready", "active"}
+        else None
+    )
+    if (state == "waiting_external" or blocker is not None) and not (
+        blocker and blocker.get("event_ref")
+    ):
+        return "blocker_needs_source", "verifier"
+    if progress is not None and (state == "waiting_worker" or (
+        outcome.get("state") == "waiting_worker" and state not in {"ready", "active"}
+    )) and now - progress["since"] >= QUIET_SECONDS:
+        return "worker_handoff_stalled", "verifier"
     raw_date = item.get("next_review")
     review = stamp(raw_date)
     if raw_date is not None and review is None:
         return "invalid_review_date", "verifier"
-    if review is not None and review > now:
+    if state not in {"ready", "active"} and review is not None and review > now:
         return "scheduled", None
     if state in WAIT_STATES or (outcome.get("state") in WAIT_STATES
                                 and state not in {"ready", "active"}):
@@ -159,9 +163,8 @@ def classify(item: dict, now: float) -> tuple[str, str | None]:
         return "no_assignment", None
     if state not in {"ready", "active"} or item.get("status") not in {"active", "blocked"}:
         return "no_executable_step", None
-    since = stamp((item.get("checkpoint") or {}).get("at")
-                  or (item.get("assignment") or {}).get("at"))
-    if review is None and (since is None or now - since < QUIET_SECONDS):
+    since = progress["since"] if progress else stamp((item.get("assignment") or {}).get("at"))
+    if since is None or now - since < QUIET_SECONDS:
         return "recent_or_unverified", None
     return "work_due", None
 
@@ -181,7 +184,8 @@ def packet_rows():
             continue
 
 
-def reconcile_packets(teams: list[dict], now: float, monitors: list[dict] | None = None) -> dict:
+def reconcile_packets(teams: list[dict], now: float, monitors: list[dict] | None = None,
+                      *, apply: bool = False) -> dict:
     monitored = {row.get("team") for row in (monitors or []) if row["state"] == "running"}
     supervised_packets = {
         (team["namespace"], team["packet"])
@@ -192,7 +196,10 @@ def reconcile_packets(teams: list[dict], now: float, monitors: list[dict] | None
     managed = {record.get("thread") for team in teams
                for record in (team.get("members") or {}).values()}
     managed.update(thread for team in teams for thread in supervisors(team).values())
-    pending = {w["thread_id"] for w in waits.load() if w["state"] in {"pending", "fired"}}
+    wait_records = waits.load()
+    pending = {w["thread_id"] for w in wait_records if w["state"] in {"pending", "fired"}}
+    watched = {w["id"]: w for w in wait_records if w["state"] == "pending" and w.get("id")
+               and w.get("kind") != "timer" and not (w.get("last_check") or {}).get("error")}
     # Only known, non-archived local conversations are candidates. An owner label
     # can resolve through a verified binding, but never through a review fallback.
     local = {row["id"] for row in _rows(codex_home() / "state_5.sqlite",
@@ -200,7 +207,8 @@ def reconcile_packets(teams: list[dict], now: float, monitors: list[dict] | None
     counts = Counter()
     details = []
     for key, packet, item in packet_rows():
-        reason, role = classify(item, now)
+        progress = progress_evidence.observe(key, item, now, persist=apply)
+        reason, role = classify(item, now, progress)
         owner = (item.get("assignment") or {}).get("session")
         step = item.get("next_step") or {}
         outcome = item.get("outcome_wait") or {}
@@ -244,6 +252,17 @@ def reconcile_packets(teams: list[dict], now: float, monitors: list[dict] | None
             except routes.HERDR_ERRORS:
                 binding = "check_failed"
         monitored_packet = key[:2] in supervised_packets
+        if step.get("state") == "waiting_external" or (
+            outcome.get("state") == "waiting_external"
+            and step.get("state") not in {"ready", "active"}
+        ):
+            blocker = step.get("wait") or outcome
+            ref = str(blocker.get("event_ref") or "").removeprefix("agentroute:wait/")
+            watch = watched.get(ref) or {}
+            if (not thread or watch.get("thread_id") != thread) and (
+                now - progress["since"] >= QUIET_SECONDS
+            ):
+                reason, role = "blocker_needs_source", "verifier"
         if reason in {"work_due", "review_due"}:
             if reason == "work_due" and (
                 set(item.get("dependencies", [])) -
@@ -265,6 +284,15 @@ def reconcile_packets(teams: list[dict], now: float, monitors: list[dict] | None
         details.append({"packet": "/".join(key), "state": reason, "thread": thread,
                         "revision": item.get("revision"), "owner": owner, "binding": binding,
                         "monitored": monitored_packet, "suggested_role": role,
+                        "last_verified_progress": progress.get("last_evidence"),
+                        "progress_since": progress["since"],
+                        "progress_due": reason == "worker_handoff_stalled" or (
+                            reason in {"needs_idle_admission", "supervisor_followup",
+                                       "already_has_wait", "no_verified_conversation",
+                                       "owner_check_failed"}
+                            and now - progress["since"] >= QUIET_SECONDS
+                        ),
+                        "blocker_needs_source": reason == "blocker_needs_source",
                         "feedback": feedback})
     return {"counts": dict(counts), "items": details}
 
@@ -412,7 +440,7 @@ def run_once(apply: bool = False) -> dict:
         teams = read_teams()
         monitors = reconcile_monitors(teams, apply)
         report = {"checked_at": now, "apply": apply, "monitors": monitors,
-                  "packets": reconcile_packets(teams, now, monitors)}
+                  "packets": reconcile_packets(teams, now, monitors, apply=apply)}
         wait_records = waits.load()
         report["wake_maintenance"] = reconcile_wakes(
             wait_records, report["packets"]["items"], now, apply

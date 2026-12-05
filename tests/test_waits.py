@@ -155,6 +155,59 @@ def test_failed_observation_keeps_waiting_and_deadline_reports_the_error():
     assert "gh pr view failed" in current["outcome"]["evidence"] and current["id"] == wait["id"]
 
 
+def test_repeated_deadline_uses_archived_evidence_and_keeps_watching():
+    spec = {"repo": "a/b", "run_id": 17, "until": "completed"}
+    running = gh({"status": "in_progress", "jobs": []})
+    first = waits.register(THREAD, "run", spec, timeout=1, now=1000)
+    client = FakeClient(goal=None)
+    waits.tick(lambda: client, runner=running, now=1002)
+    assert waits.lookup(first["id"])["outcome"]["reason"] == "deadline"
+    assert waits.prune(now=1010, older_than=1)["archived"] == 1
+
+    second = waits.register(
+        THREAD, "run", {**spec, "repo": "A/B"}, timeout=1, note="New review date", now=1020,
+        cwd="/somewhere-else",
+    )
+    waits.tick(lambda: client, runner=running, now=1022)
+    current = waits.lookup(second["id"])
+    assert current["state"] == "pending"
+    assert current["deadline_suppressed"]["prior_wait"] == first["id"]
+    assert "waiting for changed evidence" in waits.describe(current)
+    assert len(client.turn_texts) == 1
+
+    finished = gh({"status": "completed", "conclusion": "success", "jobs": []})
+    waits.tick(lambda: client, runner=finished, now=1085)
+    assert waits.lookup(second["id"])["outcome"]["reason"] == "condition"
+    assert len(client.turn_texts) == 2
+
+
+def test_new_source_signature_can_wake_at_a_rearmed_deadline():
+    spec = {"repo": "a/b", "run_id": 17, "until": "completed"}
+    client = FakeClient(goal=None)
+    for now, waiting_job in [(1000, "Linux"), (1100, "macOS")]:
+        wait = waits.register(THREAD, "run", spec, timeout=1, now=now)
+        observed = gh({"status": "in_progress", "jobs": [
+            {"name": waiting_job, "status": "in_progress"},
+        ]})
+        waits.tick(lambda: client, runner=observed, now=now + 2)
+        assert waits.lookup(wait["id"])["outcome"]["reason"] == "deadline"
+    assert len(client.turn_texts) == 2
+
+
+def test_observation_errors_do_not_rearm_a_deadline():
+    spec = {"repo": "a/b", "run_id": 17, "until": "completed"}
+    client = FakeClient(goal=None)
+    waits.register(THREAD, "run", spec, timeout=1, now=1000)
+    waits.tick(lambda: client, runner=gh({}, code=1), now=1002)
+
+    wait = waits.register(THREAD, "run", spec, timeout=1, now=1003)
+    waits.tick(lambda: client, runner=lambda *_: (1, "different error text"), now=1005)
+    current = waits.lookup(wait["id"])
+    assert current["state"] == "pending" and current["deadline_suppressed"]
+    assert "different error text" in current["last_check"]["error"]
+    assert len(client.turn_texts) == 1
+
+
 def test_file_change_uses_registration_baseline(tmp_path):
     target = tmp_path / "artifact.txt"
     target.write_text("one")

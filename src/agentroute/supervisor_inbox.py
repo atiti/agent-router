@@ -346,70 +346,113 @@ def inbox_resume(team: str, event_id: str, evidence: list[str] = typer.Option(..
 
 def sync_due_reviews(data: dict, items: dict[str, dict], now: float,
                      live_recipients: set[str] | None = None) -> None:
-    """Wake only registered structured external/worker waits at their exact review deadline."""
+    """Notify each supervisor once for an unchanged structured blocker."""
+    from . import waits as wait_registry
+    from .maintenance import QUIET_SECONDS
+    from .progress_evidence import blocker_identity, observe
+
+    live_events = {row["id"]: row for row in wait_registry.load()
+                   if row["state"] == "pending" and row.get("kind") != "timer"
+                   and not (row.get("last_check") or {}).get("error")}
+
     current = set()
     targets = list(supervisors(data))
     if not targets and is_supervisor(data, "supervisor"):
         targets = ["supervisor"]
+    legacy_reviews = {}
+    for key, message in data["messages"].items():
+        review = message.get("review")
+        if review and key.startswith("deadline-") and "blockers" not in review:
+            blockers = tuple(blocker_identity(wait) for wait in review["waits"])
+            kind = (message.get("coordination_event") or {}).get("kind")
+            legacy_reviews[(review["item"], message["member"], blockers, kind)] = key
+
     for item_id, item in items.items():
         if item.get("status") in {"done", "cancelled"}:
             continue
         step = item.get("next_step") or {}
         outcome = item.get("outcome_wait") or {}
         waits = []
+        slots = []
         if step.get("state") in {"waiting_external", "waiting_worker"}:
             waits.append({**(step.get("wait") or {}), "state": step["state"]})
-        if outcome.get("state") in {"waiting_external", "waiting_worker"}:
+            slots.append(("step", step.get("id")))
+        if (outcome.get("state") in {"waiting_external", "waiting_worker"}
+                and step.get("state") not in {"ready", "active"}):
             waits.append(outcome)
-        deadline = item.get("next_review")
+            slots.append(("outcome", None))
         if not waits:
             continue
+        deadline = item.get("next_review")
+        worker_wait = any(wait["state"] == "waiting_worker" for wait in waits)
+        missing_external_event = any(
+            wait["state"] == "waiting_external" and not wait.get("event_ref") for wait in waits
+        )
         diagnostic = None
+        due = True
         if deadline is None:
-            if not any(wait["state"] == "waiting_worker" for wait in waits):
-                continue
-            diagnostic = "Worker handoff has no scheduled review"
+            if worker_wait:
+                diagnostic = "Worker handoff has no scheduled review"
+            elif not missing_external_event:
+                due = False
         else:
             try:
                 stamp = datetime.fromisoformat(deadline.replace("Z", "+00:00"))
                 if stamp.tzinfo is None:
                     diagnostic = "Registered review deadline has no timezone"
-                elif stamp.timestamp() > now:
-                    continue
+                else:
+                    due = stamp.timestamp() <= now
             except (AttributeError, TypeError, ValueError):
                 diagnostic = "Registered review deadline is malformed"
-        # A checkpoint alone must not create a fresh alert. Keep today's existing deadline
-        # IDs, and deduplicate undated alerts by the recorded handoff, not the revision.
-        identity = json.dumps([data["packet"], item_id, deadline] if deadline is not None else
-                              [data["packet"], item_id, waits], sort_keys=True).encode()
-        digest = hashlib.sha256(identity).hexdigest()[:24]
+        if diagnostic is None and missing_external_event:
+            diagnostic = "External blocker has no source event"
+            due = True
+        owner = (item.get("assignment") or {}).get("session")
+        recipients = set(supervisors(data).values()) | {owner}
+        unobserved = any(
+            (live_events.get(str(wait.get("event_ref")).removeprefix("agentroute:wait/")) or {})
+            .get("thread_id") not in recipients - {None}
+            for wait in waits
+        )
+        if (worker_wait or unobserved) and not due:
+            progress = observe((data["namespace"], data["packet"], item_id), item, now)
+            due = now - progress["since"] >= QUIET_SECONDS
+        blockers = tuple(blocker_identity(wait) for wait in waits)
+        kind = "deadline_diagnostic" if diagnostic else "deadline_review"
+        identity = [data["packet"], item_id, kind, list(zip(slots, blockers, strict=True))]
+        digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:24]
         for target in targets:
             target_digest = hashlib.sha256(target.encode()).hexdigest()[:8]
-            key = f"deadline-{digest}-{target_digest}"
-            current.add(key)
-            if key in data["messages"] or (
-                live_recipients is not None and target not in live_recipients
-            ):
+            key = legacy_reviews.get((item_id, target, blockers, kind),
+                                     f"deadline-{digest}-{target_digest}")
+            existing = data["messages"].get(key)
+            if existing:
+                # Keep an overdue review visible when only its deadline or wording changes.
+                # A fixed deadline diagnostic can be retired while its scheduled review is future.
+                if due or existing["coordination_event"]["kind"] == "deadline_review":
+                    current.add(key)
                 continue
+            if not due or live_recipients is not None and target not in live_recipients:
+                continue
+            current.add(key)
             message = {"member": target, "from": "packet-deadline-review", "state": "queued",
                        "created_at": now, "review": {"item": item_id, "deadline": deadline,
-                                                     "waits": waits,
+                                                     "waits": waits, "blockers": identity[-1],
                                                      "revision": item.get("revision")},
                        "text": f"Registered review for {data['packet']}/{item_id} at {deadline}. "
-                               "Inspect the existing exact watch/source and recorded "
-                               "resume condition; prefer an active watch handle. Record findings "
-                               "and the next review/owner action. This reminder grants no effect, "
-                               "retry, restart, dispatch or approval authority."}
+                               "Verify the exact source result or blocker and the next action. "
+                               "Changing the review date alone does not rearm this notice. "
+                               "This reminder grants no effect, retry, restart, dispatch or "
+                               "approval authority."}
             if diagnostic:
                 message["text"] = (
                     f"{diagnostic} for {data['packet']}/{item_id}. Reconcile the exact "
-                    "worker and its existing operation receipts. Record the owner and an "
-                    "event or explicit next review date if work still waits. Preserve "
-                    "claims and approval holds. This grants no retry or takeover authority."
+                    "owner, blocker and operation receipts. Record a specific event and "
+                    "the next owner action. Preserve claims and approval holds. "
+                    "This grants no retry or takeover authority."
                 )
             message["coordination_event"] = event(key, message, data["id"])
-            message["coordination_event"]["kind"] = (
-                "deadline_diagnostic" if diagnostic else "deadline_review")
+            message["coordination_event"]["kind"] = kind
             data["messages"][key] = message
     for key, message in data["messages"].items():
         entry = message.get("coordination_event")
@@ -422,9 +465,10 @@ def sync_due_reviews(data: dict, items: dict[str, dict], now: float,
                 "evidence": [f"Canonical packet observed at {now}"]})
 
 
-def owner_followup_due(data: dict, item: dict, now: float) -> str | None:
-    """Identify a quiet assigned step without turning a stale claim into a free slot."""
-    from .maintenance import QUIET_SECONDS, stamp
+def owner_followup_due(data: dict, item: dict, now: float) -> dict | None:
+    """Return the evidence generation for a stalled owned step without clearing custody."""
+    from .maintenance import QUIET_SECONDS
+    from .progress_evidence import observe
 
     assignment = item.get("assignment") or {}
     step = item.get("next_step") or {}
@@ -432,24 +476,10 @@ def owner_followup_due(data: dict, item: dict, now: float) -> str | None:
             or item.get("status") in {"queued", "done", "cancelled"}
             or step.get("state") not in {"ready", "active"}):
         return None
-    if (review := item.get("next_review")) is not None:
-        deadline = stamp(review)
-        if deadline is None or deadline > now:
-            return None
-    checkpoint = item.get("checkpoint") or {}
-    updated = (checkpoint.get("at") if checkpoint.get("session") == assignment["session"]
-               else assignment.get("at"))
-    last_update = stamp(updated)
-    if last_update is None or now - last_update < QUIET_SECONDS:
+    progress = observe((data["namespace"], data["packet"], item["id"]), item, now)
+    if now - progress["since"] < QUIET_SECONDS:
         return None
-    for member in data["members"].values():
-        binding = member.get("packet_binding") or {}
-        observation = member.get("terminal_observation") or {}
-        if (binding.get("item") == item["id"] and binding.get("session") == assignment["session"]
-                and observation.get("at") == now and observation.get("terminal_state") == "live"
-                and observation.get("reported_state") in {"running", "working", "live", "busy"}):
-            return None
-    return updated
+    return progress
 
 
 def sync_packet_steps(data: dict, items: dict[str, dict], now: float,
@@ -462,8 +492,8 @@ def sync_packet_steps(data: dict, items: dict[str, dict], now: float,
     selected = {row["id"] for row in candidates if row.get("packet") == data["packet"]}
     selected.update(item_id for item_id, item in items.items()
                     if (item.get("next_step") or {}).get("state") == "coordination_required")
-    followups = {item_id: since for item_id, item in items.items()
-                 if (since := owner_followup_due(data, item, now))}
+    followups = {item_id: progress for item_id, item in items.items()
+                 if (progress := owner_followup_due(data, item, now))}
     selected.update(followups)
     current = set()
     candidate_items = []
@@ -473,6 +503,12 @@ def sync_packet_steps(data: dict, items: dict[str, dict], now: float,
     targets = [name for name in supervisors(data)]
     if not targets and is_supervisor(data, "supervisor"):
         targets = ["supervisor"]
+    legacy_followups = {}
+    for key, message in data["messages"].items():
+        if key.startswith("owner-followup-") and "progress_generation" not in message:
+            record = message.get("execution") or {}
+            previous = legacy_followups.setdefault((record.get("item"), message["member"]), [])
+            previous.append((key, message))
     for item_id in sorted(selected):
         execution = json.loads(h.packet_command(data, "execution", "--packet", data["packet"],
                                                "--item", item_id))
@@ -501,13 +537,19 @@ def sync_packet_steps(data: dict, items: dict[str, dict], now: float,
                     "next_step": step, "action": action,
                     "assignment": execution.get("assignment")}
         if followup:
-            identity.update(epoch=None, checkpoint=followups[item_id],
-                            review=items[item_id].get("next_review"))
+            identity = {"item": item_id, "assignment": execution["assignment"],
+                        "generation": followups[item_id]["generation"]}
         digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:24]
         for target in targets:
             target_digest = hashlib.sha256(target.encode()).hexdigest()[:8]
             prefix = "owner-followup" if followup else "packet-step"
             key = f"{prefix}-{digest}-{target_digest}"
+            if followup:
+                for legacy_key, checked in legacy_followups.get((item_id, target), ()):
+                    if (checked["execution"].get("assignment") == execution["assignment"]
+                            and checked.get("created_at", 0) >= followups[item_id]["since"]):
+                        key = legacy_key
+                        break
             current.add(key)
             if key not in data["messages"] and (
                 live_review_recipients is None or target in live_review_recipients
@@ -519,13 +561,17 @@ def sync_packet_steps(data: dict, items: dict[str, dict], now: float,
                                    "and record the owner/next-action disposition. Readiness grants "
                                    "no authority; preserve existing claims and operation holds."}
                 if followup:
+                    progress = followups[item_id]
+                    message["progress_generation"] = progress["generation"]
+                    last_evidence = progress.get("last_evidence") or "none since claim"
                     message["text"] = (
                         f"Assigned work on {data['packet']}/{item_id} is due for follow-up. "
                         f"Owner: {execution['assignment']['session']}. Current step: {action}. "
-                        "Check the owner's activity and latest checkpoint. If idle and still "
-                        "eligible, ask that owner to continue and verify pickup. If the binding "
-                        "is unclear or the owner cannot be reached, record the evidence and "
-                        "next action. Preserve custody and authorization."
+                        f"Last verified progress: {last_evidence}. "
+                        "Check the latest artifact, test or operation receipt. Confirm any "
+                        "specific blocker against its source. Verify the worker stopped and "
+                        "released the claim before reassigning. If custody is unclear, record "
+                        "that explicitly. Preserve operation and approval holds."
                     )
                 message["coordination_event"] = event(key, message, data["id"])
                 message["coordination_event"]["kind"] = (

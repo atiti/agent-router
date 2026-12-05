@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Keep handoff follow-ups tied to observed work and source events. Show stalled claims in
+  Focus and suppress repeat deadline wakes while continuing to watch their conditions.
+
 - Show how to accept an assistant model request with `approve model upgrade` or select a tier
   explicitly alongside the next instruction.
 

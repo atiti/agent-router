@@ -164,7 +164,10 @@ def _register(
                 "wait": waits.describe(wait),
                 "goal": goal,
                 "next": (
-                    "End your turn now. The thread is woken on the event or deadline; do not poll."
+                    "End your turn now. The timer wakes this thread. Do not poll."
+                    if kind == "timer" else
+                    "End your turn now. The event or first deadline wakes this thread. "
+                    "Repeated deadlines with unchanged evidence stay quiet. Do not poll."
                 ),
             },
             indent=2,
@@ -312,6 +315,7 @@ def _public(wait: dict[str, Any]) -> dict[str, Any]:
         if outcome
         else None,
         "last_check": wait.get("last_check"),
+        "deadline_suppressed": wait.get("deadline_suppressed"),
         "delivery": wait["delivery"],
         "observations": wait.get("observations", {}),
         "recipient_read": wait.get("recipient_read"),
