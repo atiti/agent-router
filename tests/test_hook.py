@@ -1264,7 +1264,7 @@ def test_claude_subscription_route_without_a_sample_names_the_usage_command(
 
     output = invoke(config, AuditStore(tmp_path / "audit.db"), "@claude continue")
     route = output["hookSpecificOutput"]["routeMessage"]
-    assert "Claude limits unavailable; run agentroute bridge usage" in route
+    assert "Claude limits unavailable; run agentroute claude usage" in route
     assert "capacity today $" not in route
 
 

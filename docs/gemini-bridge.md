@@ -172,8 +172,8 @@ several `function_call` items in order.
 Installation preserves automatic tier routes. To opt in:
 
 ```sh
-agentroute backend-route normal gemini
-agentroute backend-default gemini
+agentroute backend route normal gemini
+agentroute backend default gemini
 ```
 
 Or address it per run:

@@ -15,11 +15,11 @@ Start a new Codex session and select `@grok`. Use `@grok @fast`, `@grok @normal`
 to override reasoning. Installation preserves automatic tier routes. To opt in:
 
 ```sh
-agentroute backend-route normal grok
+agentroute backend route normal grok
 # Or route every tier through Grok:
-agentroute backend-default grok
+agentroute backend default grok
 # Change a tier's model using the standard backend command:
-agentroute backend-enable grok --fast-model grok-4.7
+agentroute backend enable grok --fast-model grok-4.7
 ```
 
 | Tier | Model | Reasoning |
@@ -143,7 +143,7 @@ The public price list does not currently list `grok-4.7-build-fast`. Its tokens
 are audited, but standard cost reports flag it as unpriced and exclude it from
 cost totals until you configure verified rates under `pricing.models`.
 Map FAST to a model with a published price when relying on local cost ceilings:
-`agentroute backend-enable grok --fast-model grok-4.7`.
+`agentroute backend enable grok --fast-model grok-4.7`.
 The priced models use an inclusive long-context threshold of 200,000 prompt
 tokens (`long_context_threshold_inclusive: true`). Prices are configurable under
 `pricing.models`. These are token-rate equivalents; subscription charges and

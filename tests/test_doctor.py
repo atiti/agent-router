@@ -476,7 +476,7 @@ def test_doctor_fails_when_a_claude_backend_has_no_bridge_service(tmp_path, monk
     checks = {check.name: check for check in run_doctor(config)}
 
     assert checks["bridge"].status == "fail"
-    assert "agentroute bridge install" in checks["bridge"].detail
+    assert "agentroute claude install" in checks["bridge"].detail
 
 
 def test_doctor_passes_when_the_bridge_answers(tmp_path, monkeypatch):

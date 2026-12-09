@@ -145,8 +145,8 @@ def test_account_list_reports_quota_without_enabling_switching(
         ),
         patch("agentroute.cli.console", Console(width=180)),
     ):
-        result = CliRunner().invoke(app, ["account", "list", "--json"])
-        overview = CliRunner().invoke(app, ["account", "list"])
+        result = CliRunner().invoke(app, ["capacity", "status", "--json"])
+        overview = CliRunner().invoke(app, ["capacity", "status"])
 
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)

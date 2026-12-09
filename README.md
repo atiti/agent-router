@@ -243,8 +243,8 @@ Examples:
 @auto continue
 ```
 
-Create and sign in to named Claude profiles with `agentroute bridge profile add <name>` and
-`agentroute bridge profile login <name>`. A profile handle pins that conversation's Claude
+Create and sign in to named Claude profiles with `agentroute account add <name>` --provider claude and
+`agentroute account login <name>`. --provider claude A profile handle pins that conversation's Claude
 requests to the selected account; if the conversation is already pinned to another Claude profile,
 start a new conversation to switch.
 
@@ -587,7 +587,7 @@ configuration or audit storage. Enable and map them with:
 ```sh
 # Azure's URL includes /openai/v1; both Azure hostname forms are supported.
 export AZURE_OPENAI_API_KEY="..."
-agentroute backend-enable azure \
+agentroute backend enable azure \
   --base-url https://YOUR-RESOURCE.openai.azure.com/openai/v1 \
   --fast-model YOUR_FAST_DEPLOYMENT \
   --normal-model YOUR_NORMAL_DEPLOYMENT \
@@ -598,14 +598,14 @@ agentroute backend-enable azure \
 # https://YOUR-RESOURCE.cognitiveservices.azure.com/openai/v1
 
 export DEEPSEEK_API_KEY="..."
-agentroute backend-enable deepseek
+agentroute backend enable deepseek
 
-agentroute backend-route fast deepseek
-agentroute backend-route normal azure
+agentroute backend route fast deepseek
+agentroute backend route normal azure
 # Or make one ready backend the default for every tier (for example, when a
 # ChatGPT subscription has exhausted its current usage allowance):
-agentroute backend-default azure
-agentroute backend-status
+agentroute backend default azure
+agentroute backend list
 ```
 
 For an OpenAI-compatible bearer-auth proxy in front of Azure, use its `/v1` base URL and add
@@ -613,7 +613,7 @@ For an OpenAI-compatible bearer-auth proxy in front of Azure, use its `/v1` base
 
 ### Local and custom OpenAI-compatible backends
 
-Add any endpoint that implements the OpenAI **Responses API** with `backend-add`. It is not
+Add any endpoint that implements the OpenAI **Responses API** with `backend add`. It is not
 restricted to a provider allowlist. The backend name becomes both the route target and the prompt
 prefix, so `ollama` is selected with `@ollama` inside Codex. Custom backends default to
 `functions_and_apply_patch`: this deliberately keeps the admitted Codex safety authority while
@@ -624,37 +624,37 @@ Ollama's local OpenAI-compatible endpoint needs no API key:
 
 ```sh
 ollama pull qwen3-coder:30b
-agentroute backend-add ollama \
+agentroute backend add ollama \
   --base-url http://127.0.0.1:11434/v1 \
   --model qwen3-coder:30b \
   --display-name "Local Ollama"
-agentroute backend-route fast ollama
+agentroute backend route fast ollama
 ```
 
-Use `@ollama fix the lint error` to select it for one session, or `agentroute backend-default
+Use `@ollama fix the lint error` to select it for one session, or `agentroute backend default
 ollama` to make it the default for every tier. An arbitrary authenticated gateway works the same
 way; AgentRoute records only the environment-variable name, never the key:
 
 ```sh
-agentroute backend-add private-gateway \
+agentroute backend add private-gateway \
   --base-url https://models.example.com/v1 \
   --model fast-model \
   --smart-model reasoning-model \
   --api-key-env PRIVATE_GATEWAY_KEY
 export PRIVATE_GATEWAY_KEY="..."
 # Or persist it in AgentRoute's owner-only credential file:
-agentroute backend-credential-import private-gateway PRIVATE_GATEWAY_KEY
+agentroute backend import-credential private-gateway PRIVATE_GATEWAY_KEY
 ```
 
-`backend-add` requires a `/v1` base URL because Codex sends Responses API requests. A provider
+`backend add` requires a `/v1` base URL because Codex sends Responses API requests. A provider
 that only implements Chat Completions is not compatible as an execution backend yet; it can still
-be used for the classifier through `agentroute classifier-enable`.
+be used for the classifier through `agentroute classifier enable`.
 
 For a persistent local test without putting a key in YAML or Codex TOML, import it from the
 current process into AgentRoute's owner-only credential file, then unset the source variable:
 
 ```sh
-agentroute backend-credential-import deepseek DEEPSEEK_API_KEY
+agentroute backend import-credential deepseek DEEPSEEK_API_KEY
 unset DEEPSEEK_API_KEY
 ```
 
@@ -666,7 +666,7 @@ stay on the same backend and selected tier by default; use another backend prefi
 `@auto` to return to automatic backend selection. Subagents keep independent preferences. Routing
 prefixes are removed before the task is recorded or sent to the model.
 
-`agentroute backend-default BACKEND` is the quota/failover control for future turns: it changes all
+`agentroute backend default BACKEND` is the quota/failover control for future turns: it changes all
 four tier defaults after verifying that the destination backend is enabled and credential-ready.
 Run `codex` normally afterward. Provider prefixes are prompt syntax inside Codex—for example,
 `@azure hello`—not shell commands such as `azure hello`. AgentRoute does not automatically replay a
@@ -690,13 +690,13 @@ Automatic approval review is routed independently from the worker tier. Each API
 to its FAST model at low reasoning effort, so a SMART or MAX worker does not make a bounded command
 review unnecessarily expensive. The review stays on the same backend and credential boundary for
 predictable availability and tool compatibility. Pin a separately validated reviewer when enabling
-a backend with `--review-model MODEL`; `agentroute backend-status` shows the effective reviewer.
+a backend with `--review-model MODEL`; `agentroute backend list` shows the effective reviewer.
 Guardian remains fail-closed and retains the same local policy, sandbox evidence, and authority
 regardless of reviewer model.
 
 ### Claude models through the local bridge
 
-New bridge defaults: Haiku 5.5 FAST (low effort), Sonnet 5.5 NORMAL (medium) / SMART (high), Fable 5.2 MAX (high). Use `@fable` to keep every tier on Fable 5.2 and `agentroute bridge install --update-models` to update existing mappings. See [the bridge guide](docs/claude-bridge.md) for reasoning effort and subscription setup.
+New bridge defaults: Haiku 5.5 FAST (low effort), Sonnet 5.5 NORMAL (medium) / SMART (high), Fable 5.2 MAX (high). Use `@fable` to keep every tier on Fable 5.2 and `agentroute claude install --update-models` to update existing mappings. See [the bridge guide](docs/claude-bridge.md) for reasoning effort and subscription setup.
 
 Claude models are not served through the OpenAI Responses API, so AgentRoute ships a small local
 bridge that accepts Responses requests from Codex, calls the Anthropic Messages API, and streams
@@ -704,34 +704,34 @@ the result back in the shape Codex expects. One command registers the backend, i
 background service, and waits until it answers:
 
 ```sh
-agentroute bridge install     # idempotent; safe to re-run after changing the port
-agentroute bridge check       # one live round trip through the configured credential
-agentroute bridge usage       # subscription limits: 5h, weekly, and any scoped weekly cap
+agentroute claude install     # idempotent; safe to re-run after changing the port
+agentroute claude check       # one live round trip through the configured credential
+agentroute claude usage       # subscription limits: 5h, weekly, and any scoped weekly cap
 
 # then, inside Codex:
 @claude explain this stack trace
 
 # or make a tier, or everything, route through Claude:
-agentroute backend-route normal claude
+agentroute backend route normal claude
 ```
 
-`agentroute bridge status` reports whether the service is installed, loaded, and answering, and
+`agentroute claude status` reports whether the service is installed, loaded, and answering, and
 `agentroute doctor` includes a `bridge` row that fails with the exact next command when the
-service is missing or silent. `agentroute bridge uninstall` removes it. The service is a
+service is missing or silent. `agentroute claude uninstall` removes it. The service is a
 LaunchAgent on macOS and a `systemd --user` unit on Linux, restarting automatically and logging
-to `~/.agentroute/bridge.log`; `agentroute bridge serve` runs the same bridge in the foreground
+to `~/.agentroute/bridge.log`; `agentroute claude serve` runs the same bridge in the foreground
 for debugging.
 
 Large tool catalogs on current Claude models use Anthropic's native tool search:
 all tools remain available, while their full definitions load only when needed.
 Search results survive tool continuations and resumed tasks in the private local
 replay store. The bridge publishes the models' 1M context limits into Codex's
-routing catalog. After upgrading, run `agentroute bridge install` and restart
+routing catalog. After upgrading, run `agentroute claude install` and restart
 Codex Desktop or your CLI session so it reloads that catalog. Existing tasks can
 be resumed.
 
 For a subscription bridge, the `◆ MODEL ROUTE` notice shows the last recorded 5h and weekly
-usage percentages and their recording time. Use `agentroute bridge usage` for a current account
+usage percentages and their recording time. Use `agentroute claude usage` for a current account
 read. The Codex runtime and Claude bridge remove Codex identity claims from requests sent
 to models; subscription traffic still carries the Claude Code identity block required
 for that credential.
@@ -932,7 +932,7 @@ boundary and uses the same credential/state isolation as failover. With the defa
 usage must be at most 75% before recovery. Unknown quota never triggers recovery. The account banner
 shows `preferred account recovered`, `failover`, or `session affinity`, plus whether model access
 was verified. Configure compatibility mappings with
-`agentroute capacity profile-model ACCOUNT TIER MODEL`.
+`agentroute account model ACCOUNT TIER MODEL`.
 
 To migrate an old isolated home, copy only its file-backed credentials; its original directory is
 left untouched as a rollback option:
@@ -954,10 +954,10 @@ machine:
 
 ```sh
 export AGENTROUTE_CLASSIFIER_API_KEY="..."
-agentroute classifier-enable --allow-remote \
+agentroute classifier enable --allow-remote \
   --endpoint https://api.openai.com/v1/chat/completions \
   --model gpt-5.6-luna
-agentroute classifier-status
+agentroute classifier status
 ```
 
 The key is never written to AgentRoute configuration or audit storage. It can also be read from an
@@ -966,35 +966,35 @@ against the provider's `/v1/models` catalog after enabling it:
 
 ```sh
 install -m 600 /private/path/classifier.key ~/.agentroute/classifier.key
-agentroute classifier-enable --allow-remote \
+agentroute classifier enable --allow-remote \
   --endpoint https://models.example.com/v1/chat/completions \
   --model classifier-model \
   --api-key-file ~/.agentroute/classifier.key
-agentroute classifier-verify
+agentroute classifier verify
 ```
 
 For a LiteLLM service exposed only on a private or Tailscale IP, HTTP requires a second, narrowly
 scoped acknowledgement. Public HTTP endpoints remain rejected:
 
 ```sh
-agentroute classifier-enable --allow-remote --allow-private-http \
+agentroute classifier enable --allow-remote --allow-private-http \
   --endpoint http://100.64.0.10:4000/v1/chat/completions \
   --model dev-classifier \
   --api-key-file ~/.agentroute/classifier.key \
   --timeout 5 --reasoning-effort low
-agentroute classifier-verify
+agentroute classifier verify
 ```
 
 To keep all classification local, point the same interface at an OpenAI-compatible loopback
 endpoint such as Ollama; loopback HTTP is permitted without remote-egress flags:
 
 ```sh
-agentroute classifier-enable \
+agentroute classifier enable \
   --endpoint http://127.0.0.1:11434/v1/chat/completions \
   --model qwen3:4b
 ```
 
-Use `agentroute classifier-disable` to return to deterministic-only routing.
+Use `agentroute classifier disable` to return to deterministic-only routing.
 
 For an HTTPS classifier that needs a trust bundle independent of the launching
 process, set `routing.classifier.tls_ca_file` to a readable PEM CA bundle in your
@@ -1009,15 +1009,15 @@ Use [TypeSafe's official System One API](https://docs.typesafe.ai/api) with a pr
 (mode `600`) or the `TYPESAFE_API_KEY` environment variable:
 
 ```sh
-agentroute classifier-jev-enable \
+agentroute classifier use jev \
   --endpoint https://api.typesafe.ai/v1/systemone \
   --model jev-latest \
   --api-key-file ~/.agentroute/credentials/typesafe-api-key \
   --allow-remote \
   --timeout 5 \
   --acceptance-threshold 0.55
-agentroute classifier-status
-agentroute classifier-verify
+agentroute classifier status
+agentroute classifier verify
 agentroute doctor
 ```
 
@@ -1028,14 +1028,14 @@ The hosted model is primary, while your existing OpenAI-compatible classifier co
 remains the fallback for low-confidence selections. Timeouts and API failures use deterministic
 heuristics. Manual tags, credential-sensitive prompt handling, and risk floors still apply.
 Audit receipts distinguish `cloud_jev` from the local substitute and record the actual responding
-model, latency, token usage, and tier signals. `classifier-refresh` refreshes its catalog when stale.
+model, latency, token usage, and tier signals. `classifier refresh` refreshes its catalog when stale.
 New prompts load the configuration immediately; no Codex restart is required.
 
 `jev-latest` is TypeSafe's stable alias, currently pointing to `jev-1.13.0`. The alias can move
 with a future release; see [TypeSafe models](https://docs.typesafe.ai/models). The bundled
 Jev 1.13 price is $0.042 per million input tokens, with free output; receipts include its
 classifier overhead.
-`agentroute classifier-llm-enable` switches back to your configured LLM classifier.
+`agentroute classifier use llm` switches back to your configured LLM classifier.
 
 ### Optional local JEV cascade
 
@@ -1043,7 +1043,7 @@ If you run a loopback-compatible [local-JEV](https://github.com/amithgc/local-je
 service, AgentRoute can use its typed System One classification as a fast first pass:
 
 ```sh
-agentroute classifier-jev-enable \
+agentroute classifier use jev \
   --endpoint http://127.0.0.1:8091/v1/systemone \
   --model nli-deberta-large \
   --timeout 3 \
@@ -1053,7 +1053,7 @@ agentroute classifier-jev-enable \
 Manual prompt tags and policy safeguards always take precedence. JEV selections at or above the
 acceptance threshold are used directly; lower-confidence selections fall through to the configured
 LLM classifier (GPT Luna by default), then to deterministic heuristics if either local service is
-unavailable. `agentroute classifier-llm-enable` restores the normal LLM-only classifier.
+unavailable. `agentroute classifier use llm` restores the normal LLM-only classifier.
 
 JEV uses three concrete yes/no checks—clearly safe FAST, requires SMART, and requires exceptional
 MAX—rather than ranking four adjacent abstract labels. The raw signals and the derived tier are
@@ -1288,13 +1288,13 @@ single-instance identity. App updates do not update the routed copy; rebuild it 
 ## Privacy and failure behavior
 
 - Deterministic routing is local. The optional classifier makes inference requests only after
-  `classifier-enable --allow-remote`; loopback endpoints do not require that flag. Non-loopback
+  `classifier enable --allow-remote`; loopback endpoints do not require that flag. Non-loopback
   HTTP is accepted only for literal private/Tailscale IPs with `--allow-private-http`.
 - Remote credentials can come from an environment variable or a mode-600 file. Provider catalog
   verification is cached in configuration; turns do not add a catalog request to the hot path.
   An unverified or stale remote catalog fails back to deterministic routing until
-  `agentroute classifier-verify` refreshes it. The installed Codex launcher runs a no-op-fast
-  `classifier-refresh` at session start and contacts the catalog only when the receipt is missing
+  `agentroute classifier verify` refreshes it. The installed Codex launcher runs a no-op-fast
+  `classifier refresh` at session start and contacts the catalog only when the receipt is missing
   or stale.
 - SQLite stores a SHA-256 prompt hash, not prompt text, by default.
 - Continuation routing reads only a bounded tail of Codex's local transcript; task text is not
@@ -1650,8 +1650,8 @@ and never treats the terminal's `done` badge as packet completion.
 Select the model and configured subscription backend used for ambiguous requests:
 
 ```bash
-agentroute classifier-subscription-enable --backend gpt --model gpt-6-luna --timeout 20
-agentroute classifier-status
+agentroute classifier use subscription --backend gpt --model gpt-6-luna --timeout 20
+agentroute classifier status
 ```
 
 When JEV is primary, this changes its LLM fallback while retaining JEV. Otherwise
@@ -1663,7 +1663,7 @@ The backend must be enabled and explicitly listed in
 operator's actual credential setup. A bridge using API credentials remains
 metered even if its name is listed there. The classifier uses the Codex
 subscription transport with routing isolated from its own classification call.
-Use `classifier-enable` to return to an OpenAI-compatible API or local endpoint.
+Use `classifier enable` to return to an OpenAI-compatible API or local endpoint.
 
 ### Shared maintenance
 
