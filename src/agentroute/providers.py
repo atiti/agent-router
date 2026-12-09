@@ -30,8 +30,8 @@ START_MARKER = "# >>> agentroute model providers >>>"
 END_MARKER = "# <<< agentroute model providers <<<"
 ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 
-# The tiers the local Claude bridge serves. Kept here so `bridge install` and the
-# documented `backend-add` invocation cannot drift apart.
+# The tiers the local Claude bridge serves. Kept here so `claude install` and the
+# documented `backend add` invocation cannot drift apart.
 CLAUDE_BRIDGE_TIERS: dict[str, str] = {
     "fast": "claude-haiku-5-5",
     "normal": "claude-sonnet-5-5",

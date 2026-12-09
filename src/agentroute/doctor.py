@@ -150,7 +150,7 @@ def _bridge_check(config: AppConfig) -> DoctorCheck:
         return DoctorCheck(
             "bridge",
             "fail",
-            "not installed; run `agentroute bridge install`",
+            "not installed; run `agentroute claude install`",
         )
     configured_port = service_port()
     port = configured_port or DEFAULT_BRIDGE_PORT
@@ -162,7 +162,7 @@ def _bridge_check(config: AppConfig) -> DoctorCheck:
     return DoctorCheck(
         "bridge",
         "fail",
-        f"installed but not answering on 127.0.0.1:{port}; run `agentroute bridge install`",
+        f"installed but not answering on 127.0.0.1:{port}; run `agentroute claude install`",
     )
 
 
@@ -616,7 +616,7 @@ def run_doctor_report(
         checks.append(DoctorCheck(
             "classifier", "warn",
             f"subscription {classifier.backend}/{classifier.model}; "
-            "use classifier-verify to validate live inference",
+            "use `agentroute classifier verify` to validate live inference",
         ))
     elif classifier.engine == "jev":
         active = classifier.jev_shadow

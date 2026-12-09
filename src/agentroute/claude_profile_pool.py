@@ -158,7 +158,7 @@ class ClaudeProfilePool:
         if manual_profile is not None and manual_profile not in profiles:
             raise ProfileIdentityChangedError(
                 f"Claude profile {manual_profile} is unavailable; check "
-                "`agentroute bridge profile status`"
+                "`agentroute account list --provider claude`"
             )
         if manual_profile is not None and not profiles[manual_profile].enabled:
             raise ProfileIdentityChangedError(
@@ -262,7 +262,7 @@ class ClaudeProfilePool:
             if current_identity is None:
                 raise CredentialError(
                     f"Claude account identity is unverified for profile {name}; "
-                    f"run `agentroute bridge profile login {name}` before routing"
+                    f"run `agentroute account login {name} --provider claude` before routing"
                 )
             percent = self._recorded_percent(name, current_identity, profile.auth_generation)
             if (
@@ -301,7 +301,8 @@ class ClaudeProfilePool:
                     if current_identity is None:
                         raise CredentialError(
                             f"Claude account identity is unverified for profile {name}; "
-                            f"run `agentroute bridge profile login {name}` before routing"
+                            f"run `agentroute account login {name} --provider claude` "
+                            "before routing"
                         )
             if name in excluded:
                 raise CredentialError("no available Claude subscription profile remains")

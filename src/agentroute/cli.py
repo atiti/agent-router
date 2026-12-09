@@ -8,11 +8,13 @@ import subprocess
 from collections import Counter
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 from pathlib import Path
 
 import typer
 from rich.console import Console
 from rich.table import Table
+from typer.core import TyperGroup
 
 from .analytics import usage_analytics
 from .approvals import approvals_app, gh_get, packet_read
@@ -77,7 +79,11 @@ from .claude_bridge import (
     serve as serve_claude_bridge,
 )
 from .claude_cache_cli import app as claude_cache_app
-from .claude_profile_cli import app as claude_profile_app
+from .claude_profile_cli import add as claude_profile_add
+from .claude_profile_cli import login as claude_profile_login
+from .claude_profile_cli import remove as claude_profile_remove
+from .claude_profile_cli import status as claude_profile_status
+from .claude_profile_cli import use as claude_profile_use
 from .claude_profile_pool import ClaudeProfilePool
 from .claude_profiles import (
     profile_account_identity,
@@ -85,6 +91,8 @@ from .claude_profiles import (
     profile_status,
     profile_usage_path,
 )
+from .cli_catalog import command_catalog
+from .cli_compat import register_alias, register_group_alias
 from .codex_patch import apply_patch, build_codex, install_binary
 from .config import (
     ExecutionBackendConfig,
@@ -136,18 +144,68 @@ from .wait_cli import wait_app, wake
 from .work_cli import sessions_app, work_app
 from .zellij_cli import zellij_app
 
-app = typer.Typer(no_args_is_help=True, help="Local, auditable model routing for coding agents.")
+# Help-screen sections: a flat list of sixty commands is hard to scan.
+HELP_PANELS = {
+    "Get started": ("setup", "init", "update", "version", "doctor", "help"),
+    "Routing": (
+        "models", "test", "why", "history", "label", "observe", "enable", "provider-selection",
+        "classifier", "stats", "analytics", "audit-report", "audit-sample",
+    ),
+    "Providers and accounts": ("account", "claude", "grok", "gemini", "backend", "capacity"),
+    "Sessions and workspace": (
+        "server", "herdr", "zellij", "work", "sessions", "voice", "dashboard", "desktop",
+    ),
+    "Automation": ("wait", "wake", "maintenance", "approvals"),
+    "Diagnostics and storage": ("context", "memory", "storage", "browser", "commands"),
+    "Integration plumbing": (
+        "gh-get", "packet-read", "hook", "hook-json", "install-hook", "codex-patch",
+    ),
+}  # fmt: skip
+
+
+
+
+class SectionedGroup(TyperGroup):
+    """List commands by help section, in the order the sections are declared."""
+
+    def list_commands(self, ctx):
+        position = {
+            name: (section, index)
+            for section, (_, names) in enumerate(HELP_PANELS.items())
+            for index, name in enumerate(names)
+        }
+        return sorted(self.commands, key=lambda name: position.get(name, (len(HELP_PANELS), 0)))
+
+
+app = typer.Typer(
+    cls=SectionedGroup,
+    no_args_is_help=True,
+    help="Local, auditable model routing for coding agents.",
+)
 desktop_app = typer.Typer(no_args_is_help=True, help="Build and manage Codex Desktop locally.")
 capacity_app = typer.Typer(
-    no_args_is_help=True, help="Manage quota, budgets, and ChatGPT accounts."
+    no_args_is_help=True, help="Quota thresholds, spend budgets and fallback order per backend."
 )
 account_app = typer.Typer(
-    no_args_is_help=True, help="Manage ChatGPT accounts without splitting Codex state."
-)
-bridge_app = typer.Typer(
     no_args_is_help=True,
-    help="Serve provider APIs that Codex can consume as a Responses backend.",
+    help="Add, sign in, select and list ChatGPT and Claude accounts in one place.",
 )
+claude_app = typer.Typer(
+    no_args_is_help=True,
+    help="Run and inspect the Claude bridge. Accounts are managed with `agentroute account`.",
+)
+backend_app = typer.Typer(no_args_is_help=True, help="Add, enable and route execution backends.")
+classifier_app = typer.Typer(
+    no_args_is_help=True, help="Choose and inspect the routing classifier."
+)
+classifier_use_app = typer.Typer(
+    no_args_is_help=True, help="Choose which classifier makes the live routing decision."
+)
+classifier_shadow_app = typer.Typer(
+    no_args_is_help=True, help="Compare the local JEV classifier with the live one."
+)
+classifier_app.add_typer(classifier_use_app, name="use")
+classifier_app.add_typer(classifier_shadow_app, name="shadow")
 app.add_typer(desktop_app, name="desktop")
 app.add_typer(capacity_app, name="capacity")
 app.add_typer(browser_app, name="browser")
@@ -156,9 +214,10 @@ app.add_typer(context_app, name="context")
 app.add_typer(memory_app, name="memory")
 app.add_typer(grok_app, name="grok")
 app.add_typer(gemini_app, name="gemini")
-app.add_typer(bridge_app, name="bridge")
-bridge_app.add_typer(claude_profile_app, name="profile")
-bridge_app.add_typer(claude_cache_app, name="cache")
+app.add_typer(claude_app, name="claude")
+app.add_typer(backend_app, name="backend")
+app.add_typer(classifier_app, name="classifier")
+claude_app.add_typer(claude_cache_app, name="cache")
 app.add_typer(server_app, name="server")
 app.add_typer(storage_app, name="storage")
 app.add_typer(work_app, name="work")
@@ -317,7 +376,6 @@ def capacity_fallback_command(
     )
 
 
-@capacity_app.command("profile-add")
 def capacity_profile_add_command(
     name: str,
     codex_home: Path,
@@ -343,7 +401,6 @@ def capacity_profile_add_command(
     )
 
 
-@capacity_app.command("profile-remove")
 def capacity_profile_remove_command(name: str) -> None:
     """Remove a profile reference; its CODEX_HOME and credentials are untouched."""
     config = load_config()
@@ -361,7 +418,6 @@ def capacity_profile_remove_command(name: str) -> None:
     console.print(f"Removed profile {name}; its files were not deleted.")
 
 
-@capacity_app.command("profile-select")
 def capacity_profile_select_command(name: str) -> None:
     """Select the default account for future routed turns."""
     config = load_config()
@@ -376,7 +432,6 @@ def capacity_profile_select_command(name: str) -> None:
     )
 
 
-@capacity_app.command("profile-model")
 def capacity_profile_model_command(
     name: str,
     tier: str,
@@ -414,7 +469,6 @@ def capacity_profile_model_command(
     console.print(f"Set {name} {tier_name.upper()} → {model.strip()}{effort}.")
 
 
-@capacity_app.command("account-add")
 def capacity_account_add_command(
     name: str,
     priority: int = typer.Option(100),
@@ -441,7 +495,6 @@ def capacity_account_add_command(
     )
 
 
-@capacity_app.command("account-migrate")
 def capacity_account_migrate_command(
     name: str,
     source: Path = typer.Argument(..., help="Legacy Codex home containing auth.json."),
@@ -479,7 +532,6 @@ def capacity_account_migrate_command(
     )
 
 
-@capacity_app.command("account-login")
 def capacity_account_login_command(name: str) -> None:
     """Open Codex login against a credential-only account slot."""
     config = load_config()
@@ -501,41 +553,93 @@ def capacity_account_login_command(name: str) -> None:
     )
 
 
+class AccountProvider(str, Enum):
+    gpt = "gpt"
+    claude = "claude"
+
+
+PROVIDER_OPTION = typer.Option(
+    None,
+    "--provider",
+    help="gpt (default) or claude. Names that exist only as Claude accounts need no flag.",
+)
+
+
+def _account_provider(name: str, provider: AccountProvider | None) -> AccountProvider:
+    """GPT unless told otherwise or the name only exists as a Claude account."""
+    if provider is not None:
+        return provider
+    key = name.strip().lower()
+    config = load_config()
+    in_claude = key in config.claude_subscriptions.profiles
+    only_claude = in_claude and key not in config.capacity.profiles
+    if only_claude and key != "default":
+        return AccountProvider.claude
+    return AccountProvider.gpt
+
+
+def _gpt_only(provider: AccountProvider, command: str) -> None:
+    if provider is AccountProvider.claude:
+        raise typer.BadParameter(f"`account {command}` applies to GPT accounts only")
+
+
 @account_app.command("add")
 def account_add_command(
     name: str,
     priority: int = typer.Option(100),
-    select: bool = typer.Option(False, "--select"),
+    select: bool = typer.Option(False, "--select", help="Use for new routed threads."),
+    provider: AccountProvider | None = PROVIDER_OPTION,
+    config_dir: Path | None = typer.Option(
+        None, help="Claude only: use an existing Claude Code credential directory."
+    ),
 ) -> None:
-    """Add a credential-only ChatGPT account slot."""
+    """Add an account. New accounts are GPT unless --provider claude is given."""
+    if (provider or AccountProvider.gpt) is AccountProvider.claude:
+        claude_profile_add(name, config_dir, priority)
+        if select:
+            claude_profile_use(name)
+        return
+    if config_dir is not None:
+        raise typer.BadParameter("--config-dir applies to --provider claude only")
     capacity_account_add_command(name, priority, select)
 
 
 @account_app.command("login")
-def account_login_command(name: str) -> None:
-    """Sign in a named account without creating another Codex home."""
+def account_login_command(name: str, provider: AccountProvider | None = PROVIDER_OPTION) -> None:
+    """Sign an account in without creating another Codex home."""
+    if _account_provider(name, provider) is AccountProvider.claude:
+        claude_profile_login(name)
+        return
     capacity_account_login_command(name)
 
 
 @account_app.command("migrate")
 def account_migrate_command(
     name: str,
-    source: Path = typer.Argument(...),
+    source: Path = typer.Argument(..., help="Legacy Codex home containing auth.json."),
     select: bool = typer.Option(False, "--select"),
+    provider: AccountProvider | None = PROVIDER_OPTION,
 ) -> None:
-    """Migrate only auth.json from an old isolated home."""
+    """Migrate only auth.json from an old isolated Codex home (GPT accounts)."""
+    _gpt_only(provider or AccountProvider.gpt, "migrate")
     capacity_account_migrate_command(name, source, select)
 
 
 @account_app.command("use")
-def account_use_command(name: str) -> None:
+def account_use_command(name: str, provider: AccountProvider | None = PROVIDER_OPTION) -> None:
     """Select the account used for new routed threads."""
+    if _account_provider(name, provider) is AccountProvider.claude:
+        claude_profile_use(name)
+        return
     capacity_profile_select_command(name)
 
 
 @account_app.command("remove")
-def account_remove_command(name: str) -> None:
-    """Remove an account configuration without deleting its credential slot."""
+def account_remove_command(name: str, provider: AccountProvider | None = PROVIDER_OPTION) -> None:
+    """Remove an account configuration without deleting its credentials."""
+    if _account_provider(name, provider) is AccountProvider.claude:
+        claude_profile_remove(name)
+        return
     if name.strip().lower() == "default":
         raise typer.BadParameter(
             "default is the canonical ~/.codex/auth.json account and cannot be removed"
@@ -550,18 +654,97 @@ def account_model_command(
     model: str | None = typer.Argument(None),
     reasoning_effort: str | None = typer.Option(None, "--reasoning-effort"),
     clear: bool = typer.Option(False, "--clear"),
+    provider: AccountProvider | None = PROVIDER_OPTION,
 ) -> None:
-    """Set or clear a model compatibility override for one account."""
+    """Set or clear a model compatibility override for one GPT account."""
+    _gpt_only(provider or AccountProvider.gpt, "model")
     capacity_profile_model_command(name, tier, model, reasoning_effort, clear)
+
+
+def _account_rows(config, *, no_probe: bool, provider: AccountProvider | None) -> list[dict]:
+    """One row per account and limit window, across providers, in a single shape."""
+    rows: list[dict] = []
+    if provider in (None, AccountProvider.gpt):
+        if no_probe:
+            gpt_accounts = [
+                {
+                    "name": name,
+                    "default": name == config.capacity.active_profile,
+                    "status": "not probed",
+                    "detail": "run without --no-probe for live quota",
+                    "used_percent": None,
+                    "resets_at": None,
+                }
+                for name in sorted(config.capacity.profiles)
+            ]
+        else:
+            probe_config = config.model_copy(
+                update={"capacity": config.capacity.model_copy(update={"enabled": True})}
+            )
+            gpt_accounts = [
+                {
+                    "name": item.name,
+                    "default": item.name == config.capacity.active_profile,
+                    "status": (
+                        item.capacity.status if item.authenticated else "signed out"
+                    ),
+                    "detail": item.capacity.detail,
+                    "used_percent": item.capacity.used_percent,
+                    "resets_at": item.capacity.resets_at,
+                }
+                for item in probe_profiles(probe_config)
+            ]
+        rows += [{"provider": "gpt", "limit": "subscription", **item} for item in gpt_accounts]
+    if provider in (None, AccountProvider.claude):
+        for name in config.claude_subscriptions.profiles:
+            account = profile_status(config, name, offline=no_probe)
+            for limit in account["limits"] or [{}]:
+                rows.append(
+                    {
+                        "provider": "claude",
+                        "name": name,
+                        "default": bool(account["active"]),
+                        "status": account["status"],
+                        "detail": account["error"] or "",
+                        "limit": str(limit.get("label") or "—"),
+                        "used_percent": limit.get("percent"),
+                        "resets_at": limit.get("resets_at"),
+                    }
+                )
+    return rows
 
 
 @account_app.command("list")
 def account_list_command(
-    json_output: bool = typer.Option(False, "--json"),
+    json_output: bool = typer.Option(False, "--json", help="Print machine-readable JSON."),
     no_probe: bool = typer.Option(False, help="Skip live quota reads."),
+    provider: AccountProvider | None = typer.Option(
+        None, "--provider", help="Show only gpt or only claude accounts."
+    ),
 ) -> None:
-    """Show accounts and their capacity state."""
-    capacity_status_command(json_output=json_output, no_probe=no_probe)
+    """List every account, its default, status and quota windows."""
+    config = load_config()
+    rows = _account_rows(config, no_probe=no_probe, provider=provider)
+    if json_output:
+        console.print_json(json.dumps({"accounts": rows}, sort_keys=True))
+        return
+    table = Table("Provider", "Account", "Default", "Status", "Limit", "Used", "Resets")
+    for row in rows:
+        used = row["used_percent"]
+        table.add_row(
+            row["provider"],
+            row["name"],
+            "yes" if row["default"] else "",
+            row["status"],
+            row["limit"],
+            f"{used:g}%" if isinstance(used, (int, float)) else "—",
+            local_time_description(row["resets_at"]) or "—",
+        )
+    console.print(table)
+    console.print(
+        "Grok signs in through the Grok CLI (`grok login`); see `agentroute grok status`. "
+        "Backend limits and spend: `agentroute capacity status`."
+    )
 
 
 @capacity_app.command("profile-bootstrap", hidden=True)
@@ -1746,7 +1929,7 @@ def provider_selection_command(
     console.print("Explicit source/model preferences stay pinned; @auto clears the preference.")
 
 
-@app.command("classifier-status")
+@classifier_app.command("status")
 def classifier_status_command() -> None:
     """Show classifier backend, privacy gate, and credential readiness."""
     routing = load_config().routing
@@ -1824,7 +2007,7 @@ def classifier_status_command() -> None:
         )
 
 
-@app.command("classifier-jev-enable")
+@classifier_use_app.command("jev")
 def classifier_jev_enable_command(
     endpoint: str = typer.Option(
         "http://127.0.0.1:8091/v1/systemone", help="Local HTTP or hosted HTTPS System One endpoint."
@@ -1893,7 +2076,7 @@ def classifier_jev_enable_command(
     )
 
 
-@app.command("classifier-llm-enable")
+@classifier_use_app.command("llm")
 def classifier_llm_enable_command() -> None:
     """Restore the configured OpenAI-compatible classifier as the live engine."""
     config = load_config()
@@ -1903,7 +2086,7 @@ def classifier_llm_enable_command() -> None:
     console.print("Restored the configured LLM classifier as the live engine.")
 
 
-@app.command("classifier-jev-shadow-enable")
+@classifier_shadow_app.command("enable")
 def classifier_jev_shadow_enable_command(
     endpoint: str = typer.Option(
         "http://127.0.0.1:8091/v1/systemone", help="Loopback local-jev System 1 endpoint."
@@ -1931,7 +2114,7 @@ def classifier_jev_shadow_enable_command(
     )
 
 
-@app.command("classifier-jev-shadow-disable")
+@classifier_shadow_app.command("disable")
 def classifier_jev_shadow_disable_command() -> None:
     """Stop JEV shadow requests without changing the live classifier."""
     config = load_config()
@@ -1940,7 +2123,7 @@ def classifier_jev_shadow_disable_command() -> None:
     console.print("JEV shadow disabled; existing audit observations were retained.")
 
 
-@app.command("classifier-jev-shadow-report")
+@classifier_shadow_app.command("report")
 def classifier_jev_shadow_report_command(
     limit: int = typer.Option(500, min=1, max=10_000, help="Most recent audit rows to inspect."),
 ) -> None:
@@ -1987,7 +2170,7 @@ def classifier_jev_shadow_report_command(
     )
 
 
-@app.command("classifier-subscription-enable")
+@classifier_use_app.command("subscription")
 def classifier_subscription_enable_command(
     backend: str = typer.Option("gpt", help="Configured subscription backend."),
     model: str = typer.Option("gpt-6-luna", help="Classifier model on that backend."),
@@ -2029,7 +2212,7 @@ def classifier_subscription_enable_command(
     )
 
 
-@app.command("classifier-enable")
+@classifier_app.command("enable")
 def classifier_enable_command(
     endpoint: str = typer.Option(
         "https://api.openai.com/v1/chat/completions", help="OpenAI-compatible endpoint."
@@ -2096,7 +2279,7 @@ def classifier_enable_command(
         console.print(f"Set {api_key_env} before launching Codex; heuristics remain the fallback.")
 
 
-@app.command("classifier-verify")
+@classifier_app.command("verify")
 def classifier_verify_command() -> None:
     """Verify the configured model against the provider catalog and cache the receipt."""
     config = load_config()
@@ -2127,14 +2310,14 @@ def classifier_verify_command() -> None:
     )
 
 
-@app.command("classifier-refresh")
+@classifier_app.command("refresh")
 def classifier_refresh_command() -> None:
     """Refresh a missing or stale remote catalog; otherwise return immediately."""
     config = load_config()
     refresh_classifier_catalog(config)
 
 
-@app.command("classifier-disable")
+@classifier_app.command("disable")
 def classifier_disable_command() -> None:
     """Disable LLM classification and retain deterministic routing."""
     config = load_config()
@@ -2143,7 +2326,7 @@ def classifier_disable_command() -> None:
     console.print("LLM classification disabled; deterministic routing remains active.")
 
 
-@app.command("backend-enable")
+@backend_app.command("enable")
 def backend_enable_command(
     name: str = typer.Argument(..., help="Configured backend name."),
     base_url: str | None = typer.Option(None, help="Responses API base URL."),
@@ -2197,7 +2380,7 @@ def backend_enable_command(
         if missing_credentials:
             console.print(
                 f"Import {backend.api_key_env} before launching Codex with "
-                f"`agentroute backend-credential-import {name} SOURCE_ENV`."
+                f"`agentroute backend import-credential {name} SOURCE_ENV`."
             )
 
 
@@ -2205,7 +2388,7 @@ BACKEND_NAME = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 API_KEY_ENV = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 
 
-@app.command("backend-add")
+@backend_app.command("add")
 def backend_add_command(
     name: str = typer.Argument(..., help="Lowercase backend name used as @NAME."),
     base_url: str = typer.Option(..., help="OpenAI Responses-compatible base URL ending in /v1."),
@@ -2239,7 +2422,9 @@ def backend_add_command(
             "backend name must be lowercase letters, digits, or hyphens and start with a letter"
         )
     if normalized_name in {"gpt", "azure", "deepseek"}:
-        raise typer.BadParameter(f"{normalized_name} is built in; use backend-enable instead")
+        raise typer.BadParameter(
+            f"{normalized_name} is built in; use `agentroute backend enable` instead"
+        )
     if normalized_name in {"fast", "normal", "smart", "max", "yolo", "auto"}:
         raise typer.BadParameter(f"{normalized_name} is reserved for routing directives")
     if not base_url.rstrip().endswith("/v1"):
@@ -2261,7 +2446,8 @@ def backend_add_command(
     config = load_config()
     if normalized_name in config.backends:
         raise typer.BadParameter(
-            f"backend already exists: {normalized_name}; use backend-enable to modify it"
+            f"backend already exists: {normalized_name}; "
+            "use `agentroute backend enable` to modify it"
         )
     tiers = {
         "fast": ModelTarget(model=fast_model or model, reasoning_effort="low"),
@@ -2288,16 +2474,16 @@ def backend_add_command(
     if api_key_env:
         console.print(
             f"Set {api_key_env} or import it with "
-            f"`agentroute backend-credential-import {normalized_name} SOURCE_ENV`."
+            f"`agentroute backend import-credential {normalized_name} SOURCE_ENV`."
         )
     else:
         console.print(
-            f"Use it with `agentroute backend-route fast {normalized_name}` or "
+            f"Use it with `agentroute backend route fast {normalized_name}` or "
             f"`@{normalized_name} PROMPT` inside Codex."
         )
 
 
-@app.command("backend-disable")
+@backend_app.command("disable")
 def backend_disable_command(name: str) -> None:
     """Disable an API backend and remove its generated Codex provider entry."""
     config = load_config()
@@ -2315,7 +2501,7 @@ def backend_disable_command(name: str) -> None:
     console.print(f"Disabled {name}; synced {path}")
 
 
-@app.command("backend-credential-import")
+@backend_app.command("import-credential")
 def backend_credential_import_command(
     name: str = typer.Argument(..., help="Configured API backend name."),
     source_env: str = typer.Argument(..., help="Environment variable to import from."),
@@ -2332,7 +2518,7 @@ def backend_credential_import_command(
     console.print(f"Stored {target_env} for {name} in owner-only file {path}; value not shown.")
 
 
-@app.command("backend-route")
+@backend_app.command("route")
 def backend_route_command(
     tier: str = typer.Argument(
         ..., help="fast, normal, smart, or max (YOLO uses its own subscription-first order)"
@@ -2355,7 +2541,7 @@ def backend_route_command(
     console.print(f"{parsed_tier.upper()} now routes through {backend}.")
 
 
-@app.command("backend-default")
+@backend_app.command("default")
 def backend_default_command(
     backend: str = typer.Argument(..., help="Enabled backend name."),
 ) -> None:
@@ -2376,35 +2562,52 @@ def backend_default_command(
     )
 
 
-@app.command("backend-status")
-def backend_status_command() -> None:
+@backend_app.command("list")
+def backend_status_command(
+    json_output: bool = typer.Option(False, "--json", help="Print machine-readable JSON."),
+) -> None:
     """Show execution-provider mappings without printing credentials."""
     config = load_config()
-    table = Table("Backend", "State", "Codex provider", "Endpoint", "Reviewer", "Models")
+    rows = []
     for name, backend in config.backends.items():
         ready, problems = backend_readiness(config, name)
-        state = "ready" if ready else ", ".join(problems)
-        models = ", ".join(f"{tier}={target.model}" for tier, target in backend.tiers.items())
+        rows.append(
+            {
+                "name": name,
+                "ready": ready,
+                "state": "ready" if ready else ", ".join(problems),
+                "codex_provider": backend.codex_provider,
+                "endpoint": backend.base_url or "ChatGPT subscription",
+                "reviewer": effective_review_model(config, name),
+                "models": {tier: target.model for tier, target in backend.tiers.items()},
+            }
+        )
+    defaults = dict(config.routing.backend_by_tier.items())
+    if json_output:
+        console.print_json(json.dumps({"backends": rows, "defaults": defaults}))
+        return
+    table = Table("Backend", "State", "Codex provider", "Endpoint", "Reviewer", "Models")
+    for row in rows:
+        models = ", ".join(f"{tier}={model}" for tier, model in row["models"].items())
         table.add_row(
-            name,
-            state,
-            backend.codex_provider,
-            backend.base_url or "ChatGPT subscription",
-            effective_review_model(config, name),
+            row["name"],
+            row["state"],
+            row["codex_provider"],
+            row["endpoint"],
+            row["reviewer"],
             models,
         )
     console.print(table)
     console.print(
-        "Defaults: "
-        + ", ".join(f"{tier}={backend}" for tier, backend in config.routing.backend_by_tier.items())
+        "Defaults: " + ", ".join(f"{tier}={backend}" for tier, backend in defaults.items())
     )
     console.print(
-        "Change every tier with `agentroute backend-default BACKEND`; "
+        "Change every tier with `agentroute backend default BACKEND`; "
         "provider prefixes such as `@azure` belong inside a Codex prompt, not the shell."
     )
 
 
-@app.command("backend-sync")
+@backend_app.command("sync")
 def backend_sync_command() -> None:
     """Synchronize enabled non-secret providers into Codex configuration."""
     path, backup = sync_codex_providers(load_config())
@@ -2630,7 +2833,7 @@ def _claude_bridge_credential(credential: str, backend: str, profile: str | None
     return source
 
 
-@bridge_app.command("serve")
+@claude_app.command("serve")
 def bridge_serve_command(
     host: str = typer.Option("127.0.0.1", help="Loopback interface to bind."),
     port: int = typer.Option(CLAUDE_BRIDGE_DEFAULT_PORT, help="Port to bind."),
@@ -2651,7 +2854,7 @@ def bridge_serve_command(
     serve_claude_bridge(source, host=host, port=port, models=models)
 
 
-@bridge_app.command("install")
+@claude_app.command("install")
 def bridge_install_command(
     port: int = typer.Option(
         CLAUDE_BRIDGE_DEFAULT_PORT, help="Loopback port the bridge should listen on."
@@ -2704,10 +2907,10 @@ def bridge_install_command(
             "Anthropic does not cover subscription credentials for third-party clients; "
             "re-run with --credential api-key to use a supported Anthropic API key instead."
         )
-    console.print("  Next: `agentroute bridge check`, then prefix a prompt with @claude.")
+    console.print("  Next: `agentroute claude check`, then prefix a prompt with @claude.")
 
 
-@bridge_app.command("uninstall")
+@claude_app.command("uninstall")
 def bridge_uninstall_command() -> None:
     """Stop the Claude bridge service and remove its definition."""
     path, existed = uninstall_bridge_service()
@@ -2717,7 +2920,7 @@ def bridge_uninstall_command() -> None:
         console.print(f"No service definition at {path}; stopped anything that was loaded.")
 
 
-@bridge_app.command("status")
+@claude_app.command("status")
 def bridge_status_command() -> None:
     """Report whether the bridge service is installed, loaded, and answering."""
     path = bridge_service_unit_path()
@@ -2734,12 +2937,14 @@ def bridge_status_command() -> None:
         raise typer.Exit(code=1)
 
 
-@bridge_app.command("check")
+@claude_app.command("check")
 def bridge_check_command(
     model: str = typer.Option(None, help="Model to test; defaults to the backend FAST tier."),
     backend: str = typer.Option("claude"),
     credential: str = typer.Option("auto"),
-    profile: str | None = typer.Option(None, help="Claude subscription profile to check."),
+    profile: str | None = typer.Option(
+        None, "--account", "--profile", help="Claude account to check."
+    ),
 ) -> None:
     """Verify the credential and run one live Claude round trip."""
     config = load_config()
@@ -2781,7 +2986,7 @@ def bridge_check_command(
         raise typer.Exit(code=1)
 
 
-@bridge_app.command("usage")
+@claude_app.command("usage")
 def bridge_usage_command(
     credential: str = typer.Option(
         "auto",
@@ -2790,7 +2995,9 @@ def bridge_usage_command(
     offline: bool = typer.Option(
         False, "--offline", help="Only report what the bridge has already recorded."
     ),
-    profile: str | None = typer.Option(None, help="Claude subscription profile to report."),
+    profile: str | None = typer.Option(
+        None, "--account", "--profile", help="Claude account to report."
+    ),
 ) -> None:
     """Show Claude subscription usage: 5h session, weekly, and any scoped weekly caps."""
     config = load_config()
@@ -2857,8 +3064,10 @@ def bridge_usage_command(
     console.print(table)
 
 
-@bridge_app.command("refresh")
-def bridge_refresh_command(profile: str | None = None) -> None:
+@claude_app.command("refresh")
+def bridge_refresh_command(
+    profile: str | None = typer.Option(None, "--account", "--profile", help="Claude account."),
+) -> None:
     """Renew the Claude Code subscription token now and persist it to Keychain."""
     source = _claude_bridge_credential("claude-code", "claude", profile)
     if not isinstance(source, ClaudeCodeCredential):
@@ -2870,6 +3079,130 @@ def bridge_refresh_command(profile: str | None = None) -> None:
         raise typer.Exit(code=1) from exc
     console.print("[green]refreshed[/green] the Claude Code credential and saved it to Keychain")
 
+
+
+def _register_legacy_aliases() -> None:
+    """Keep every pre-grouping command name working; see ``cli_compat``."""
+    for old_name, function, new in (
+        ("account-add", capacity_account_add_command, "account add"),
+        ("account-login", capacity_account_login_command, "account login"),
+        ("account-migrate", capacity_account_migrate_command, "account migrate"),
+        ("profile-select", capacity_profile_select_command, "account use"),
+        ("profile-remove", capacity_profile_remove_command, "account remove"),
+        ("profile-model", capacity_profile_model_command, "account model"),
+        ("profile-add", capacity_profile_add_command, "account migrate"),
+    ):
+        register_alias(capacity_app, old_name, function, old=f"capacity {old_name}", new=new)
+    for old_name, function, new in (
+        ("backend-status", backend_status_command, "backend list"),
+        ("backend-add", backend_add_command, "backend add"),
+        ("backend-enable", backend_enable_command, "backend enable"),
+        ("backend-disable", backend_disable_command, "backend disable"),
+        ("backend-route", backend_route_command, "backend route"),
+        ("backend-default", backend_default_command, "backend default"),
+        ("backend-sync", backend_sync_command, "backend sync"),
+        (
+            "backend-credential-import",
+            backend_credential_import_command,
+            "backend import-credential",
+        ),
+        ("classifier-status", classifier_status_command, "classifier status"),
+        ("classifier-enable", classifier_enable_command, "classifier enable"),
+        ("classifier-disable", classifier_disable_command, "classifier disable"),
+        ("classifier-verify", classifier_verify_command, "classifier verify"),
+        ("classifier-refresh", classifier_refresh_command, "classifier refresh"),
+        ("classifier-llm-enable", classifier_llm_enable_command, "classifier use llm"),
+        ("classifier-jev-enable", classifier_jev_enable_command, "classifier use jev"),
+        (
+            "classifier-subscription-enable",
+            classifier_subscription_enable_command,
+            "classifier use subscription",
+        ),
+        (
+            "classifier-jev-shadow-enable",
+            classifier_jev_shadow_enable_command,
+            "classifier shadow enable",
+        ),
+        (
+            "classifier-jev-shadow-disable",
+            classifier_jev_shadow_disable_command,
+            "classifier shadow disable",
+        ),
+        (
+            "classifier-jev-shadow-report",
+            classifier_jev_shadow_report_command,
+            "classifier shadow report",
+        ),
+    ):
+        register_alias(app, old_name, function, old=old_name, new=new)
+    register_alias(
+        backend_app, "status", backend_status_command, old="backend status", new="backend list"
+    )
+
+    # `bridge` was the Claude bridge; its account commands now live under `account`.
+    bridge_app = typer.Typer(no_args_is_help=True, help="Renamed to `agentroute claude`.")
+    for name, function in (
+        ("serve", bridge_serve_command),
+        ("install", bridge_install_command),
+        ("uninstall", bridge_uninstall_command),
+        ("status", bridge_status_command),
+        ("check", bridge_check_command),
+        ("usage", bridge_usage_command),
+        ("refresh", bridge_refresh_command),
+    ):
+        register_alias(bridge_app, name, function, old=f"bridge {name}", new=f"claude {name}")
+    bridge_profile_app = typer.Typer(no_args_is_help=True, help="Moved to `agentroute account`.")
+    for name, function, new in (
+        ("add", claude_profile_add, "account add NAME --provider claude"),
+        ("login", claude_profile_login, "account login NAME --provider claude"),
+        ("use", claude_profile_use, "account use NAME --provider claude"),
+        ("remove", claude_profile_remove, "account remove NAME --provider claude"),
+        ("status", claude_profile_status, "account list --provider claude"),
+    ):
+        register_alias(
+            bridge_profile_app, name, function, old=f"bridge profile {name}", new=new
+        )
+    bridge_app.add_typer(bridge_profile_app, name="profile")
+    register_group_alias(
+        bridge_app, claude_cache_app, "cache", old="bridge cache", new="claude cache"
+    )
+    app.add_typer(bridge_app, name="bridge", hidden=True)
+
+
+
+@app.command("commands")
+def commands_command(
+    json_output: bool = typer.Option(False, "--json", help="Print machine-readable JSON."),
+    include_hidden: bool = typer.Option(
+        False, "--all", help="Include hidden commands and deprecated old names."
+    ),
+) -> None:
+    """List every command with its arguments and options. Use --json from scripts and agents."""
+    from typer.main import get_command
+
+    entries = command_catalog(get_command(app), include_hidden=include_hidden)
+    if json_output:
+        console.print_json(json.dumps({"commands": entries}))
+        return
+    table = Table("Command", "Description", "Replaced by" if include_hidden else None)
+    for entry in entries:
+        columns = [f"agentroute {entry['command']}", entry["help"]]
+        if include_hidden:
+            columns.append(entry["deprecated_for"] or "")
+        table.add_row(*columns)
+    console.print(table)
+
+
+def _assign_help_panels() -> None:
+    panel_of = {name: panel for panel, names in HELP_PANELS.items() for name in names}
+    for command in app.registered_commands:
+        command.rich_help_panel = panel_of.get(command.name or command.callback.__name__)
+    for group in app.registered_groups:
+        group.rich_help_panel = panel_of.get(group.name)
+
+
+_register_legacy_aliases()
+_assign_help_panels()
 
 if __name__ == "__main__":
     app()

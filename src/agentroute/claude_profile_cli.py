@@ -45,7 +45,9 @@ def add(name: str, config_dir: Path | None = None, priority: int = 100) -> None:
         config_dir=str(directory), priority=priority, auth_generation=uuid.uuid4().hex
     )
     save_config(config)
-    console.print(f"Registered {name}. Sign in with `agentroute bridge profile login {name}`.")
+    console.print(
+        f"Registered {name}. Sign in with `agentroute account login {name} --provider claude`."
+    )
 
 
 @app.command("login")
@@ -79,7 +81,9 @@ def login(name: str) -> None:
         console.print(f"Signed in {name}; live quota read unavailable: {usage['error']}")
     else:
         console.print(f"Signed in {name} and read its current subscription quota.")
-    console.print(f"Use `agentroute bridge profile use {name}` as the default for new threads.")
+    console.print(
+        f"Use `agentroute account use {name} --provider claude` as the default for new threads."
+    )
 
 
 @app.command("use")
