@@ -187,7 +187,7 @@ def test_backend_add_creates_credentialless_ollama_backend(tmp_path, monkeypatch
     assert backend.tool_compatibility == "functions_and_apply_patch"
     rendered = codex_config.read_text(encoding="utf-8")
     assert "[model_providers.agentroute-ollama]" in rendered
-    assert "Use it with `agentroute backend-route fast ollama`" in result.output
+    assert "Use it with `agentroute backend route fast ollama`" in result.output
 
 
 def test_backend_add_supports_custom_tiers_and_api_key(tmp_path, monkeypatch):
@@ -218,7 +218,7 @@ def test_backend_add_supports_custom_tiers_and_api_key(tmp_path, monkeypatch):
     assert backend.tiers["smart"].model == "reasoning-model"
     assert backend.api_key_env == "PRIVATE_GATEWAY_KEY"
     assert backend.tool_compatibility == "full"
-    assert "backend-credential-import" in result.output
+    assert "backend import-credential" in result.output
     assert "private-gateway SOURCE_ENV" in result.output
 
 

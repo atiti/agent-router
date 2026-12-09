@@ -124,7 +124,7 @@ part of this change.
    binding pins, receipts) and `hook.py` (recorded continuation, account targets).
 3. **User surfaces** — README, `agentroute help`, route banner (`YOLO OPT-IN (source)`,
    `YOLO NOT RUN`, `YOLO CLAMPED TO MAX`), stop message, `agentroute doctor` (`yolo`
-   check), CLI validation (`backend-route` rejects `yolo`; `backend-add` reserves it).
+   check), CLI validation (`backend route` rejects `yolo`; `backend add` reserves it).
 
 ## Acceptance
 

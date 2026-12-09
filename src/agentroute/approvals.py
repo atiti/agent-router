@@ -34,7 +34,8 @@ GH_READ = [
 ]  # fmt: skip
 AGENTROUTE_READ = [
     ["history"], ["why"], ["version"], ["analytics"], ["audit-report"], ["stats"], ["models"],
-    ["classifier-status"], ["gh-get"], ["packet-read"], ["approvals", "status"],
+    ["classifier-status"], ["classifier", "status"], ["commands"], ["gh-get"], ["packet-read"],
+    ["approvals", "status"],
     ["approvals", "explain"],
     ["wait", "pr"], ["wait", "run"], ["wait", "file"], ["wait", "timer"], ["wait", "event"],
     ["wait", "list"], ["wait", "show"], ["wait", "cancel"], ["wait", "packet"],

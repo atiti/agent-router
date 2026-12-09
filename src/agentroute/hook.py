@@ -172,7 +172,7 @@ def _claude_route_usage(profile_name: str | None = None) -> str:
     snapshot = state.get("snapshot")
     windows = snapshot.get("windows") if isinstance(snapshot, dict) else None
     if not isinstance(windows, dict):
-        return " · Claude limits unavailable; run agentroute bridge usage"
+        return " · Claude limits unavailable; run agentroute claude usage"
     parts = []
     for key, label in (("five_hour", "5h"), ("seven_day", "weekly")):
         window = windows.get(key)
@@ -190,7 +190,7 @@ def _claude_route_usage(profile_name: str | None = None) -> str:
             detail += f", resets {reset_local}"
         parts.append(detail)
     if not parts:
-        return " · Claude limits unavailable; run agentroute bridge usage"
+        return " · Claude limits unavailable; run agentroute claude usage"
     recorded_at = local_time_description(state.get("updated_at"))
     recorded = f" · recorded {recorded_at}" if recorded_at else ""
     return f" · Claude limits {'; '.join(parts)}{recorded}"
@@ -618,7 +618,7 @@ def codex_user_prompt_submit(
             if configured_profile is None or not configured_profile.enabled:
                 error = (
                     f"Claude profile {claude_profile!r} is unknown or disabled; "
-                    "check `agentroute bridge profile status`."
+                    "check `agentroute account list --provider claude`."
                 )
             elif claude_backend is None or not claude_backend.enabled:
                 error = "The Claude backend is not enabled in AgentRoute configuration."

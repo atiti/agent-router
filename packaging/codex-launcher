@@ -10,6 +10,6 @@ if [ -f "$AGENTROUTE_HOME_DIR/build-id" ]; then
     AGENTROUTE_RUNTIME_BUILD_ID=$(sed -n '1p' "$AGENTROUTE_HOME_DIR/build-id")
     export AGENTROUTE_RUNTIME_BUILD_ID
 fi
-"$AGENTROUTE_HOME_DIR/bin/agentroute" classifier-refresh >/dev/null 2>&1 || true
+"$AGENTROUTE_HOME_DIR/bin/agentroute" classifier refresh >/dev/null 2>&1 || true
 exec "$AGENTROUTE_HOME_DIR/bin/agentroute" launch-codex \
     --binary "$AGENTROUTE_HOME_DIR/bin/codex-bin" -- "$@"

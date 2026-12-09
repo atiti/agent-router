@@ -22,7 +22,7 @@ agentroute approvals uninstall
 | GitHub reads | `gh pr view/checks/list/diff/status`, `gh run view/list`, `gh issue view/list/status`, `gh repo view`, `gh release view/list`, `gh workflow view/list`, `gh search`, `gh auth status` |
 | Work packets | `agentroute packet-read --namespace NAMESPACE startup/status/next/execution/brief/audit/claims` uses the canonical tracker and cannot mutate it |
 | GitHub REST reads | `agentroute gh-get PATH [--jq EXPR] [--paginate]`, which always sends `GET` |
-| AgentRoute reads | `history`, `why`, `version`, `analytics`, `audit-report`, `stats`, `models`, `classifier-status`, `approvals status/explain`, `herdr list` |
+| AgentRoute reads | `history`, `why`, `version`, `analytics`, `audit-report`, `stats`, `models`, `classifier status`, `approvals status/explain`, `herdr list` |
 | Waits | `agentroute wait pr/run/file/timer/event/list/show/cancel` |
 | Team ledger | `agentroute herdr team status/messages/inbox/inbox-ack/ack/send`, also through the venv Python |
 | Output filters | `head`, `tail`, `wc`, `cut`, `jq`, `grep` |

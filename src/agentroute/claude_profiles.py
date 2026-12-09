@@ -138,7 +138,7 @@ class ProfileCredential(ClaudeCodeCredential):
         except (OSError, ValueError) as exc:
             raise CredentialError(
                 f"Claude profile {self.profile_name} is not signed in; "
-                f"run `agentroute bridge profile login {self.profile_name}`"
+                f"run `agentroute account login {self.profile_name} --provider claude`"
             ) from exc
         self._file_store = True
         return payload
@@ -187,7 +187,7 @@ def profile_status(config: AppConfig, name: str, *, offline: bool = False) -> di
         status = "unverified"
         error = (
             "Claude account identity is missing; sign in with "
-            f"`agentroute bridge profile login {name}` before routing."
+            f"`agentroute account login {name} --provider claude` before routing."
         )
     elif not offline:
         try:

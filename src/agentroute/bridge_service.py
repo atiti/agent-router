@@ -74,7 +74,7 @@ def _launch_agent_payload(port: int, credential: str, host: str) -> dict:
         "Label": SERVICE_LABEL,
         "ProgramArguments": [
             str(_agentroute_executable()),
-            "bridge",
+            "claude",
             "serve",
             "--credential",
             credential,
@@ -99,7 +99,7 @@ def _systemd_unit_text(port: int, credential: str, host: str) -> str:
         "\n"
         "[Service]\n"
         "Type=simple\n"
-        f"ExecStart={_agentroute_executable()} bridge serve "
+        f"ExecStart={_agentroute_executable()} claude serve "
         f"--credential {credential} --host {host} --port {port}\n"
         "Restart=always\n"
         "RestartSec=3\n"

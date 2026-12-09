@@ -10,8 +10,8 @@ This guide is the whole setup path. Everything below is local to your machine.
 ## Quick start
 
 ```sh
-agentroute bridge install     # register the backend, install the service, wait until healthy
-agentroute bridge check       # one live round trip through the credential
+agentroute claude install     # register the backend, install the service, wait until healthy
+agentroute claude check       # one live round trip through the credential
 codex
 ```
 
@@ -21,7 +21,7 @@ Then prefix a prompt with `@claude`:
 @claude explain how the retry logic in this file works
 ```
 
-`agentroute bridge install` does four things: registers a `claude` backend with the standard
+`agentroute claude install` does four things: registers a `claude` backend with the standard
 tiers, writes it into Codex's provider block, installs a per-user background service, and waits
 until the bridge answers on loopback. It is safe to re-run, and an existing `claude` backend
 keeps its own tier choices.
@@ -33,11 +33,11 @@ the growing conversation, with explicit breakpoints after tools and system instr
 those prefixes when later messages change. It keeps the conversation content and order intact.
 
 ```sh
-agentroute bridge cache status                 # cache reuse by profile and model
-agentroute bridge cache status --days 7 --json  # numeric counters and prefix sizes
-agentroute bridge cache configure auto --ttl 1h
-agentroute bridge cache configure off
-agentroute bridge cache configure auto --ttl 5m
+agentroute claude cache status                 # cache reuse by profile and model
+agentroute claude cache status --days 7 --json  # numeric counters and prefix sizes
+agentroute claude cache configure auto --ttl 1h
+agentroute claude cache configure off
+agentroute claude cache configure auto --ttl 5m
 ```
 
 Settings apply to the next request without restarting the bridge. `GET /healthz` includes the running
@@ -75,11 +75,11 @@ Console API key is the path those terms cover, and it is what to use for a suppo
 
 ```sh
 export ANTHROPIC_API_KEY=sk-ant-...
-agentroute bridge install --credential api-key
+agentroute claude install --credential api-key
 ```
 
 To store the key once instead of exporting it in every shell, use
-`agentroute backend-credential-import claude ANTHROPIC_API_KEY`.
+`agentroute backend import-credential claude ANTHROPIC_API_KEY`.
 
 ## Web search
 
@@ -93,9 +93,9 @@ so a follow-up can reuse the sources.
 ## Checking that it works
 
 ```sh
-agentroute bridge status      # installed, loaded by the supervisor, and answering?
-agentroute bridge check       # one live Claude round trip
-agentroute bridge usage       # current subscription limits, if you use a subscription
+agentroute claude status      # installed, loaded by the supervisor, and answering?
+agentroute claude check       # one live Claude round trip
+agentroute claude usage       # current subscription limits, if you use a subscription
 agentroute doctor             # includes a `bridge` row
 ```
 
@@ -106,7 +106,7 @@ collect a permanent warning.
 
 ## Subscription usage limits
 
-`agentroute bridge usage` prints the live 5-hour session, the weekly limit across all models, and
+`agentroute claude usage` prints the live 5-hour session, the weekly limit across all models, and
 any model-scoped weekly cap, read from Anthropic's OAuth usage endpoint:
 
 ```
@@ -126,19 +126,19 @@ renders them as 5h and Weekly rows while a Claude turn is active.
 The `◆ MODEL ROUTE` notice also shows the recorded 5h and weekly percentages for a bridge
 installed with `--credential claude-code`, including when the sample was recorded. It replaces
 the API-equivalent dollar estimate on that route. It does not fetch the account endpoint during
-every prompt; run `agentroute bridge usage` when you need the current account value. An API-key
+every prompt; run `agentroute claude usage` when you need the current account value. An API-key
 bridge keeps its ordinary budget notice.
 
 The bridge renews an expired subscription token through Claude Code's own refresh flow. If the
 endpoint refuses, the error names the case: a dead refresh token asks you to run `claude` and
 `/login`, a Cloudflare block names the cause, and a throttle says to retry.
-`agentroute bridge refresh` forces a renewal on demand.
+`agentroute claude refresh` forces a renewal on demand.
 
 The Claude backend's FAST tier uses Haiku 5.5. To route AgentRoute's default FAST tier through
 Claude, install the bridge and run:
 
 ```sh
-agentroute backend-route fast claude
+agentroute backend route fast claude
 ```
 
 ### Multiple Claude subscriptions
@@ -147,10 +147,10 @@ Each profile has its own Claude Code configuration and quota history. Register a
 sign in through Claude Code's subscription login, then inspect or select it:
 
 ```sh
-agentroute bridge profile add second
-agentroute bridge profile login second
-agentroute bridge profile status
-agentroute bridge profile use second
+agentroute account add second --provider claude
+agentroute account login second --provider claude
+agentroute account list --provider claude
+agentroute account use second --provider claude
 ```
 
 The default account continues using Claude Code's usual `~/.claude` settings and Keychain item.
@@ -168,9 +168,9 @@ full, it preserves recorded routes and rejects unrecorded thread assignments ins
 changing an old thread's account. Reasoning items from earlier AgentRoute versions continue on the
 matching profile; if a profile named `claude-code` makes a legacy scope ambiguous, start a new
 conversation.
-An identity change requires a new conversation and `agentroute bridge profile login <name>`.
+An identity change requires a new conversation and `agentroute account login <name>`. --provider claude
 
-Conversations use automatic account selection by default. After `agentroute bridge profile status`
+Conversations use automatic account selection by default. After `agentroute account list --provider claude`
 records current readings, AgentRoute routes requests away from a profile with a fresh 100% quota
 to a signed-in profile with available or unreported quota, including existing threads. A live quota
 rejection before generation also retries available profiles once each in the same request, even
@@ -195,17 +195,17 @@ when needed, and switching accounts does not require the exhausted account to su
 The new account is saved only after it accepts a request. This explicit choice skips automatic quota
 selection: if that account is exhausted, the request reports the limit instead of silently using
 another account for that request. Later prompts without a selector permit automatic fallback.
-Profile names are the lowercase names shown by `agentroute bridge profile status`.
+Profile names are the lowercase names shown by `agentroute account list --provider claude`.
 
 Token and context limits return a partial answer with a notice in response metadata.
 
 ## Managing the service
 
 ```sh
-agentroute bridge install            # idempotent; re-run after changing the port
-agentroute bridge install --port 8091
-agentroute bridge status
-agentroute bridge uninstall
+agentroute claude install            # idempotent; re-run after changing the port
+agentroute claude install --port 8091
+agentroute claude status
+agentroute claude uninstall
 ```
 
 The service is a LaunchAgent at `~/Library/LaunchAgents/com.agentroute.claude-bridge.plist` on
@@ -215,7 +215,7 @@ Linux. It restarts automatically and logs to `~/.agentroute/bridge.log`.
 To debug, run the same bridge in the foreground instead:
 
 ```sh
-agentroute bridge serve --port 8090
+agentroute claude serve --port 8090
 ```
 
 ## Routing Claude for some or all turns
@@ -224,9 +224,9 @@ Installing the bridge registers Claude but does not change your defaults. Choose
 
 ```sh
 @claude ...                            # one turn
-agentroute backend-route normal claude # one tier
-agentroute backend-default claude      # every tier, for example when a plan is exhausted
-agentroute backend-route normal gpt    # back to the subscription
+agentroute backend route normal claude # one tier
+agentroute backend default claude      # every tier, for example when a plan is exhausted
+agentroute backend route normal gpt    # back to the subscription
 ```
 
 Tier overrides compose, so `@claude @smart ...` runs that turn on `claude-sonnet-5-5` at high effort, and the next
@@ -286,7 +286,7 @@ New installs use these tiers. Existing custom mappings survive a plain reinstall
 these defaults on both the `claude` and `fable` backends and restart the bridge:
 
 ```sh
-agentroute bridge install --update-models
+agentroute claude install --update-models
 ```
 
 Fable is also registered as a separate `@fable` backend that pins every tier to Fable 5.2, so a
@@ -376,14 +376,14 @@ no such block.
 
 | Symptom | Cause and fix |
 |---|---|
-| `agentroute doctor` fails `bridge` | run `agentroute bridge install`; read `~/.agentroute/bridge.log` |
-| `bridge check` reports an auth error | run `claude` once, then `agentroute bridge refresh` |
-| Codex says "Unknown model claude-..." | the backend is missing `model_catalog_url`; re-run `agentroute bridge install` |
-| Turns fail with a connection error | the service is not running: `agentroute bridge status` |
-| Port already in use | `agentroute bridge install --port <free port>` and re-run `backend-route` if needed |
-| Image error mentions the 2000 px maximum for many-image requests | the bridge automatically resizes the outbound images; install the latest bridge version and restart it with `agentroute bridge install`, then retry the turn |
-| Anthropic says a `tool_use` lacks a `tool_result` immediately after | upgrade AgentRoute to 0.5.59 or later and restart the bridge with `agentroute bridge install`; the bridge repairs interrupted calls and moves results before text in replayed history |
-| Anthropic returns 429 | the bridge reports the Claude limit and reset when Anthropic supplies them; check `agentroute bridge usage` for the current window |
+| `agentroute doctor` fails `bridge` | run `agentroute claude install`; read `~/.agentroute/bridge.log` |
+| `agentroute claude check` reports an auth error | run `claude` once, then `agentroute claude refresh` |
+| Codex says "Unknown model claude-..." | the backend is missing `model_catalog_url`; re-run `agentroute claude install` |
+| Turns fail with a connection error | the service is not running: `agentroute claude status` |
+| Port already in use | `agentroute claude install --port <free port>` and re-run `backend route` if needed |
+| Image error mentions the 2000 px maximum for many-image requests | the bridge automatically resizes the outbound images; install the latest bridge version and restart it with `agentroute claude install`, then retry the turn |
+| Anthropic says a `tool_use` lacks a `tool_result` immediately after | upgrade AgentRoute to 0.5.59 or later and restart the bridge with `agentroute claude install`; the bridge repairs interrupted calls and moves results before text in replayed history |
+| Anthropic returns 429 | the bridge reports the Claude limit and reset when Anthropic supplies them; check `agentroute claude usage` for the current window |
 | Anthropic returns 403 | check the Claude Code login with `claude`; subscription credentials are outside Anthropic's terms for third-party clients |
 
 ## Tool identity across provider switches

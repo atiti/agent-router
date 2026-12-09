@@ -41,7 +41,7 @@ def test_launch_agent_unit_has_the_expected_arguments(tmp_path, monkeypatch):
     assert payload["RunAtLoad"] is True
     assert payload["KeepAlive"] is True
     arguments = payload["ProgramArguments"]
-    assert arguments[1:3] == ["bridge", "serve"]
+    assert arguments[1:3] == ["claude", "serve"]
     assert "--credential" in arguments and "claude-code" in arguments
     assert arguments[arguments.index("--port") + 1] == "8090"
     assert payload["StandardErrorPath"].endswith("bridge.log")

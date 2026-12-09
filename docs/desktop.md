@@ -91,7 +91,7 @@ whether the route was actually applied. A successful Stop hook alone does not pr
 ## Claude and usage profiling
 
 For Claude subscription setup, see the complete [Claude bridge guide](claude-bridge.md).
-Use `agentroute bridge install`, then `agentroute bridge check`, and start a turn with `@claude`.
+Use `agentroute claude install`, then `agentroute claude check`, and start a turn with `@claude`.
 
 The optional profiler is disabled by default. Enable with `agentroute context profile on`,
 then restart the routed app to activate native request capture. Inspect

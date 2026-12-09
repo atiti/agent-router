@@ -269,7 +269,7 @@ def test_installer_enables_code_mode_and_signs_macos_binary():
     packaged_launcher = (
         Path(__file__).parents[1] / "packaging" / "codex-launcher"
     ).read_text()
-    assert "classifier-refresh" in packaged_launcher
+    assert "classifier refresh" in packaged_launcher
     assert 'cp "$AGENTROUTE_PROJECT_ROOT/packaging/codex-launcher"' in installer
     assert "codesign --force --deep --sign -" in installer
     assert "codesign --verify --deep --strict" in installer
