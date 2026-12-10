@@ -823,6 +823,46 @@ def _repair_trailing_assistant(messages: list[dict[str, Any]]) -> dict[str, Any]
     return {"role": "user", "content": [{"type": "text", "text": "Continue."}]}
 
 
+def _drop_unpaired_search_blocks(messages: list[dict[str, Any]]) -> None:
+    """Remove hosted web search blocks whose partner was not restored.
+
+    A search call and its result are replayed as separate items, and each is only restored
+    when its prefix still matches. After compaction or a provider switch one half can be
+    lost, and Anthropic rejects a lone ``server_tool_use`` or result with a 400.
+    """
+    for message in messages:
+        if message["role"] != "assistant":
+            continue
+        content = message["content"]
+        uses = {
+            str(b.get("id"))
+            for b in content
+            if b.get("type") == "server_tool_use" and b.get("name") == "web_search"
+        }
+        results = {
+            str(b.get("tool_use_id")) for b in content if b.get("type") == "web_search_tool_result"
+        }
+        paired = uses & results
+        kept = [
+            b
+            for b in content
+            if not (
+                (
+                    b.get("type") == "server_tool_use"
+                    and b.get("name") == "web_search"
+                    and str(b.get("id")) not in paired
+                )
+                or (
+                    b.get("type") == "web_search_tool_result"
+                    and str(b.get("tool_use_id")) not in paired
+                )
+            )
+        ]
+        if len(kept) != len(content):
+            log(f"dropped {len(content) - len(kept)} unpaired web search block(s) from history")
+            message["content"] = kept or [{"type": "text", "text": "(earlier search omitted)"}]
+
+
 def _normalize_tool_turns(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Make replayed Codex tool calls a valid Anthropic assistant/user pair.
 
@@ -847,6 +887,8 @@ def _normalize_tool_turns(messages: list[dict[str, Any]]) -> list[dict[str, Any]
             grouped[-1]["content"].extend(message["content"])
         else:
             grouped.append({"role": message["role"], "content": list(message["content"])})
+
+    _drop_unpaired_search_blocks(grouped)
 
     for index, message in enumerate(grouped):
         if message["role"] != "user":
