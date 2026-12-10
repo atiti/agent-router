@@ -534,6 +534,63 @@ def translate_request(body):
     # Preserve explicit client limits, including lower limits.
     body.setdefault("max_output_tokens", 16384)
 
+    # These are Codex history envelopes, not part of Grok's Responses schema.
+    # Keep their content in place without promoting historical declarations into
+    # the current callable tool set. Opaque state must still be handled by Codex.
+    history = body.get("input", [])
+    if isinstance(history, list):
+        translated_history = []
+        for item in history:
+            kind = item.get("type") if isinstance(item, dict) else None
+            if kind == "configuration_update":
+                reasoning = item.get("reasoning")
+                if (
+                    set(item) != {"type", "reasoning"}
+                    or not isinstance(reasoning, dict)
+                    or set(reasoning) != {"effort"}
+                    or not isinstance(reasoning.get("effort"), str)
+                    or not reasoning["effort"]
+                ):
+                    raise ValueError("Invalid reasoning configuration update")
+                # Codex pins request-level effort for caching and records later
+                # changes in history. Grok needs the latest effective effort.
+                body["reasoning"] = {
+                    **(body.get("reasoning") or {}),
+                    "effort": reasoning["effort"],
+                }
+                continue
+            if kind in {"agent_message", "additional_tools"}:
+                if item.get("encrypted_content"):
+                    raise ValueError("Opaque history envelope cannot be translated")
+                if kind == "agent_message":
+                    content = item.get("content")
+                    if (
+                        not isinstance(content, list)
+                        or not all(
+                            isinstance(part, dict)
+                            and part.get("type") == "input_text"
+                            and isinstance(part.get("text"), str)
+                            for part in content
+                        )
+                        or not isinstance(item.get("author"), str)
+                        or not isinstance(item.get("recipient"), str)
+                    ):
+                        raise ValueError("Agent history requires plaintext content and attribution")
+                    role = "user"
+                else:
+                    if item.get("role") != "developer" or not isinstance(item.get("tools"), list):
+                        raise ValueError("Invalid historical tool declarations")
+                    role = "developer"
+                item = {
+                    "type": "message",
+                    "role": role,
+                    "content": [
+                        {"type": "input_text", "text": json.dumps(item, ensure_ascii=False)}
+                    ],
+                }
+            translated_history.append(item)
+        body["input"] = translated_history
+
     body["tools"] = flattened_tools(body.get("tools", []))
     choice = body.get("tool_choice")
     if isinstance(choice, dict) and choice.get("type") == "custom":
