@@ -596,6 +596,51 @@ def test_http_tool_stream_and_rate_limit_cooldown(tmp_path, monkeypatch):
         thread.join()
 
 
+def test_rejected_request_reports_the_field_and_logs_the_shape(tmp_path, monkeypatch, capsys):
+    import threading
+    import urllib.error
+    import urllib.request
+    from email.message import Message
+
+    import agentroute.grok_bridge as bridge
+
+    monkeypatch.setenv("AGENTROUTE_HOME", str(tmp_path / "route"))
+    monkeypatch.delenv("GROK_AUTH_PATH", raising=False)
+    login(tmp_path)
+    credential = GrokCredential("grok", tmp_path)
+    monkeypatch.setattr(credential, "version", lambda: "1.0.70")
+
+    def upstream(request, *, timeout):
+        body = b'{"detail":[{"loc":["body","input",3,"content"],"msg":"field required"}]}'
+        raise urllib.error.HTTPError(request.full_url, 422, "bad", Message(), BytesIO(body))
+
+    monkeypatch.setattr(bridge, "open_upstream", upstream)
+    server = bridge.GrokServer(0, credential)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        data = json.dumps(
+            {"model": "grok-4.7", "input": [{"role": "user", "content": "secret prompt"}]}
+        ).encode()
+        with pytest.raises(urllib.error.HTTPError) as error:
+            urllib.request.urlopen(
+                urllib.request.Request(
+                    f"http://127.0.0.1:{server.server_port}/v1/responses", data=data
+                )
+            )
+        message = json.loads(error.value.read())["error"]
+        assert error.value.code == 422
+        assert message == "Grok upstream HTTP 422: input.3.content: field required"
+        logged = capsys.readouterr().err
+        assert "HTTP 422" in logged and "input.3.content: field required" in logged
+        assert "items=1[user=1]" in logged and "model=grok-4.7" in logged
+        assert "secret prompt" not in logged
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
 def test_stale_failed_probe_does_not_relabel_old_success(tmp_path, monkeypatch):
     import time
     import urllib.request
