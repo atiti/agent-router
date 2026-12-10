@@ -314,3 +314,39 @@ def test_web_search_results_and_citations_survive_tool_continuation(tmp_path, mo
     assert payload["messages"][1]["content"] == [
         preamble, search, result, {**answer, "citations": [citation]},
     ]
+
+
+def test_unpaired_hosted_search_blocks_are_dropped_before_replay():
+    from agentroute.claude_bridge import _normalize_tool_turns
+
+    def call(ident):
+        return {"type": "server_tool_use", "id": ident, "name": "web_search", "input": {}}
+
+    def result(ident):
+        return {"type": "web_search_tool_result", "tool_use_id": ident, "content": []}
+
+    messages = [
+        {"role": "user", "content": [{"type": "text", "text": "q"}]},
+        {"role": "assistant", "content": [call("srvtoolu_a"), result("srvtoolu_a")]},
+        {"role": "assistant", "content": [call("srvtoolu_lost")]},
+        {"role": "assistant", "content": [result("srvtoolu_orphan")]},
+        {"role": "user", "content": [{"type": "text", "text": "next"}]},
+    ]
+    normalized = _normalize_tool_turns(messages)
+    blocks = [b for m in normalized if m["role"] == "assistant" for b in m["content"]]
+    assert [b["type"] for b in blocks] == ["server_tool_use", "web_search_tool_result"]
+    assert blocks[0]["id"] == "srvtoolu_a"
+
+
+def test_message_with_only_a_lost_search_call_stays_valid():
+    from agentroute.claude_bridge import _normalize_tool_turns
+
+    only = {"type": "server_tool_use", "id": "srvtoolu_x", "name": "web_search", "input": {}}
+    normalized = _normalize_tool_turns(
+        [
+            {"role": "user", "content": [{"type": "text", "text": "q"}]},
+            {"role": "assistant", "content": [only]},
+            {"role": "user", "content": [{"type": "text", "text": "next"}]},
+        ]
+    )
+    assert normalized[1]["content"] == [{"type": "text", "text": "(earlier search omitted)"}]
