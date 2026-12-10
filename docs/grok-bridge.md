@@ -33,11 +33,14 @@ agentroute backend enable grok --fast-model grok-4.7
 model. Check `grok models` before changing mappings. Reinstall preserves existing
 tier choices and re-enables a previously uninstalled backend.
 
-The catalog declares a conservative **256,000-token context window**, matching
-the CLI's fallback window. The public API advertises larger windows for some
-models; this bridge does not infer a larger subscription entitlement from those
-limits. Operator overrides under `capabilities.models.<id>.context_window` or a
-backend model target's `context_window` use the standard generated Codex catalog.
+The catalog declares a **450,000-token context window**. Grok subscription models reject a prompt
+above 500,000 tokens, which was measured with oversized requests to `grok-4.7`, `grok-4.6`,
+`grok-4.5` and `grok-4.7-build-fast`. Codex counts fewer tokens than Grok for the same history
+(about 11% in one session) and compacts at 95% of the window, so the setting leaves headroom. A
+request Grok still rejects as too large is returned as `context_length_exceeded`, which makes
+Codex compact before the next turn. Operator overrides under `capabilities.models.<id>.context_window`
+or a backend model target's `context_window` use the standard generated Codex catalog. Existing
+configurations are upgraded on load only where the window is still the earlier default of 256,000.
 Codex uses local summary compaction for this provider.
 
 ## Public xAI API key
@@ -71,8 +74,8 @@ translation, but use separate credentials and usage snapshots. The API snapshot 
 `grok-api-usage.json`; the subscription retains `grok-usage.json`.
 
 API defaults use `grok-4.7` at all tiers with low, medium, high and xhigh reasoning,
-and a backend-specific 500,000-token context. Subscription targets retain their
-256,000-token default. Custom target context overrides are preserved. Public
+and a backend-specific 500,000-token context. Subscription targets use the
+450,000-token default. Custom target context overrides are preserved. Public
 `grok-4.6` and `grok-4.5` are supported; `grok-4.7-build-fast` is subscription-only.
 Verify account access and context limits before overriding them.
 

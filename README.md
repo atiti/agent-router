@@ -797,7 +797,7 @@ With the official Grok CLI installed and signed in (`grok login`), run
 `agentroute grok install`, then select `@grok` in Codex. The independent loopback
 service reuses the CLI login and delegates refresh to Grok. Automatic tier routes
 stay as configured. Defaults map FAST to `grok-4.7-build-fast`, NORMAL to `grok-4.6`,
-and SMART/MAX to `grok-4.7`, with a conservative 256,000-token context window.
+and SMART/MAX to `grok-4.7`, with a 450,000-token context window, below the 500,000 tokens Grok accepts.
 `agentroute capacity status` shows the account's shared allowance and local reset
 time; stats and analytics include configurable Grok token-rate estimates.
 See [Grok setup, monitoring, pricing and troubleshooting](docs/grok-bridge.md).

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Raise the Grok subscription context window from 256,000 to 450,000 tokens. Grok accepts 500,000
+  prompt tokens on every subscription model, and Grok sessions now compact at about 427,000 instead
+  of 243,000. Existing configurations are upgraded on load where the window is still exactly 256,000,
+  and other values are kept.
+
 - Pin Codex runtime v77. Azure turns no longer fail with HTTP 400 once a conversation holds a
   harness notice stored as assistant `input_text`, such as the task-overlap notice. The request
   copy is converted for Azure only and saved history is unchanged. Contributed by Ivan.
