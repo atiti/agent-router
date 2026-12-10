@@ -79,7 +79,7 @@ def test_backend_install_preserves_routes_and_custom_tiers():
     ensure_backend(config, 9000)
     assert config.backends["grok"].tiers["fast"].model == "grok-4.5"
     assert config.backends["grok"].base_url == "http://127.0.0.1:9000/v1"
-    assert config.capabilities.models["grok-4.7"].context_window == 256000
+    assert config.capabilities.models["grok-4.7"].context_window == 450000
 
 
 def test_legacy_grok_transport_migrates_without_changing_routes_or_identity():
@@ -861,3 +861,25 @@ def test_additional_tools_history_item_becomes_developer_context_not_a_tool():
     assert body["input"][0]["type"] == "message" and body["input"][0]["role"] == "developer"
     assert body["input"][1] == user_message
     assert [tool["name"] for tool in body["tools"]] == []
+
+
+def test_default_context_window_upgrade_keeps_operator_choices():
+    from agentroute.config import AppConfig, _with_default_backends
+
+    config = default_config()
+    ensure_backend(config)
+    backend = config.backends["grok"]
+    for target in backend.tiers.values():
+        target.context_window = 256000
+    backend.tiers["smart"].context_window = 300000
+    for model in ("grok-4.6", "grok-4.7", "grok-4.7-build-fast", "grok-4.5"):
+        config.capabilities.models[model].context_window = 256000
+    config.capabilities.models["grok-4.5"].context_window = 128000
+
+    upgraded = _with_default_backends(AppConfig.model_validate(config.model_dump()))
+
+    assert upgraded.backends["grok"].tiers["fast"].context_window == 450000
+    assert upgraded.backends["grok"].tiers["smart"].context_window == 300000
+    assert upgraded.capabilities.models["grok-4.7"].context_window == 450000
+    assert upgraded.capabilities.models["grok-4.7-build-fast"].context_window == 450000
+    assert upgraded.capabilities.models["grok-4.5"].context_window == 128000

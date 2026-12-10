@@ -359,7 +359,7 @@ def test_grok_catalog_keeps_client_code_mode_discovery(
     assert generated["grok-4.7"]["tool_mode"] == ("code_mode_only" if managed else "direct")
     assert generated["grok-4.7"]["supports_search_tool"] is managed
     assert generated["grok-4.7"]["context_window"] == (
-        500_000 if backend_name == "grok-api" else 256_000
+        500_000 if backend_name == "grok-api" else 450_000
     )
     assert generated["gpt-6-astra"]["tool_mode"] == "direct"
 

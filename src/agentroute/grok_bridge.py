@@ -24,7 +24,13 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
-from .config import ExecutionBackendConfig, ModelCapabilities, ModelTarget, agentroute_home
+from .config import (
+    GROK_SUBSCRIPTION_CONTEXT_WINDOW,
+    ExecutionBackendConfig,
+    ModelCapabilities,
+    ModelTarget,
+    agentroute_home,
+)
 
 UPSTREAM = "https://cli-chat-proxy.grok.com/v1"
 API_UPSTREAM = "https://api.x.ai/v1"
@@ -219,7 +225,7 @@ def ensure_backend(config, port=None, credential_mode="subscription"):
                 tier: ModelTarget(
                     model="grok-4.7" if api_key else model,
                     reasoning_effort=effort,
-                    context_window=500000 if api_key else 256000,
+                    context_window=500000 if api_key else GROK_SUBSCRIPTION_CONTEXT_WINDOW,
                 )
                 for tier, model, effort in (
                     ("fast", MODELS[0], "low"),
@@ -253,7 +259,9 @@ def ensure_backend(config, port=None, credential_mode="subscription"):
                 tool_calling="full",
                 reasoning=True,
                 vision=True,
-                context_window=500000 if api_key and model == "grok-4.7" else 256000,
+                context_window=(
+                    500000 if api_key and model == "grok-4.7" else GROK_SUBSCRIPTION_CONTEXT_WINDOW
+                ),
             ),
         )
 

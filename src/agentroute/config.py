@@ -955,12 +955,17 @@ def retire_backends(config: AppConfig) -> list[str]:
 # effort above xhigh. GPT and Azure have no bundled model: they reuse the Astra model
 # or deployment their MAX already names. Other backends (Gemini, DeepSeek, local,
 # custom) get no mapping; an omitted mapping means that backend cannot serve YOLO.
+# Grok subscription models accept 500,000 prompt tokens. Codex counts fewer tokens than Grok for
+# the same history (about 11% in one measured session) and compacts at 95% of this window, so
+# the catalog window leaves headroom.
+GROK_SUBSCRIPTION_CONTEXT_WINDOW = 450_000
+_GROK_PREVIOUS_CONTEXT_WINDOW = 256_000
 BUNDLED_YOLO_TARGETS: dict[str, tuple[str, str | None, str, int | None]] = {
     "gpt": ("openai", None, "ultra", None),
     "azure": ("agentroute-azure", None, "ultra", None),
     "claude": ("agentroute-claude", "claude-fable-5-2", "ultra", None),
     "fable": ("agentroute-claude-fable", "claude-fable-5-2", "ultra", None),
-    "grok": ("agentroute-grok", "grok-4.7", "xhigh", 256_000),
+    "grok": ("agentroute-grok", "grok-4.7", "xhigh", GROK_SUBSCRIPTION_CONTEXT_WINDOW),
 }
 _ASTRA = re.compile(r"(?:^|[-_/])astra(?:$|[-_/])", re.I)
 
@@ -1038,6 +1043,19 @@ def _with_default_backends(config: AppConfig) -> AppConfig:
             capabilities = config.capabilities.models.get(target.model)
             if capabilities is not None and capabilities.tool_calling == "apply_patch_only":
                 capabilities.tool_calling = "full"
+    # Raise the original conservative Grok subscription window. Only entries still at that
+    # exact value change, so an operator-chosen window other than 256,000 survives.
+    subscription = config.backends.get("grok")
+    if subscription is not None and subscription.codex_provider == "agentroute-grok":
+        for target in (*subscription.tiers.values(), *subscription.models.values()):
+            if target.context_window == _GROK_PREVIOUS_CONTEXT_WINDOW:
+                target.context_window = GROK_SUBSCRIPTION_CONTEXT_WINDOW
+        for model in ("grok-4.7-build-fast", "grok-4.7", "grok-4.6", "grok-4.5"):
+            capabilities = config.capabilities.models.get(model)
+            if capabilities is not None and capabilities.context_window == (
+                _GROK_PREVIOUS_CONTEXT_WINDOW
+            ):
+                capabilities.context_window = GROK_SUBSCRIPTION_CONTEXT_WINDOW
     # Hooks reload configuration inside already-running Codex processes. Those
     # processes retain their startup model catalog, so silently upgrading an
     # existing target can select a model with fallback metadata (small context,
