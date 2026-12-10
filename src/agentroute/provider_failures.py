@@ -49,6 +49,89 @@ def safe_error_code(body: bytes | str | None) -> str | None:
     return None
 
 
+_SECRET = re.compile(
+    r"(sk-[A-Za-z0-9_-]{8,}|xai-[A-Za-z0-9_-]{8,}|Bearer\s+\S+|eyJ[A-Za-z0-9_-]{20,})"
+)
+MAX_DETAIL = 400
+
+
+def _clean(text: str) -> str:
+    text = _SECRET.sub("[redacted]", text)
+    text = "".join(ch if ch.isprintable() else " " for ch in text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[: MAX_DETAIL - 3] + "..." if len(text) > MAX_DETAIL else text
+
+
+def safe_error_detail(body: bytes | str | None, *, free_text: bool = True) -> str | None:
+    """Return a short, redacted description of an upstream error body.
+
+    Validation errors name the offending field (``loc``) and the rule it broke (``msg``),
+    which is what makes a 4xx diagnosable. The text is truncated and secret-like tokens are
+    redacted. With ``free_text=False`` only the error code and validation field paths remain,
+    which is safe to return to a client. Non-JSON bodies are reported by size only. It is not
+    a full response dump, because a message may echo prompt data.
+    """
+    if not body:
+        return None
+    if isinstance(body, bytes):
+        body = body.decode("utf-8", "replace")
+    try:
+        data: Any = json.loads(body)
+    except (ValueError, TypeError):
+        return f"non-JSON response ({len(body)} chars)"
+    parts: list[str] = []
+
+    def add(value: Any) -> None:
+        if isinstance(value, str) and value:
+            parts.append(value)
+
+    if isinstance(data, dict):
+        error = data.get("error")
+        if isinstance(error, dict):
+            if free_text:
+                add(error.get("message"))
+            add(error.get("code") if isinstance(error.get("code"), str) else None)
+        elif free_text:
+            add(error)
+        if free_text:
+            add(data.get("message"))
+        detail = data.get("detail")
+        if isinstance(detail, str):
+            if free_text:
+                add(detail)
+        elif isinstance(detail, list):
+            for item in detail[:5]:
+                if isinstance(item, dict):
+                    where = ".".join(str(x) for x in item.get("loc", []) if x != "body")
+                    add(f"{where}: {item.get('msg', '')}".strip(": "))
+                else:
+                    add(str(item))
+    text = _clean(" | ".join(parts))
+    return text or None
+
+
+def request_shape(body: Any) -> str:
+    """Summarize a Responses request without any content: item types, tools and size."""
+    if not isinstance(body, dict):
+        return "shape=unknown"
+    items = body.get("input")
+    kinds: dict[str, int] = {}
+    if isinstance(items, list):
+        for item in items:
+            kind = item.get("type") or item.get("role") if isinstance(item, dict) else None
+            kinds[str(kind or "other")] = kinds.get(str(kind or "other"), 0) + 1
+    tools = body.get("tools")
+    try:
+        size = len(json.dumps(body))
+    except (TypeError, ValueError):
+        size = -1
+    histogram = ",".join(f"{k}={v}" for k, v in sorted(kinds.items()))
+    return (
+        f"shape bytes={size} items={sum(kinds.values())}[{histogram}] "
+        f"tools={len(tools) if isinstance(tools, list) else 0}"
+    )
+
+
 def _read() -> dict[str, dict[str, Any]]:
     try:
         data = json.loads(_path().read_text())

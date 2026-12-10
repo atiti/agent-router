@@ -430,12 +430,21 @@ class GrokHandler(BaseHTTPRequestHandler):
             self._json(400, {"error": "Invalid request or Grok credential"})
             return
         except urllib.error.HTTPError as error:
-            from .provider_failures import EXHAUSTED_CODE, record, safe_error_code
+            from .provider_failures import (
+                EXHAUSTED_CODE,
+                record,
+                request_shape,
+                safe_error_code,
+                safe_error_detail,
+            )
 
             try:
-                code = safe_error_code(error.read(4096))
+                raw = error.read(4096)
             except OSError:
-                code = None
+                raw = b""
+            code = safe_error_code(raw)
+            detail = safe_error_detail(raw)
+            public = safe_error_detail(raw, free_text=False)
             if error.code in (402, 429) or (code and EXHAUSTED_CODE.search(code)):
                 import time
 
@@ -453,15 +462,22 @@ class GrokHandler(BaseHTTPRequestHandler):
                     )
                 except (OSError, ValueError):
                     pass
-            # Never expose upstream diagnostics, which may contain prompt data. Keep only a
-            # short machine code so a failure is diagnosable and the next turn can fail over.
+            # Keep the stored failure to a short machine code. The log and the client message
+            # carry a truncated, redacted description so a rejected request can be diagnosed.
             record("grok", error.code, code)
+            shape = request_shape(locals().get("body"))
             print(
-                f"grok upstream HTTP {error.code}" + (f" code={code}" if code else ""),
+                f"grok upstream HTTP {error.code}"
+                + (f" code={code}" if code else "")
+                + (f" detail={detail!r}" if detail else " detail=<none>")
+                + f" model={(locals().get('body') or {}).get('model')} {shape}",
                 file=sys.stderr,
                 flush=True,
             )
-            self._json(error.code, {"error": f"Grok upstream HTTP {error.code}"})
+            self._json(
+                error.code,
+                {"error": f"Grok upstream HTTP {error.code}" + (f": {public}" if public else "")},
+            )
             error.close()
             return
         except (OSError, subprocess.SubprocessError):

@@ -3,7 +3,13 @@ import time
 
 from agentroute.config import default_config
 from agentroute.models import RouteContext
-from agentroute.provider_failures import failed_since, record, safe_error_code
+from agentroute.provider_failures import (
+    failed_since,
+    record,
+    request_shape,
+    safe_error_code,
+    safe_error_detail,
+)
 from agentroute.router import Router
 
 
@@ -86,3 +92,35 @@ def test_explicit_provider_in_the_prompt_is_retried_not_blocked(monkeypatch):
     )
     assert decision.backend == "gpt"
     assert decision.capacity_blocked is False
+
+
+def test_error_detail_names_the_rejected_field_and_redacts_secrets():
+    body = json.dumps(
+        {"detail": [{"loc": ["body", "input", 12, "type"], "msg": "unknown item type"}]}
+    )
+    assert safe_error_detail(body) == "input.12.type: unknown item type"
+    leaked = '{"error": {"message": "bad key sk-abcdefghijkl1234 and Bearer tok123"}}'
+    detail = safe_error_detail(leaked)
+    assert "sk-abcdef" not in detail and "tok123" not in detail
+    assert len(safe_error_detail(json.dumps({"message": "x" * 5000}))) <= 400
+    assert safe_error_detail(leaked, free_text=False) is None
+    assert safe_error_detail(body, free_text=False) == "input.12.type: unknown item type"
+    assert safe_error_detail(b"<html>secret prompt</html>") == "non-JSON response (26 chars)"
+    assert safe_error_detail(None) is None
+
+
+def test_request_shape_has_counts_but_no_content():
+    body = {
+        "model": "grok-4.6",
+        "input": [
+            {"role": "user", "content": "private text"},
+            {"type": "function_call", "name": "x"},
+            {"type": "function_call_output", "output": "private"},
+            {"type": "function_call", "name": "y"},
+        ],
+        "tools": [{}, {}],
+    }
+    shape = request_shape(body)
+    assert "items=4[function_call=2,function_call_output=1,user=1]" in shape
+    assert "tools=2" in shape and "private" not in shape
+    assert request_shape(None) == "shape=unknown"
