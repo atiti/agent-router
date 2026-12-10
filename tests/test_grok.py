@@ -804,7 +804,7 @@ def test_upstream_error_is_recorded_for_failover_without_leaking_its_body(
         thread.join()
 
 
-def test_additional_tools_history_item_is_not_sent_to_grok():
+def test_additional_tools_history_item_becomes_developer_context_not_a_tool():
     from agentroute.grok_bridge import translate_request
 
     history_item = {
@@ -814,4 +814,6 @@ def test_additional_tools_history_item_is_not_sent_to_grok():
     }
     user_message = {"type": "message", "role": "user", "content": []}
     body = translate_request({"model": "grok-4.6", "input": [history_item, user_message]})
-    assert body["input"] == [user_message]
+    assert body["input"][0]["type"] == "message" and body["input"][0]["role"] == "developer"
+    assert body["input"][1] == user_message
+    assert [tool["name"] for tool in body["tools"]] == []
