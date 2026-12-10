@@ -484,7 +484,9 @@ def _abstain(sink: TextIO, prompt: str, config: AppConfig, reason: str) -> None:
     if _has_routing_tag(prompt, config):
         output["systemMessage"] = (
             f"AgentRoute did not apply the routing tag: {reason}, so native model "
-            "settings are kept until a plaintext compaction (for example a manual /compact)."
+            "settings are kept until a plaintext compaction. A plain /compact on a GPT or "
+            "Azure route writes another provider-owned checkpoint; set compact_prompt in "
+            "~/.codex/config.toml, restart this session, then run /compact."
         )
     json.dump(output, sink)
     sink.write("\n")
