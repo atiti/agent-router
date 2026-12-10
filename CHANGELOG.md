@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Pin Codex runtime v77. Azure turns no longer fail with HTTP 400 once a conversation holds a
+  harness notice stored as assistant `input_text`, such as the task-overlap notice. The request
+  copy is converted for Azure only and saved history is unchanged. Contributed by Ivan.
+
 - Keep handoff follow-ups tied to observed work and source events. Show stalled claims in
   Focus and suppress repeat deadline wakes while continuing to watch their conditions.
 
