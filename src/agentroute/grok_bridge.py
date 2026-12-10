@@ -432,6 +432,7 @@ class GrokHandler(BaseHTTPRequestHandler):
         except urllib.error.HTTPError as error:
             from .provider_failures import (
                 EXHAUSTED_CODE,
+                context_overflow,
                 record,
                 request_shape,
                 safe_error_code,
@@ -474,10 +475,27 @@ class GrokHandler(BaseHTTPRequestHandler):
                 file=sys.stderr,
                 flush=True,
             )
-            self._json(
-                error.code,
-                {"error": f"Grok upstream HTTP {error.code}" + (f": {public}" if public else "")},
-            )
+            overflow = context_overflow(detail) if error.code == 400 else None
+            if overflow:
+                # Codex recognizes this code, reports a context-window error and compacts
+                # before the next turn, instead of failing every retry with the same 400.
+                self._json(
+                    400,
+                    {
+                        "error": {
+                            "code": "context_length_exceeded",
+                            "message": f"Grok context limit exceeded ({overflow}).",
+                        }
+                    },
+                )
+            else:
+                self._json(
+                    error.code,
+                    {
+                        "error": f"Grok upstream HTTP {error.code}"
+                        + (f": {public}" if public else "")
+                    },
+                )
             error.close()
             return
         except (OSError, subprocess.SubprocessError):
