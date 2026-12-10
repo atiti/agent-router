@@ -4,6 +4,7 @@ import time
 from agentroute.config import default_config
 from agentroute.models import RouteContext
 from agentroute.provider_failures import (
+    context_overflow,
     failed_since,
     record,
     request_shape,
@@ -124,3 +125,17 @@ def test_request_shape_has_counts_but_no_content():
     assert "items=4[function_call=2,function_call_output=1,user=1]" in shape
     assert "tools=2" in shape and "private" not in shape
     assert request_shape(None) == "shape=unknown"
+
+
+def test_context_overflow_keeps_only_the_token_counts():
+    detail = (
+        "Failed to start sampling: [input_too_large] The prompt is too long for this model's "
+        "context window (500185 tokens > 500000 tokens)"
+    )
+    assert context_overflow(detail) == "500185 tokens > 500000 tokens"
+    assert "prompt" not in context_overflow(detail)
+    assert context_overflow("the context window is too small") == (
+        "the request is larger than the model's context window"
+    )
+    assert context_overflow("field required") is None
+    assert context_overflow(None) is None

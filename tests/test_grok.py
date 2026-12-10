@@ -641,6 +641,50 @@ def test_rejected_request_reports_the_field_and_logs_the_shape(tmp_path, monkeyp
         thread.join()
 
 
+def test_context_overflow_is_reported_as_context_length_exceeded(tmp_path, monkeypatch):
+    import threading
+    import urllib.error
+    import urllib.request
+    from email.message import Message
+
+    import agentroute.grok_bridge as bridge
+
+    monkeypatch.setenv("AGENTROUTE_HOME", str(tmp_path / "route"))
+    monkeypatch.delenv("GROK_AUTH_PATH", raising=False)
+    login(tmp_path)
+    credential = GrokCredential("grok", tmp_path)
+    monkeypatch.setattr(credential, "version", lambda: "1.0.70")
+
+    def upstream(request, *, timeout):
+        body = (
+            b'{"code":"invalid-argument","error":"Failed to start sampling: [input_too_large] '
+            b"The prompt is too long for this model's context window "
+            b'(500185 tokens > 500000 tokens)"}'
+        )
+        raise urllib.error.HTTPError(request.full_url, 400, "bad", Message(), BytesIO(body))
+
+    monkeypatch.setattr(bridge, "open_upstream", upstream)
+    server = bridge.GrokServer(0, credential)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with pytest.raises(urllib.error.HTTPError) as error:
+            urllib.request.urlopen(
+                urllib.request.Request(
+                    f"http://127.0.0.1:{server.server_port}/v1/responses",
+                    data=json.dumps({"model": "grok-4.7", "input": []}).encode(),
+                )
+            )
+        body = json.loads(error.value.read())
+        assert error.value.code == 400
+        assert body["error"]["code"] == "context_length_exceeded"
+        assert "500185 tokens > 500000 tokens" in body["error"]["message"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
 def test_stale_failed_probe_does_not_relabel_old_success(tmp_path, monkeypatch):
     import time
     import urllib.request

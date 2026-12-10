@@ -110,6 +110,23 @@ def safe_error_detail(body: bytes | str | None, *, free_text: bool = True) -> st
     return text or None
 
 
+_OVERFLOW = re.compile(r"input_too_large|prompt is too long|context (window|length)", re.I)
+_TOKENS = re.compile(r"(\d[\d,]*)\s*tokens?\s*>\s*(\d[\d,]*)\s*tokens?", re.I)
+
+
+def context_overflow(detail: str | None) -> str | None:
+    """Describe an upstream context-limit rejection, or return None for other errors.
+
+    Only the two token counts are kept, so the message is safe to return to a client.
+    """
+    if not detail or not _OVERFLOW.search(detail):
+        return None
+    counts = _TOKENS.search(detail)
+    if counts:
+        return f"{counts.group(1)} tokens > {counts.group(2)} tokens"
+    return "the request is larger than the model's context window"
+
+
 def request_shape(body: Any) -> str:
     """Summarize a Responses request without any content: item types, tools and size."""
     if not isinstance(body, dict):
