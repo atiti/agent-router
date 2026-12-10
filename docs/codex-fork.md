@@ -347,3 +347,13 @@ Azure-backed providers (by host or name); set `max_input_images` on any backend 
   namespace are repaired in the outbound request when an earlier declaration identifies the namespace
   uniquely, so strict Responses providers no longer reject them. Saved history is unchanged. New calls
   keep their namespace through the bridge (agent-router#278).
+
+## Azure assistant history (runtime v77)
+
+The pin moves from `36baa512d3` to `5300120d25` for atiti/codex#70, contributed by Ivan. Azure
+Responses accepts only `output_text` in assistant messages, but Codex keeps some harness notices,
+such as the task-overlap notice, as assistant `input_text`. Once a conversation held one, every
+later Azure turn failed with HTTP 400 `invalid_value`, which stopped four Herdr reviews. The
+outgoing request copy now converts that content to `output_text` and sets a completed status.
+Saved history is unchanged and other providers are unaffected. The change is 93 lines in
+`core/src/client.rs` and its test, behind the Azure provider check.
