@@ -116,6 +116,7 @@ from .desktop import (
 )
 from .doctor import run_doctor_report
 from .efficiency import efficiency_report
+from .gateway_cli import app as gateway_app
 from .gemini_cli import app as gemini_app
 from .grok_cli import app as grok_app
 from .herdr_cli import herdr_app
@@ -151,7 +152,9 @@ HELP_PANELS = {
         "models", "test", "why", "history", "label", "observe", "enable", "provider-selection",
         "classifier", "stats", "analytics", "audit-report", "audit-sample",
     ),
-    "Providers and accounts": ("account", "claude", "grok", "gemini", "backend", "capacity"),
+    "Providers and accounts": (
+        "account", "claude", "grok", "gemini", "backend", "gateway", "capacity",
+    ),
     "Sessions and workspace": (
         "server", "herdr", "zellij", "work", "sessions", "voice", "dashboard", "desktop",
     ),
@@ -213,6 +216,7 @@ app.add_typer(account_app, name="account")
 app.add_typer(context_app, name="context")
 app.add_typer(memory_app, name="memory")
 app.add_typer(grok_app, name="grok")
+app.add_typer(gateway_app, name="gateway")
 app.add_typer(gemini_app, name="gemini")
 app.add_typer(claude_app, name="claude")
 app.add_typer(backend_app, name="backend")

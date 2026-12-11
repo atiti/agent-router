@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Add `agentroute gateway serve`, an authenticated OpenAI Responses endpoint for apps other than
+  Codex. Clients pick `agentroute/auto` to let the router choose the tier and provider,
+  `agentroute/<tier>` to fix the tier, or `<backend>/<tier>` to pin a backend. Requests are
+  forwarded to the backend's existing endpoint, so they reach the Claude, Grok and Gemini bridges
+  and every API backend. The ChatGPT subscription backend is excluded because Codex owns its
+  tokens. `agentroute gateway key` prints the client key, which is stored owner-only.
+
 - Raise the Grok subscription context window from 256,000 to 450,000 tokens. Grok accepts 500,000
   prompt tokens on every subscription model, and Grok sessions now compact at about 427,000 instead
   of 243,000. Existing configurations are upgraded on load where the window is still exactly 256,000,

@@ -1,0 +1,356 @@
+"""Serve AgentRoute's routing to other apps as an OpenAI Responses endpoint.
+
+Codex reaches AgentRoute through hooks. Other agents, such as a self-hosted chat
+app, only speak HTTP, so this gateway accepts Responses requests, picks a backend
+the same way a Codex turn would, and forwards the request to that backend's
+existing endpoint. Clients choose one of these model names:
+
+- ``agentroute/auto``: the router classifies the latest user message and picks
+  the tier and provider.
+- ``agentroute/<tier>``: the router picks the provider for a fixed tier.
+- ``<backend>/<tier>``: a pinned backend and tier, for example ``claude/smart``.
+
+Only backends with an HTTP base URL can be served. The ChatGPT subscription
+backend has none: Codex owns and rotates those tokens, so the gateway treats it
+as unavailable and the router's provider selection falls through to the next
+candidate.
+"""
+
+from __future__ import annotations
+
+import hmac
+import json
+import os
+import secrets
+import stat
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from .config import AppConfig, agentroute_home, load_config
+from .grok_bridge import MissingCredential, open_upstream, read_managed_credential
+from .models import RouteContext
+from .providers import backend_readiness
+from .router import Router
+
+DEFAULT_GATEWAY_HOST = "127.0.0.1"
+DEFAULT_GATEWAY_PORT = 8095
+ROUTED_PREFIX = "agentroute"
+AUTO_MODEL = f"{ROUTED_PREFIX}/auto"
+GATEWAY_TIERS = ("fast", "normal", "smart", "max")
+UPSTREAM_TIMEOUT_SECONDS = 600
+MAX_REQUEST_BYTES = 32 * 1024 * 1024
+STREAM_CHUNK_BYTES = 16 * 1024
+
+
+class GatewayRequestError(ValueError):
+    """A client request the gateway cannot serve; the message is safe to return."""
+
+
+@dataclass(frozen=True)
+class GatewayTarget:
+    backend: str
+    tier: str
+    model: str
+    reasoning_effort: str | None
+    base_url: str
+    api_key: str | None
+    api_key_header: str
+
+
+def gateway_key_path() -> Path:
+    return agentroute_home() / "gateway.key"
+
+
+def load_or_create_gateway_key(path: Path | None = None) -> str:
+    """Return the client key, creating an owner-only one on first use."""
+    path = path or gateway_key_path()
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(secrets.token_urlsafe(32) + "\n")
+    metadata = path.lstat()
+    if not stat.S_ISREG(metadata.st_mode) or stat.S_IMODE(metadata.st_mode) & 0o077:
+        raise ValueError(f"{path} must be an owner-only regular file")
+    key = path.read_text(encoding="utf-8").strip()
+    if not key:
+        raise ValueError(f"{path} is empty")
+    return key
+
+
+def servable_backends(config: AppConfig) -> list[str]:
+    """Enabled, ready backends that expose an HTTP endpoint the gateway can call."""
+    return [
+        name
+        for name, backend in config.backends.items()
+        if backend.base_url and backend_readiness(config, name)[0]
+    ]
+
+
+def gateway_model_ids(config: AppConfig) -> list[str]:
+    ids = [AUTO_MODEL] + [f"{ROUTED_PREFIX}/{tier}" for tier in GATEWAY_TIERS]
+    for name in servable_backends(config):
+        ids.extend(f"{name}/{tier}" for tier in config.backends[name].tiers)
+    return ids
+
+
+def latest_user_text(body: dict[str, Any]) -> str:
+    """The newest user message, which is what the router classifies."""
+    items = body.get("input")
+    if isinstance(items, str):
+        return items
+    for item in reversed(items if isinstance(items, list) else []):
+        if not isinstance(item, dict) or item.get("role") != "user":
+            continue
+        content = item.get("content")
+        if isinstance(content, str):
+            return content
+        texts = [
+            part.get("text", "")
+            for part in content or []
+            if isinstance(part, dict) and part.get("type") in {"input_text", "text"}
+        ]
+        return "\n".join(texts)
+    return ""
+
+
+def backend_api_key(config: AppConfig, name: str) -> str | None:
+    env_name = config.backends[name].api_key_env
+    if not env_name:
+        return None
+    value = os.environ.get(env_name)
+    if value:
+        return value
+    try:
+        return read_managed_credential(env_name)
+    except (OSError, MissingCredential):
+        return None
+
+
+def resolve_target(
+    config: AppConfig, router: Router, model: str, body: dict[str, Any]
+) -> GatewayTarget:
+    prefix, _, tier = model.partition("/")
+    if not tier:
+        raise GatewayRequestError(f"Unknown model {model!r}; list models with GET /v1/models")
+    servable = servable_backends(config)
+    if prefix == ROUTED_PREFIX:
+        if tier != "auto" and tier not in GATEWAY_TIERS:
+            raise GatewayRequestError(f"Unknown AgentRoute tier {tier!r}")
+        prompt = latest_user_text(body)
+        if tier != "auto":
+            # The router reads tier tags from the prompt, as with "@smart" in Codex.
+            prompt = f"@{tier} {prompt}"
+        decision = router.route(
+            RouteContext(
+                session_id="gateway",
+                provider="gateway",
+                latest_prompt=prompt,
+                failed_backends={
+                    name: "no HTTP endpoint for the gateway"
+                    for name in config.backends
+                    if name not in servable
+                },
+            )
+        )
+        backend_name, target_tier = decision.backend, decision.tier.name.lower()
+        target_model, effort = decision.model, decision.reasoning_effort
+        if backend_name not in servable:
+            raise GatewayRequestError(
+                f"The router chose {backend_name}, which the gateway cannot serve"
+            )
+    else:
+        if prefix not in servable:
+            raise GatewayRequestError(f"Backend {prefix!r} is not available through the gateway")
+        targets = config.backends[prefix].tiers
+        if tier not in targets:
+            raise GatewayRequestError(f"Backend {prefix!r} has no {tier!r} tier")
+        backend_name, target_tier = prefix, tier
+        target_model, effort = targets[tier].model, targets[tier].reasoning_effort
+    backend = config.backends[backend_name]
+    return GatewayTarget(
+        backend=backend_name,
+        tier=target_tier,
+        model=target_model,
+        reasoning_effort=effort,
+        base_url=backend.base_url.rstrip("/"),
+        api_key=backend_api_key(config, backend_name),
+        api_key_header=backend.api_key_header,
+    )
+
+
+def normalized_input(items: Any) -> Any:
+    """Spell out the message items the Responses API lets clients abbreviate.
+
+    Clients may send a bare string or omit ``"type": "message"`` on role items.
+    AgentRoute's bridges were written against Codex, which always sends the full
+    form, so the gateway forwards that form to every backend.
+    """
+    if isinstance(items, str):
+        return [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": items}]}
+        ]
+    if not isinstance(items, list):
+        return items
+    return [
+        {"type": "message", **item}
+        if isinstance(item, dict) and "role" in item and "type" not in item
+        else item
+        for item in items
+    ]
+
+
+def upstream_body(body: dict[str, Any], target: GatewayTarget) -> dict[str, Any]:
+    forwarded = dict(body, model=target.model, input=normalized_input(body.get("input")))
+    reasoning = dict(forwarded.get("reasoning") or {})
+    if target.reasoning_effort and not reasoning.get("effort"):
+        reasoning["effort"] = target.reasoning_effort
+        forwarded["reasoning"] = reasoning
+    return forwarded
+
+
+def upstream_request(body: dict[str, Any], target: GatewayTarget) -> urllib.request.Request:
+    headers = {"Content-Type": "application/json", "Accept": "text/event-stream, application/json"}
+    if target.api_key:
+        if target.api_key_header.lower() == "authorization":
+            headers["Authorization"] = f"Bearer {target.api_key}"
+        else:
+            headers[target.api_key_header] = target.api_key
+    return urllib.request.Request(
+        f"{target.base_url}/responses",
+        data=json.dumps(upstream_body(body, target)).encode(),
+        headers=headers,
+        method="POST",
+    )
+
+
+class GatewayServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        client_key: str,
+        config: AppConfig | None = None,
+        router: Router | None = None,
+    ):
+        self.client_key = client_key
+        self.config = config or load_config()
+        self.router = router or Router(self.config)
+        super().__init__((host, port), GatewayHandler)
+
+
+class GatewayHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "agentroute-gateway"
+    server: GatewayServer
+
+    def log_message(self, *_: Any) -> None:
+        pass  # Never record prompts, credentials or model output.
+
+    def _json(self, status: int, payload: dict[str, Any]) -> None:
+        data = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _error(self, status: int, message: str) -> None:
+        self._json(status, {"error": {"message": message, "type": "agentroute_gateway_error"}})
+
+    def _authorized(self) -> bool:
+        supplied = self.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+        return hmac.compare_digest(supplied.encode(), self.server.client_key.encode())
+
+    def do_GET(self) -> None:  # noqa: N802 - http.server API
+        path = self.path.split("?")[0].rstrip("/")
+        if path in {"/healthz", "/health"}:
+            self._json(200, {"status": "ok"})
+            return
+        if not self._authorized():
+            self._error(401, "Missing or invalid gateway key")
+            return
+        if path.endswith("/models"):
+            data = [
+                {"id": model, "object": "model", "owned_by": "agentroute"}
+                for model in gateway_model_ids(self.server.config)
+            ]
+            self._json(200, {"object": "list", "data": data})
+            return
+        self._error(404, "Not found")
+
+    def do_POST(self) -> None:  # noqa: N802 - http.server API
+        if not self._authorized():
+            self._error(401, "Missing or invalid gateway key")
+            return
+        if not self.path.split("?")[0].rstrip("/").endswith("/responses"):
+            self._error(404, "Only POST /v1/responses is supported")
+            return
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > MAX_REQUEST_BYTES:
+            self._error(413, "Request body is too large")
+            return
+        try:
+            body = json.loads(self.rfile.read(length) or b"{}")
+            if not isinstance(body, dict):
+                raise GatewayRequestError("Request body must be a JSON object")
+            model = str(body.get("model") or AUTO_MODEL)
+            target = resolve_target(self.server.config, self.server.router, model, body)
+        except json.JSONDecodeError:
+            self._error(400, "Request body is not valid JSON")
+            return
+        except GatewayRequestError as exc:
+            self._error(400, str(exc))
+            return
+        self._forward(body, target)
+
+    def _forward(self, body: dict[str, Any], target: GatewayTarget) -> None:
+        route = f"{target.backend}/{target.tier} {target.model}"
+        try:
+            upstream = open_upstream(
+                upstream_request(body, target), timeout=UPSTREAM_TIMEOUT_SECONDS
+            )
+        except urllib.error.HTTPError as exc:
+            detail = exc.read(64 * 1024)
+            self.send_response(exc.code)
+            self.send_header("Content-Type", exc.headers.get("Content-Type", "application/json"))
+            self.send_header("Content-Length", str(len(detail)))
+            self.send_header("X-AgentRoute-Route", route)
+            self.end_headers()
+            self.wfile.write(detail)
+            return
+        except OSError as exc:
+            self._error(502, f"{target.backend} is unreachable: {exc}")
+            return
+        with upstream:
+            self.send_response(upstream.status)
+            self.send_header(
+                "Content-Type", upstream.headers.get("Content-Type", "application/json")
+            )
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("X-AgentRoute-Route", route)
+            self.end_headers()
+            try:
+                while chunk := upstream.read1(STREAM_CHUNK_BYTES):
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+                    self.wfile.flush()
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+
+def serve(host: str = DEFAULT_GATEWAY_HOST, port: int = DEFAULT_GATEWAY_PORT) -> None:
+    server = GatewayServer(host, port, load_or_create_gateway_key())
+    print(f"AgentRoute gateway listening on http://{host}:{port}/v1", flush=True)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
