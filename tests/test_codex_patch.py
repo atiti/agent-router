@@ -141,10 +141,9 @@ def test_release_metadata_uses_current_version_and_runtime():
     version = re.search(r'^version = "([^"]+)"$', package, re.MULTILINE).group(1)
     assert f'version = "{version}"' in lock
     assert f'__version__ = "{version}"' in public_api
-    assert "provider-routing-v77" in installer
-    assert 'EXPECTED_RUNTIME_REVISION = "provider-routing-v77"' in doctor
-    assert "5300120d2560dee8c7e3cb15216f17d091d27935" in installer
-    assert "0.172.0" in installer
+    assert "provider-routing-v78" in installer
+    assert 'EXPECTED_RUNTIME_REVISION = "provider-routing-v78"' in doctor
+    assert "d45b1dcba7a9c37618b0ba136ba17f693b9d0085" in installer
     assert "./scripts/check_upstream.sh" in ci
 
 
@@ -263,9 +262,11 @@ def test_installer_enables_code_mode_and_signs_macos_binary():
     assert '"features.code_mode=true"' in launcher
     assert '"features.code_mode_host=true"' in launcher
     assert "codex-code-mode-host" in installer
-    assert "AGENTROUTE_CODE_MODE_HOST_VERSION" in installer
-    assert 'npm pack \\' in installer
-    assert "-p codex-code-mode-host --bin codex-code-mode-host" not in installer
+    assert "AGENTROUTE_CODE_MODE_HOST_VERSION" not in installer
+    assert "npm pack" not in installer
+    assert 'set -- "$@" -p codex-code-mode-host --bin codex-code-mode-host' in installer
+    assert "Use the companion from the same immutable revision as the CLI." in installer
+    assert "RUSTY_V8_MIRROR=" not in installer
     packaged_launcher = (
         Path(__file__).parents[1] / "packaging" / "codex-launcher"
     ).read_text()
@@ -279,7 +280,7 @@ def test_installer_enables_code_mode_and_signs_macos_binary():
     assert 'agentroute-codex-build.XXXXXX' in installer
     assert 'trap cleanup_build EXIT HUP INT TERM' in installer
     assert "codex-provider-provenance.patch" not in installer
-    assert "provider-routing-v77" in installer
+    assert "provider-routing-v78" in installer
     assert "--locked --profile" in installer
     assert 'AR="${AR:-/usr/bin/ar}"' in installer
     assert 'RANLIB="${RANLIB:-/usr/bin/ranlib}"' in installer

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.5.97 — 2026-12-11
+
+- Port the native runtime to stable Codex 0.177.2 (runtime v78), retaining upstream's
+  Persistent reasoning mode and replacing duplicate fork behavior with upstream equivalents.
+- Build the CLI and Code Mode host from the same pinned source revision.
+- Keep live review routing tied to the captured backend and account, validate destination
+  safety requirements before provider normalization, and retain selected OAuth profiles.
+
+
 - Add `agentroute gateway serve`, an authenticated OpenAI Responses endpoint for apps other than
   Codex. Clients pick `agentroute/auto` to let the router choose the tier and provider,
   `agentroute/<tier>` to fix the tier, or `<backend>/<tier>` to pin a backend. Requests are

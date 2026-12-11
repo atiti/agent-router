@@ -1,8 +1,8 @@
 # Releasing AgentRoute
 
-AgentRoute releases patched open-source Codex binaries, the AgentRoute wheel, a matching official
-Code Mode host, checksums, and build-provenance attestations. They never contain ChatGPT.app,
-credentials, user configuration, transcripts, or audit data.
+AgentRoute releases patched open-source Codex binaries, the AgentRoute wheel, a Code Mode host
+built from the same Codex source revision, checksums, and build-provenance attestations. They never
+contain ChatGPT.app, credentials, user configuration, transcripts, or audit data.
 
 For the upstream mirror, downstream development branch, and stable-release port workflow,
 see [Maintaining the Codex fork](codex-fork.md).
@@ -11,8 +11,9 @@ see [Maintaining the Codex fork](codex-fork.md).
 
 1. Let CI pass, including the pinned commit-stack check and wheel-content check.
 2. Run `scripts/check_upstream.sh <candidate-codex-tag>` and review every rebase conflict
-   and the resulting `range-diff`. Update the immutable fork/upstream pins and matching
-   Code Mode host version together; keep upstream's real CLI version unchanged.
+   and the resulting `range-diff`. Update the immutable fork/upstream commit pins together.
+   There is no separate Code Mode host version pin: the host is built from the same pinned source
+   revision as the CLI. Keep upstream's real CLI version unchanged.
 3. Test GPT subscription, Azure, and DeepSeek turns; a provider switch; a tool continuation; an
    automatic approval review; a subagent route; compaction; and a resumed mixed-provider session.
    When the bridge changed, also run `agentroute claude install`, `agentroute claude check`, and

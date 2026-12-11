@@ -17,14 +17,13 @@ cleanup_build() {
 }
 trap cleanup_build EXIT HUP INT TERM
 AGENTROUTE_BUILD_PROFILE=${AGENTROUTE_BUILD_PROFILE:-dev-small}
-AGENTROUTE_CODEX_COMMIT=5300120d2560dee8c7e3cb15216f17d091d27935
-AGENTROUTE_CODEX_UPSTREAM=3d86e43b075adeba2193ec5c22ac92f55afd82e6
+AGENTROUTE_CODEX_COMMIT=d45b1dcba7a9c37618b0ba136ba17f693b9d0085
+AGENTROUTE_CODEX_UPSTREAM=50f488a05be806686c5a512dd32044d8ded0b3ac
 AGENTROUTE_CODEX_REPOSITORY=https://github.com/atiti/codex.git
-AGENTROUTE_CODE_MODE_HOST_VERSION=${AGENTROUTE_CODE_MODE_HOST_VERSION:-0.172.0}
-AGENTROUTE_BUILD_ID="$AGENTROUTE_CODEX_COMMIT-provider-routing-v77"
+AGENTROUTE_BUILD_ID="$AGENTROUTE_CODEX_COMMIT-provider-routing-v78"
 AGENTROUTE_BUILD_ID_FILE="$AGENTROUTE_HOME_DIR/build-id"
 
-for command_name in git cargo uv npm; do
+for command_name in git cargo uv; do
     if ! command -v "$command_name" >/dev/null 2>&1; then
         printf 'Missing required command: %s\n' "$command_name" >&2
         exit 1
@@ -88,47 +87,32 @@ if [ ! -x "$AGENTROUTE_BIN_DIR/codex-bin" ] \
     || [ ! -x "$AGENTROUTE_BIN_DIR/codex-code-mode-host" ] \
     || [ "$AGENTROUTE_INSTALLED_BUILD_ID" != "$AGENTROUTE_BUILD_ID" ]; then
     AGENTROUTE_SOURCE_CODE_MODE_HOST=${AGENTROUTE_CODE_MODE_HOST:-}
-    AGENTROUTE_CODE_MODE_HOST_TMP=
+    (
+        cd "$AGENTROUTE_CODEX_SOURCE/codex-rs"
+        set -- -p codex-cli --bin codex
+        if [ -z "$AGENTROUTE_SOURCE_CODE_MODE_HOST" ]; then
+            # Use the companion from the same immutable revision as the CLI.
+            set -- "$@" -p codex-code-mode-host --bin codex-code-mode-host
+        fi
+        # The AgentRoute 'ar' alias can shadow the system archiver. Use the
+        # checkout's pinned Rust toolchain even if Homebrew cargo is on PATH.
+        export AR="${AR:-/usr/bin/ar}" RANLIB="${RANLIB:-/usr/bin/ranlib}"
+        export CARGO_TARGET_DIR="$AGENTROUTE_CODEX_TARGET" CARGO_INCREMENTAL=0
+        export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
+        if command -v rustup >/dev/null 2>&1; then
+            rustup run "$(rustup show active-toolchain | cut -d ' ' -f 1)" cargo build \
+                --locked --profile "$AGENTROUTE_BUILD_PROFILE" "$@"
+        else
+            cargo build --locked --profile "$AGENTROUTE_BUILD_PROFILE" "$@"
+        fi
+    )
     if [ -z "$AGENTROUTE_SOURCE_CODE_MODE_HOST" ]; then
-        case "$(uname -s)" in
-            Darwin) AGENTROUTE_NPM_PLATFORM=darwin ;;
-            Linux) AGENTROUTE_NPM_PLATFORM=linux ;;
-            *)
-                printf 'AgentRoute cannot install Code Mode on unsupported platform %s.\n' "$(uname -s)" >&2
-                exit 1
-                ;;
-        esac
-        case "$(uname -m)" in
-            arm64|aarch64) AGENTROUTE_NPM_ARCH=arm64 ;;
-            x86_64|amd64) AGENTROUTE_NPM_ARCH=x64 ;;
-            *)
-                printf 'AgentRoute cannot install Code Mode on unsupported architecture %s.\n' "$(uname -m)" >&2
-                exit 1
-                ;;
-        esac
-        AGENTROUTE_CODE_MODE_HOST_TMP=$(mktemp -d "${TMPDIR:-/tmp}/agentroute-code-mode-host.XXXXXX")
-        AGENTROUTE_CODE_MODE_HOST_PACKAGE=$(npm pack \
-            "@openai/codex@$AGENTROUTE_CODE_MODE_HOST_VERSION-$AGENTROUTE_NPM_PLATFORM-$AGENTROUTE_NPM_ARCH" \
-            --pack-destination "$AGENTROUTE_CODE_MODE_HOST_TMP")
-        tar -xzf "$AGENTROUTE_CODE_MODE_HOST_TMP/$AGENTROUTE_CODE_MODE_HOST_PACKAGE" \
-            -C "$AGENTROUTE_CODE_MODE_HOST_TMP"
-        AGENTROUTE_SOURCE_CODE_MODE_HOST=$(find "$AGENTROUTE_CODE_MODE_HOST_TMP/package/vendor" \
-            -type f -name codex-code-mode-host -perm -111 -print -quit)
+        AGENTROUTE_SOURCE_CODE_MODE_HOST="$AGENTROUTE_CODEX_TARGET/$AGENTROUTE_BUILD_PROFILE/codex-code-mode-host"
     fi
     if [ ! -x "$AGENTROUTE_SOURCE_CODE_MODE_HOST" ]; then
         printf 'No executable Code Mode host was found.\n' >&2
         exit 1
     fi
-    # AgentRoute's `ar` command can shadow the system archiver required by
-    # Rust native build scripts, so pass the system tool paths explicitly.
-    AR="${AR:-/usr/bin/ar}" \
-    RANLIB="${RANLIB:-/usr/bin/ranlib}" \
-    CARGO_TARGET_DIR="$AGENTROUTE_CODEX_TARGET" \
-    CARGO_INCREMENTAL=0 \
-    CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2} \
-        cargo build --manifest-path "$AGENTROUTE_CODEX_SOURCE/codex-rs/Cargo.toml" \
-        --locked --profile "$AGENTROUTE_BUILD_PROFILE" \
-        -p codex-cli --bin codex
 
     AGENTROUTE_STAGED_CODEX="$AGENTROUTE_CODEX_TARGET/$AGENTROUTE_BUILD_PROFILE/codex-agentroute-staged"
     cp "$AGENTROUTE_CODEX_TARGET/$AGENTROUTE_BUILD_PROFILE/codex" "$AGENTROUTE_STAGED_CODEX"
@@ -160,9 +144,6 @@ install_binary(
     printf '%s\n' "$AGENTROUTE_BUILD_ID" >"$AGENTROUTE_BUILD_ID_FILE"
     if [ "${AGENTROUTE_KEEP_BUILD:-0}" != 1 ]; then
         rm -rf "$AGENTROUTE_CODEX_TARGET"
-    fi
-    if [ -n "$AGENTROUTE_CODE_MODE_HOST_TMP" ]; then
-        rm -rf "$AGENTROUTE_CODE_MODE_HOST_TMP"
     fi
 fi
 
