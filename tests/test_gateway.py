@@ -1,6 +1,8 @@
+import base64
 import json
 import stat
 import threading
+import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -8,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agentroute import gateway_chatgpt
 from agentroute.config import default_config
 from agentroute.gateway import (
     GatewayRequestError,
@@ -30,6 +33,14 @@ class RecordingRouter:
         return SimpleNamespace(
             backend=self.backend, tier=Tier.SMART, model="routed-model", reasoning_effort="high"
         )
+
+
+real_login_available = gateway_chatgpt.login_available
+
+
+@pytest.fixture(autouse=True)
+def no_chatgpt_login(monkeypatch):
+    monkeypatch.setattr(gateway_chatgpt, "login_available", lambda: False)
 
 
 def deepseek_config(monkeypatch, base_url="https://api.deepseek.com"):
@@ -168,3 +179,107 @@ def test_requests_are_authenticated_rewritten_and_streamed(monkeypatch):
     finally:
         gateway.shutdown()
         upstream.shutdown()
+
+
+def fake_token(expires_in):
+    claims = json.dumps({"exp": time.time() + expires_in}).encode()
+    return "h." + base64.urlsafe_b64encode(claims).decode().rstrip("=") + ".s"
+
+
+def write_login(home, expires_in, token_name="access"):
+    (home / "auth.json").write_text(
+        json.dumps(
+            {
+                "auth_mode": "chatgpt",
+                "tokens": {
+                    "access_token": fake_token(expires_in) + token_name,
+                    "account_id": "acct-1",
+                    "refresh_token": "never-read",
+                },
+            }
+        )
+    )
+
+
+def test_subscription_body_adapts_general_clients():
+    body = {"model": "m", "input": [], "temperature": 0.2, "max_output_tokens": 50, "tools": []}
+    adapted = gateway_chatgpt.subscription_body(body)
+    assert adapted == {
+        "model": "m",
+        "input": [],
+        "tools": [],
+        "stream": True,
+        "store": False,
+        "instructions": "",
+    }
+    with pytest.raises(ValueError, match="streaming"):
+        gateway_chatgpt.subscription_body({"stream": False})
+
+
+def test_subscription_is_served_only_with_a_chatgpt_login(monkeypatch, tmp_path):
+    monkeypatch.setattr(gateway_chatgpt, "login_available", real_login_available)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    assert not gateway_chatgpt.login_available()
+    write_login(tmp_path, 3600)
+    assert gateway_chatgpt.login_available()
+    config = default_config()
+    target = resolve_target(config, RecordingRouter(), "gpt/smart", {})
+    assert target.subscription and target.base_url == gateway_chatgpt.CHATGPT_BASE_URL
+    assert target.model == config.backends["gpt"].tiers["smart"].model
+
+
+def test_live_token_is_used_without_starting_codex(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    write_login(tmp_path, 3600)
+    monkeypatch.setattr(
+        gateway_chatgpt, "_CodexAppServer", lambda *a, **k: pytest.fail("refresh not needed")
+    )
+    headers = gateway_chatgpt.request_headers(gateway_chatgpt.current_login())
+    assert headers["chatgpt-account-id"] == "acct-1"
+    assert headers["Authorization"].startswith("Bearer ")
+
+
+def test_expiring_token_is_refreshed_by_codex_then_reread(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    write_login(tmp_path, 60, "old")
+    refreshed = []
+
+    class FakeCodex:
+        def __init__(self, binary):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def request(self, method, params):
+            refreshed.append(method)
+            write_login(tmp_path, 3600, "new")
+
+    monkeypatch.setattr(gateway_chatgpt, "_CodexAppServer", FakeCodex)
+    login = gateway_chatgpt.current_login()
+    assert refreshed == ["model/list"] and login.access_token.endswith("new")
+
+
+def test_refresh_that_leaves_an_expired_token_fails(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    write_login(tmp_path, -5)
+
+    class IdleCodex:
+        def __init__(self, binary):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def request(self, method, params):
+            pass
+
+    monkeypatch.setattr(gateway_chatgpt, "_CodexAppServer", IdleCodex)
+    with pytest.raises(gateway_chatgpt.ChatGptLoginError, match="expired"):
+        gateway_chatgpt.current_login()

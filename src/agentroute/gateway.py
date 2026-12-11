@@ -10,10 +10,9 @@ existing endpoint. Clients choose one of these model names:
 - ``agentroute/<tier>``: the router picks the provider for a fixed tier.
 - ``<backend>/<tier>``: a pinned backend and tier, for example ``claude/smart``.
 
-Only backends with an HTTP base URL can be served. The ChatGPT subscription
-backend has none: Codex owns and rotates those tokens, so the gateway treats it
-as unavailable and the router's provider selection falls through to the next
-candidate.
+Backends with an HTTP base URL are served directly. The ChatGPT subscription
+(``gpt``) is served from the Codex login: the gateway reads Codex's access token
+and has Codex refresh it, and never writes the login file.
 """
 
 from __future__ import annotations
@@ -30,6 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from . import gateway_chatgpt
 from .config import AppConfig, agentroute_home, load_config
 from .grok_bridge import MissingCredential, open_upstream, read_managed_credential
 from .models import RouteContext
@@ -59,6 +59,7 @@ class GatewayTarget:
     base_url: str
     api_key: str | None
     api_key_header: str
+    subscription: bool = False
 
 
 def gateway_key_path() -> Path:
@@ -83,12 +84,15 @@ def load_or_create_gateway_key(path: Path | None = None) -> str:
 
 
 def servable_backends(config: AppConfig) -> list[str]:
-    """Enabled, ready backends that expose an HTTP endpoint the gateway can call."""
-    return [
+    """Enabled, ready backends the gateway can call over HTTP."""
+    names = [
         name
         for name, backend in config.backends.items()
         if backend.base_url and backend_readiness(config, name)[0]
     ]
+    if gateway_chatgpt.login_available():
+        names.insert(0, gateway_chatgpt.CHATGPT_BACKEND)
+    return names
 
 
 def gateway_model_ids(config: AppConfig) -> list[str]:
@@ -172,6 +176,17 @@ def resolve_target(
         backend_name, target_tier = prefix, tier
         target_model, effort = targets[tier].model, targets[tier].reasoning_effort
     backend = config.backends[backend_name]
+    if backend_name == gateway_chatgpt.CHATGPT_BACKEND:
+        return GatewayTarget(
+            backend=backend_name,
+            tier=target_tier,
+            model=target_model,
+            reasoning_effort=effort,
+            base_url=gateway_chatgpt.CHATGPT_BASE_URL,
+            api_key=None,
+            api_key_header="authorization",
+            subscription=True,
+        )
     return GatewayTarget(
         backend=backend_name,
         tier=target_tier,
@@ -206,6 +221,8 @@ def normalized_input(items: Any) -> Any:
 
 def upstream_body(body: dict[str, Any], target: GatewayTarget) -> dict[str, Any]:
     forwarded = dict(body, model=target.model, input=normalized_input(body.get("input")))
+    if target.subscription:
+        forwarded = gateway_chatgpt.subscription_body(forwarded)
     reasoning = dict(forwarded.get("reasoning") or {})
     if target.reasoning_effort and not reasoning.get("effort"):
         reasoning["effort"] = target.reasoning_effort
@@ -215,7 +232,9 @@ def upstream_body(body: dict[str, Any], target: GatewayTarget) -> dict[str, Any]
 
 def upstream_request(body: dict[str, Any], target: GatewayTarget) -> urllib.request.Request:
     headers = {"Content-Type": "application/json", "Accept": "text/event-stream, application/json"}
-    if target.api_key:
+    if target.subscription:
+        headers.update(gateway_chatgpt.request_headers(gateway_chatgpt.current_login()))
+    elif target.api_key:
         if target.api_key_header.lower() == "authorization":
             headers["Authorization"] = f"Bearer {target.api_key}"
         else:
@@ -324,6 +343,12 @@ class GatewayHandler(BaseHTTPRequestHandler):
             self.send_header("X-AgentRoute-Route", route)
             self.end_headers()
             self.wfile.write(detail)
+            return
+        except gateway_chatgpt.ChatGptLoginError as exc:
+            self._error(502, str(exc))
+            return
+        except ValueError as exc:
+            self._error(400, str(exc))
             return
         except OSError as exc:
             self._error(502, f"{target.backend} is unreachable: {exc}")
