@@ -95,11 +95,24 @@ def request_headers(login: ChatGptLogin) -> dict[str, str]:
     }
 
 
+def developer_role_for_system(items: Any) -> Any:
+    """The subscription endpoint rejects the system role but accepts developer."""
+    if not isinstance(items, list):
+        return items
+    return [
+        {**item, "role": "developer"}
+        if isinstance(item, dict) and item.get("role") == "system"
+        else item
+        for item in items
+    ]
+
+
 def subscription_body(body: dict[str, Any]) -> dict[str, Any]:
     """Adapt a general Responses request to what the subscription endpoint accepts."""
     if body.get("stream") is False:
         raise ValueError("The ChatGPT subscription route only supports streaming requests")
     adapted = {k: v for k, v in body.items() if k not in UNSUPPORTED_FIELDS}
+    adapted["input"] = developer_role_for_system(adapted.get("input"))
     adapted.update(stream=True, store=False)
     adapted.setdefault("instructions", "")
     return adapted
