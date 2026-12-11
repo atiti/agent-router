@@ -216,6 +216,12 @@ def test_subscription_body_adapts_general_clients():
         gateway_chatgpt.subscription_body({"stream": False})
 
 
+def test_subscription_body_sends_system_messages_as_developer_messages():
+    body = {"input": [{"role": "system", "content": "be terse"}, {"role": "user", "content": "hi"}]}
+    roles = [item["role"] for item in gateway_chatgpt.subscription_body(body)["input"]]
+    assert roles == ["developer", "user"]
+
+
 def test_subscription_is_served_only_with_a_chatgpt_login(monkeypatch, tmp_path):
     monkeypatch.setattr(gateway_chatgpt, "login_available", real_login_available)
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
