@@ -57,7 +57,8 @@ receipt's `yolo` block records the preset, requested, explicit and applied effor
 
 **Effort on continuation.** A YOLO continuation carries an effort only when it was an
 explicit user effort (`explicit_reasoning_effort` in the previous receipt) and the backend
-is unchanged. Otherwise the current backend's YOLO preset applies: a continuation that moves
+is unchanged. Persistent effort is also carried across backend changes; an unsupported
+fallback stops instead of silently abandoning persistent mode. Otherwise the current backend's YOLO preset applies: a continuation that moves
 from Grok (`xhigh`) to GPT runs Astra at `ultra`, and one that moves from GPT (`ultra`) to
 Grok runs `xhigh`.
 

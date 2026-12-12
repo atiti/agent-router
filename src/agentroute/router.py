@@ -1054,9 +1054,9 @@ class Router:
             if classifier_reasoning_effort or inherited_effort
             else target.reasoning_effort
         )
-        # A YOLO continuation carries only an explicit user effort, and only on the
-        # same backend; otherwise the backend's YOLO preset applies. The classifier
-        # never lowers YOLO effort.
+        # Carry explicit persistent effort across backends so unsupported fallbacks
+        # fail validation instead of silently abandoning persistent execution. Other
+        # explicit efforts carry only on the same backend.
         yolo_carried_effort = (
             context.previous_yolo_effort
             if proposed is Tier.YOLO
