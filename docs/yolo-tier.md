@@ -46,7 +46,7 @@ whole backend (`enabled: false`), or keep YOLO off everywhere with `policy.max_t
 (the default).
 
 Each target's effort, and then the final applied effort, is validated per provider family
-(GPT/Azure: `none`…`ultra`; Claude: `low`…`max`/`ultra` on effort-capable models; Grok:
+(GPT/Azure: `none`…`ultra`, plus `persistent` for GPT-6.3 Astra on GPT; Claude: `low`…`max`/`ultra` on effort-capable models; Grok:
 `low`…`xhigh`; other backends: operator-verified, not validated) and per model where
 capability data exists (a model declared with `reasoning: false` accepts no effort; there
 is no per-effort model data, so `ultra` is not restricted further). An unsupported pair is
@@ -57,7 +57,8 @@ receipt's `yolo` block records the preset, requested, explicit and applied effor
 
 **Effort on continuation.** A YOLO continuation carries an effort only when it was an
 explicit user effort (`explicit_reasoning_effort` in the previous receipt) and the backend
-is unchanged. Otherwise the current backend's YOLO preset applies: a continuation that moves
+is unchanged. Persistent effort is also carried across backend changes; an unsupported
+fallback stops instead of silently abandoning persistent mode. Otherwise the current backend's YOLO preset applies: a continuation that moves
 from Grok (`xhigh`) to GPT runs Astra at `ultra`, and one that moves from GPT (`ultra`) to
 Grok runs `xhigh`.
 

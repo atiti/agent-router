@@ -57,17 +57,41 @@ def test_explicit_yolo_routes_keep_provider_effort(config, prompt, backend, mode
     decision = route(config, prompt)
     assert not decision.capacity_blocked, decision.capacity_detail
     assert (decision.tier, decision.backend, decision.model, decision.reasoning_effort) == (
-        Tier.YOLO, backend, model, effort
+        Tier.YOLO,
+        backend,
+        model,
+        effort,
     )
     selected = decision.selection_receipt["selected"]
     assert (selected["tier"], selected["model"], selected["reasoning_effort"]) == (
-        "yolo", model, effort
+        "yolo",
+        model,
+        effort,
     )
     assert decision.selection_receipt["provider_selection"]["locked_by"] == "explicit_backend"
 
 
 def test_claude_ultra_becomes_provider_max():
     assert claude_effort("claude-fable-5-2", "ultra") == "max"
+
+
+def test_yolo_persistent_is_admitted_for_gpt_63_astra_only(config):
+    config.backends["gpt"].tiers["yolo"] = ModelTarget(
+        model="gpt-6.3-astra", reasoning_effort="ultra"
+    )
+    decision = route(config, "@gpt @yolo @persistent work on this")
+    assert not decision.capacity_blocked, decision.capacity_detail
+    assert (decision.model, decision.reasoning_effort) == ("gpt-6.3-astra", "persistent")
+    config.backends["gpt"].tiers["yolo"] = ModelTarget(
+        model="gpt-6.2-astra", reasoning_effort="ultra"
+    )
+    assert route(config, "@gpt @yolo @persistent work on this").capacity_blocked
+
+
+def test_yolo_explicit_model_cannot_bypass_persistent_validation(config):
+    decision = route(config, "@gpt @yolo @model:gpt-6.2-astra @persistent test")
+    assert decision.capacity_blocked
+    assert "unsupported_effort:gpt-6.2-astra/persistent" in decision.capacity_detail
 
 
 def test_grok_yolo_equals_max(config):
@@ -136,7 +160,9 @@ def test_azure_is_reached_only_after_subscriptions_are_ineligible(config, monkey
     decision = route(config, "@yolo solve this difficult problem")
     assert not decision.capacity_blocked, decision.capacity_detail
     assert (decision.backend, decision.model, decision.reasoning_effort) == (
-        "azure", "dev-gpt-6-astra", "ultra"
+        "azure",
+        "dev-gpt-6-astra",
+        "ultra",
     )
     assert decision.selection_receipt["provider_selection"]["selection_pool"] == "yolo_azure"
 
@@ -177,8 +203,43 @@ def test_session_pin_is_binding_for_yolo_continuation(config):
         previous_yolo_opt_in="explicit_tag",
     )
     assert (decision.tier, decision.backend, decision.model) == (
-        Tier.YOLO, "claude", "claude-fable-5-2"
+        Tier.YOLO,
+        "claude",
+        "claude-fable-5-2",
     )
+
+
+def test_persistent_continuation_cannot_silently_change_backend_effort(config):
+    decision = route(
+        config,
+        "continue",
+        sticky_backend="claude",
+        current_tier=Tier.YOLO,
+        previous_task_tier=Tier.YOLO,
+        previous_yolo_opt_in="explicit_tag",
+        previous_yolo_backend="gpt",
+        previous_yolo_effort="persistent",
+    )
+    assert decision.capacity_blocked
+    assert "unsupported_effort" in decision.capacity_detail
+
+
+def test_persistent_continuation_blocks_unverified_backend(config):
+    config.backends["deepseek"].tiers["yolo"] = ModelTarget(
+        model="deepseek-chat", reasoning_effort="high"
+    )
+    decision = route(
+        config,
+        "continue",
+        sticky_backend="deepseek",
+        current_tier=Tier.YOLO,
+        previous_task_tier=Tier.YOLO,
+        previous_yolo_opt_in="explicit_tag",
+        previous_yolo_backend="gpt",
+        previous_yolo_effort="persistent",
+    )
+    assert decision.capacity_blocked
+    assert "unsupported_effort:deepseek-chat/persistent" in decision.capacity_detail
 
 
 def test_account_yolo_override_and_unsupported_account_target(config):
@@ -229,6 +290,37 @@ def test_hook_continuation_keeps_yolo_and_new_task_exits(tmp_path):
     assert store.latest_route("same-thread", "root", None)["selected_tier"] == "max"
     invoke(config, store, "ok continue", model="gpt-6.2-astra", turn_id="t4")
     assert store.latest_route("same-thread", "root", None)["selected_tier"] != "yolo"
+
+
+@pytest.mark.parametrize("blocked_prompt", [
+    "@gpt @yolo @model:gpt-6.2-astra @persistent test",
+    "@deepseek @yolo test",
+])
+def test_blocked_route_does_not_forget_prior_persistent_turn(tmp_path, blocked_prompt):
+    config = default_config()
+    config.enabled = True
+    config.policy.max_tier = "yolo"
+    config.backends["gpt"].tiers["yolo"] = ModelTarget(
+        model="gpt-6.3-astra", reasoning_effort="ultra"
+    )
+    store = AuditStore(tmp_path / "audit.db")
+    first = invoke(config, store, "@gpt @yolo @persistent work on this", turn_id="t1")
+    assert first["continue"] is True
+    second = invoke(
+        config,
+        store,
+        blocked_prompt,
+        model="gpt-6.3-astra",
+        turn_id="t2",
+    )
+    assert second["continue"] is False
+    third = invoke(config, store, "continue", model="gpt-6.3-astra", turn_id="t3")
+    row = store.latest_route("same-thread", "root", None)
+    receipt = json.loads(row["selection_receipt"])["yolo"]
+    assert receipt["explicit_reasoning_effort"] == "persistent"
+    assert third["continue"] is True
+    assert receipt["applied_reasoning_effort"] == "persistent"
+    assert receipt["backend"] == "gpt"
 
 
 # --- Blocked attempts never leave the thread in YOLO --------------------------------
