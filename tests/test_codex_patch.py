@@ -54,10 +54,7 @@ def test_native_patch_is_packaged():
     assert "inspect_input_hooks(&sess, &turn_context, &input).await" in content
     assert "model_info_for_provider_compatibility" in content
     assert "new_turn_reapplies_provider_tool_compatibility_after_model_resolution" in content
-    assert (
-        "new_turn_without_provider_tool_compatibility_preserves_fallback_metadata"
-        in content
-    )
+    assert "new_turn_without_provider_tool_compatibility_preserves_fallback_metadata" in content
     assert "direct_provider_compatibility_hides_code_mode_exec" in content
     assert "client_session: &mut ModelClientSession" in content
     assert "run_inline_auto_compact_task" in content
@@ -176,13 +173,18 @@ def test_installer_preserves_dirty_source_before_upstream_upgrade(tmp_path):
     (source / "source.rs").write_text("additional local edits\n")
     (source / "local-note.txt").write_text("preserve untracked work\n")
     installer = (Path(__file__).parents[1] / "scripts/install.sh").read_text()
-    start = installer.index('# A pristine, immutable fork revision')
-    end = installer.index('# End immutable source preparation.', start)
-    env = {**os.environ, "AGENTROUTE_CODEX_SOURCE": str(source),
-           "AGENTROUTE_CODEX_COMMIT": new, "AGENTROUTE_CODEX_UPSTREAM": old,
-           "AGENTROUTE_CODEX_REPOSITORY": str(origin)}
-    dirty = subprocess.run(["sh", "-eu", "-c", installer[start:end]], env=env,
-                           capture_output=True, text=True)
+    start = installer.index("# A pristine, immutable fork revision")
+    end = installer.index("# End immutable source preparation.", start)
+    env = {
+        **os.environ,
+        "AGENTROUTE_CODEX_SOURCE": str(source),
+        "AGENTROUTE_CODEX_COMMIT": new,
+        "AGENTROUTE_CODEX_UPSTREAM": old,
+        "AGENTROUTE_CODEX_REPOSITORY": str(origin),
+    }
+    dirty = subprocess.run(
+        ["sh", "-eu", "-c", installer[start:end]], env=env, capture_output=True, text=True
+    )
     assert dirty.returncode != 0
     assert "dirty" in dirty.stderr
     assert git(source, "rev-parse", "HEAD") == old
@@ -191,8 +193,13 @@ def test_installer_preserves_dirty_source_before_upstream_upgrade(tmp_path):
     assert git(source, "show", ":source.rs") == "old AgentRoute patches"
     git(source, "add", ".")
     git(source, "commit", "-m", "preserved local work")
-    subprocess.run(["sh", "-eu", "-c", installer[start:end]], env=env,
-                   check=True, capture_output=True, text=True)
+    subprocess.run(
+        ["sh", "-eu", "-c", installer[start:end]],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
     assert git(source, "rev-parse", "HEAD") == new
     assert git(source, "status", "--porcelain") == ""
 
@@ -218,16 +225,26 @@ def test_installer_prepares_fresh_clone_at_pinned_revision(tmp_path):
     git("commit", "-am", "newer")
     installer = (Path(__file__).parents[1] / "scripts/install.sh").read_text()
     start = installer.index('if [ ! -d "$AGENTROUTE_CODEX_SOURCE/.git" ]; then')
-    end = installer.index('# End immutable source preparation.', start)
-    env = {**os.environ, "AGENTROUTE_CODEX_SOURCE": str(source),
-           "AGENTROUTE_CODEX_COMMIT": pinned, "AGENTROUTE_CODEX_UPSTREAM": pinned,
-           "AGENTROUTE_CODEX_REPOSITORY": str(origin)}
-    subprocess.run(["sh", "-eu", "-c", installer[start:end]], env=env,
-                   check=True, capture_output=True, text=True)
+    end = installer.index("# End immutable source preparation.", start)
+    env = {
+        **os.environ,
+        "AGENTROUTE_CODEX_SOURCE": str(source),
+        "AGENTROUTE_CODEX_COMMIT": pinned,
+        "AGENTROUTE_CODEX_UPSTREAM": pinned,
+        "AGENTROUTE_CODEX_REPOSITORY": str(origin),
+    }
+    subprocess.run(
+        ["sh", "-eu", "-c", installer[start:end]],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
     assert (source / "source.rs").read_text() == "pinned source\n"
-    assert subprocess.check_output(
-        ["git", "-C", str(source), "status", "--porcelain"], text=True
-    ) == ""
+    assert (
+        subprocess.check_output(["git", "-C", str(source), "status", "--porcelain"], text=True)
+        == ""
+    )
 
 
 def test_install_binary_atomically_replaces_destination(tmp_path, monkeypatch):
@@ -267,9 +284,7 @@ def test_installer_enables_code_mode_and_signs_macos_binary():
     assert 'set -- "$@" -p codex-code-mode-host --bin codex-code-mode-host' in installer
     assert "Use the companion from the same immutable revision as the CLI." in installer
     assert "RUSTY_V8_MIRROR=" not in installer
-    packaged_launcher = (
-        Path(__file__).parents[1] / "packaging" / "codex-launcher"
-    ).read_text()
+    packaged_launcher = (Path(__file__).parents[1] / "packaging" / "codex-launcher").read_text()
     assert "classifier refresh" in packaged_launcher
     assert 'cp "$AGENTROUTE_PROJECT_ROOT/packaging/codex-launcher"' in installer
     assert "codesign --force --deep --sign -" in installer
@@ -277,8 +292,8 @@ def test_installer_enables_code_mode_and_signs_macos_binary():
     assert '"$AGENTROUTE_STAGED_CODEX" --version' in installer
     assert "codex-code-mode-host.entitlements.plist" in installer
     assert "code_mode_smoke.py" in installer
-    assert 'agentroute-codex-build.XXXXXX' in installer
-    assert 'trap cleanup_build EXIT HUP INT TERM' in installer
+    assert "agentroute-codex-build.XXXXXX" in installer
+    assert "trap cleanup_build EXIT HUP INT TERM" in installer
     assert "codex-provider-provenance.patch" not in installer
     assert "provider-routing-v78" in installer
     assert "--locked --profile" in installer
@@ -289,24 +304,14 @@ def test_installer_enables_code_mode_and_signs_macos_binary():
     assert "reset --hard" not in installer
     assert "AGENTROUTE_PATCHES" not in installer
     assert "https://github.com/atiti/codex.git" in installer
-    assert "routed_turn_model_provider" in "\n".join(
-        path.read_text() for path in patch_paths()
-    )
+    assert "routed_turn_model_provider" in "\n".join(path.read_text() for path in patch_paths())
     assert "model_with_provider_display_name" in "\n".join(
         path.read_text() for path in patch_paths()
     )
-    assert "reviewerFallbackProfiles" in "\n".join(
-        path.read_text() for path in patch_paths()
-    )
-    assert "ReviewerFallbackReady" in "\n".join(
-        path.read_text() for path in patch_paths()
-    )
-    assert "APPROVAL REVIEWER FALLBACK" in "\n".join(
-        path.read_text() for path in patch_paths()
-    )
-    assert "0.155.0-alpha.2.6" in "\n".join(
-        path.read_text() for path in patch_paths()
-    )
+    assert "reviewerFallbackProfiles" in "\n".join(path.read_text() for path in patch_paths())
+    assert "ReviewerFallbackReady" in "\n".join(path.read_text() for path in patch_paths())
+    assert "APPROVAL REVIEWER FALLBACK" in "\n".join(path.read_text() for path in patch_paths())
+    assert "0.155.0-alpha.2.6" in "\n".join(path.read_text() for path in patch_paths())
     assert "Recover interrupted custom calls in debug builds too." in "\n".join(
         path.read_text() for path in patch_paths()
     )
@@ -314,3 +319,45 @@ def test_installer_enables_code_mode_and_signs_macos_binary():
         'AGENTROUTE_SOURCE_CODE_MODE_HOST" != "$AGENTROUTE_BIN_DIR/codex-code-mode-host'
     )
     assert same_host_guard in installer
+
+
+def test_installer_bootstraps_checkout_toolchain_without_active_toolchain(tmp_path):
+    root = Path(__file__).parents[1]
+    installer = (root / "scripts/install.sh").read_text()
+    start = installer.index("        if command -v rustup >/dev/null 2>&1; then")
+    end = installer.index("\n    )", start)
+    (tmp_path / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.99.1"\n')
+    binary = tmp_path / "bin"
+    binary.mkdir()
+    rustup = binary / "rustup"
+    rustup.write_text(
+        '#!/bin/sh\nif [ "$1" != run ] || [ "$2" != --install ] || [ "$3" != 1.99.1 ]; then exit 42; fi\nprintf "%s\\n" "$@" > "$RECEIPT"\n'
+    )
+    rustup.chmod(0o755)
+    receipt = tmp_path / "receipt"
+    env = {
+        **os.environ,
+        "PATH": str(binary) + os.pathsep + os.environ["PATH"],
+        "RECEIPT": str(receipt),
+        "AGENTROUTE_BUILD_PROFILE": "dev-small",
+    }
+    subprocess.run(
+        ["sh", "-eu", "-c", installer[start:end], "install", "-p", "codex-cli", "--bin", "codex"],
+        cwd=tmp_path,
+        env=env,
+        check=True,
+    )
+    assert receipt.read_text().splitlines() == [
+        "run",
+        "--install",
+        "1.99.1",
+        "cargo",
+        "build",
+        "--locked",
+        "--profile",
+        "dev-small",
+        "-p",
+        "codex-cli",
+        "--bin",
+        "codex",
+    ]

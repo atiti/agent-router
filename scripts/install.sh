@@ -100,7 +100,9 @@ if [ ! -x "$AGENTROUTE_BIN_DIR/codex-bin" ] \
         export CARGO_TARGET_DIR="$AGENTROUTE_CODEX_TARGET" CARGO_INCREMENTAL=0
         export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
         if command -v rustup >/dev/null 2>&1; then
-            rustup run "$(rustup show active-toolchain | cut -d ' ' -f 1)" cargo build \
+            AGENTROUTE_RUST_TOOLCHAIN=$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml)
+            test -n "$AGENTROUTE_RUST_TOOLCHAIN"
+            rustup run --install "$AGENTROUTE_RUST_TOOLCHAIN" cargo build \
                 --locked --profile "$AGENTROUTE_BUILD_PROFILE" "$@"
         else
             cargo build --locked --profile "$AGENTROUTE_BUILD_PROFILE" "$@"
