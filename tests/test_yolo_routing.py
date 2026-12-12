@@ -459,3 +459,43 @@ def test_successful_yolo_then_continue_keeps_yolo(tmp_path):
     row = store.latest_route("same-thread", "root", None)
     assert row["selected_tier"] == "yolo"
     assert json.loads(row["selection_receipt"])["yolo"]["opt_in_source"] == "continuation"
+
+
+@pytest.mark.parametrize("capacity_blocked", [False, True])
+def test_wait_wake_preserves_persistent_route(tmp_path, monkeypatch, capacity_blocked):
+    from agentroute import waits
+
+    config = default_config()
+    config.enabled = True
+    config.policy.max_tier = "yolo"
+    config.backends["gpt"].tiers["yolo"] = ModelTarget(
+        model="gpt-6.3-astra", reasoning_effort="ultra"
+    )
+    store = AuditStore(tmp_path / "audit.db")
+    assert invoke(config, store, "@gpt @yolo @persistent work", turn_id="first")["continue"]
+    previous = store.latest_route("same-thread")
+    wait = {
+        "id": "w-aabb0011",
+        "thread_id": "same-thread",
+        "kind": "external",
+        "delivery": {"state": "unknown"},
+    }
+    monkeypatch.setattr(waits, "find", lambda _: [wait])
+    if capacity_blocked:
+        config.policy.max_tier = "max"
+    result = invoke(config, store, waits.wake_text(wait), turn_id="wake")
+    if capacity_blocked:
+        assert result["continue"] is False
+        assert "No substitute model was run" in result["stopReason"]
+        assert store.latest_route("same-thread")["id"] == previous["id"]
+    else:
+        route_output = result["hookSpecificOutput"]
+        assert result["continue"] is True
+        assert route_output["requireAppliedRoute"] is True
+        assert route_output["model"] == "gpt-6.3-astra"
+        assert route_output["reasoningEffort"] == "persistent"
+        current = store.latest_route("same-thread")
+        assert current["selected_tier"] == "yolo"
+        assert json.loads(current["selection_receipt"])["wait_resume"] == {
+            "wait_id": wait["id"], "previous_route_id": previous["id"]
+        }

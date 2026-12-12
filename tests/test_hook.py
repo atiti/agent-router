@@ -1465,6 +1465,21 @@ def test_manual_claude_profile_routes_and_strips_the_profile_handle(tmp_path, mo
     assert completed["answer_model_mismatch"] == 0
 
 
+    from agentroute import waits
+
+    wait = {
+        "id": "w-aabb0012", "thread_id": "same-thread", "kind": "external",
+        "delivery": {"state": "queued"},
+    }
+    monkeypatch.setattr(waits, "find", lambda _: [wait])
+    wake = invoke(
+        config, store, waits.wake_text(wait), model="claude-fable-5-2",
+        model_provider="agentroute-claude", turn_id="wake",
+    )
+    assert wake["continue"] is True
+    assert wake["hookSpecificOutput"]["model"] == "claude-fable-5-2@agentroute-profile-second"
+
+
 @pytest.mark.parametrize(
     "actual_model",
     [

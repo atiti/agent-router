@@ -816,31 +816,31 @@ def _delivery_ready_at(delivery: dict[str, Any]) -> float:
         count = delivery.get(counter, 0)
         return delivery.get(timestamp, 0) + min(300, 5 * 2 ** min(count, 6)) if count else 0
 
-    # Failures before turn/start may leave the attempt counter at zero.
+    # Failures before enqueue may leave the attempt counter at zero.
     return max(retry_at("attempts", "at"), retry_at("failures", "failed_at"))
 
 
 def deliver(
     wait: dict[str, Any], client_factory: Callable[[], Any], now: float | None = None
 ) -> str:
-    """Start one turn for a fired wait and reactivate a goal this wait paused."""
+    """Queue one idle-only wake and reactivate an owned pause after admission."""
+    from .shared_server import SharedServerRpcError
+
     now = time.time() if now is None else now
     delivery = wait["delivery"]
     if wait["state"] != "fired":
         return wait["state"]
-    # An ambiguous direct admission must reconcile on its original route even
-    # if this thread has since enrolled in the supervisor inbox.
-    if delivery["state"] not in {"delivered", "unknown"}:
+    # Submitted wakes reconcile on their original route, even after inbox enrollment.
+    submitted_states = {"queued", "unknown"}
+    if delivery["state"] not in submitted_states | {"delivered"}:
         owner = deliver_supervisor_inbox(wait, now)
         if owner is not None:
             if owner == "delivered":
                 release_goal(find(wait["id"])[0], client_factory, now)
             return owner
-    if delivery["state"] != "delivered":
         if now < _delivery_ready_at(delivery):
             return "backoff"
-        if delivery["state"] != "unknown" and delivery["attempts"] >= MAX_DELIVERY_ATTEMPTS:
-
+        if delivery["attempts"] >= MAX_DELIVERY_ATTEMPTS:
             def give_up(current: dict[str, Any]) -> None:
                 current["delivery"]["state"] = "failed"
                 current["state"] = "undeliverable"
@@ -853,79 +853,76 @@ def deliver(
         scan["exhausted"] = False
     try:
         with client_factory() as client:
-            if delivery["state"] == "unknown":
-                if now - delivery.get("reconciled_at", 0) < WAKE_RECONCILE_INTERVAL:
-                    return "unknown_hold"
-                phase = "reconcile"
-                turn_id = _scan_wake_history(client, wait, scan)
-
-                def reconcile(current: dict[str, Any]) -> None:
-                    # Preserve a retirement recorded while history was being read.
-                    if current["state"] != "fired" or current["delivery"]["state"] != "unknown":
-                        return
-                    current["delivery"].update(history_scan=scan, reconciled_at=now)
-                    if turn_id:
-                        current["delivery"].update(
-                            state="delivered", at=now, mode="reconciled_admission",
-                            turn_id=turn_id,
-                        )
-                        current["state"] = "delivered"
-                    else:
-                        current["delivery"]["reconciliation"] = "unknown_hold"
-
-                wait = update(wait["id"], reconcile)
-                if wait["state"] != "delivered":
-                    return "unknown_hold" if wait["state"] == "fired" else wait["state"]
-                delivery = wait["delivery"]
-            if delivery["state"] != "delivered":
+            if delivery["state"] not in submitted_states | {"delivered"}:
                 phase = "prepare_thread"
                 loaded = client.request("thread/loaded/list", {})
                 loaded_ids = loaded.get("data", loaded) if isinstance(loaded, dict) else loaded
                 if wait["thread_id"] not in loaded_ids:
                     client.request("thread/resume", {"threadId": wait["thread_id"]})
-                before = (
-                    client.request(
-                        "thread/read", {"threadId": wait["thread_id"], "includeTurns": False}
-                    ).get("thread")
-                    or {}
-                )
-                status = (before.get("status") or {}).get("type")
-                mode = (
-                    "existing_or_queued"
-                    if status == "active"
-                    else ("new_turn" if status == "idle" else "admitted_unknown_mode")
-                )
-                # Persist intent first: an unknown outcome is reconciled, never blindly resent.
+                before = client.request(
+                    "thread/read", {"threadId": wait["thread_id"], "includeTurns": False}
+                ).get("thread") or {}
+                if (before.get("status") or {}).get("type") != "idle":
+                    return "thread_busy"
                 phase = "write_intent"
                 message_id = secrets.token_hex(16)
-                update(
+                wait = update(
                     wait["id"],
                     lambda w: w["delivery"].update(
                         state="unknown", attempts=w["delivery"]["attempts"] + 1, at=now,
                         client_message_id=message_id,
                     ),
                 )
-                phase = "start_turn"
+                phase = "enqueue"
+                # Native queue dispatch is idle-only even if the status changes now.
                 result = client.request(
-                    "turn/start",
+                    "thread/queue/add",
                     {
                         "threadId": wait["thread_id"],
                         "clientUserMessageId": message_id,
-                        "turnTrigger": f"wait_event:{wait['id']}",
                         "input": [{"type": "text", "text": wake_text(wait)}],
                     },
                 )
-                turn_id = (result.get("turn") or {}).get("id")
+                submitted = result.get("queuedSubmission") or {}
+                if submitted.get("clientUserMessageId") != message_id:
+                    raise WaitError("queue receipt did not confirm the wake message ID")
                 phase = "write_receipt"
-                wait = update(
-                    wait["id"],
-                    lambda w: (
-                        w["delivery"].update(
-                            state="delivered", turn_id=turn_id, at=now, mode=mode
-                        ),
-                        w.update(state="delivered"),
-                    ),
-                )
+                def confirm_enqueue(current: dict[str, Any]) -> None:
+                    if current["state"] == "fired" and current["delivery"]["state"] == "unknown":
+                        current["delivery"]["state"] = "queued"
+
+                wait = update(wait["id"], confirm_enqueue)
+                if wait["state"] != "fired":
+                    return wait["state"]
+                delivery = wait["delivery"]
+            if delivery["state"] in submitted_states:
+                if now - delivery.get("reconciled_at", 0) < WAKE_RECONCILE_INTERVAL:
+                    return "queued" if delivery["state"] == "queued" else "unknown_hold"
+                phase = "reconcile"
+                turn_id = _scan_wake_history(client, wait, scan)
+
+                def reconcile(current: dict[str, Any]) -> None:
+                    # Preserve a retirement recorded while history was being read.
+                    current_delivery = current["delivery"]
+                    if (current["state"] != "fired"
+                            or current_delivery["state"] not in submitted_states):
+                        return
+                    current_delivery.update(history_scan=scan, reconciled_at=now)
+                    if turn_id:
+                        mode = ("queued_admission" if current_delivery["state"] == "queued"
+                                else "reconciled_admission")
+                        current_delivery.update(
+                            state="delivered", at=now, mode=mode, turn_id=turn_id
+                        )
+                        current["state"] = "delivered"
+                    elif current_delivery["state"] == "unknown":
+                        current_delivery["reconciliation"] = "unknown_hold"
+
+                wait = update(wait["id"], reconcile)
+                if wait["state"] != "delivered":
+                    if wait["state"] != "fired":
+                        return wait["state"]
+                    return "queued" if wait["delivery"]["state"] == "queued" else "unknown_hold"
         if wait["state"] != "delivered":
             # Recover a receipt written by older versions before the final state update.
             wait = update(wait["id"], lambda w: w.update(state="delivered"))
@@ -934,6 +931,10 @@ def deliver(
         return "delivered"
     except Exception as error:  # noqa: BLE001 - every transport failure is retried with backoff
         message = str(error)[:300]
+        queue_unavailable = phase == "enqueue" and isinstance(error, SharedServerRpcError) and (
+            error.code == -32601
+            or message == "thread/queue/add: user message queue is unavailable"
+        )
 
         def record_failure(current: dict[str, Any]) -> None:
             if current["state"] != "fired":
@@ -947,9 +948,33 @@ def deliver(
             )
             if phase == "reconcile":
                 current_delivery.update(history_scan=scan, reconciled_at=now)
+            if queue_unavailable:
+                current["state"] = "undeliverable"
+                current_delivery["state"] = "failed"
 
         update(wait["id"], record_failure)
         return "error"
+
+
+def record_wake_route_block(
+    wait_id: str, thread_id: str, turn_id: str | None, reason: str,
+) -> None:
+    def block(wait: dict[str, Any]) -> None:
+        delivery = wait["delivery"]
+        if wait["thread_id"] != thread_id:
+            return
+        if delivery["state"] not in {"queued", "unknown", "delivered"}:
+            return
+        if wait["state"] not in {"fired", "delivered"} or wait.get("recipient_read"):
+            return
+        if turn_id and delivery.get("turn_id") not in {None, turn_id}:
+            return
+        wait["state"] = "undeliverable"
+        delivery.update(
+            state="failed", last_error=reason, last_error_phase="route", turn_id=turn_id
+        )
+
+    update(wait_id, block)
 
 
 def goal_release_pending(wait: dict[str, Any]) -> bool:
@@ -1164,10 +1189,10 @@ def tick(
     fired = [w for w in load() if w["state"] == "fired"]
     # Process due work before history reads. Old uncertain records cannot monopolize a pass.
     for wait in fired:
-        if wait["delivery"]["state"] != "unknown":
+        if wait["delivery"]["state"] not in {"unknown", "queued"}:
             deliver(wait, client_factory, now)
     now = time.time() if now is None else now
-    due = (w for w in fired if w["delivery"]["state"] == "unknown"
+    due = (w for w in fired if w["delivery"]["state"] in {"unknown", "queued"}
            and now >= _delivery_ready_at(w["delivery"])
            and now - w["delivery"].get("reconciled_at", 0) >= WAKE_RECONCILE_INTERVAL)
     for wait in sorted(due, key=lambda w: w["delivery"].get("reconciled_at", 0))[:1]:
