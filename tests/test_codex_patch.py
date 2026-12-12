@@ -3,6 +3,8 @@ import re
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from agentroute.codex_patch import install_binary, patch_path, patch_paths
 
 
@@ -331,7 +333,7 @@ def test_installer_bootstraps_checkout_toolchain_without_active_toolchain(tmp_pa
     binary.mkdir()
     rustup = binary / "rustup"
     rustup.write_text(
-        '#!/bin/sh\n'
+        "#!/bin/sh\n"
         'if [ "$1" != run ] || [ "$2" != --install ] || [ "$3" != 1.99.1 ]; then exit 42; fi\n'
         'printf "%s\\n" "$@" > "$RECEIPT"\n'
     )
@@ -363,3 +365,84 @@ def test_installer_bootstraps_checkout_toolchain_without_active_toolchain(tmp_pa
         "--bin",
         "codex",
     ]
+
+
+@pytest.mark.parametrize(
+    ("profile", "directory"),
+    [
+        ("dev", "debug"),
+        ("test", "debug"),
+        ("release", "release"),
+        ("bench", "release"),
+        ("dev-small", "dev-small"),
+    ],
+)
+def test_installer_resolves_cargo_profile_artifact_directory(tmp_path, profile, directory):
+    installer = (Path(__file__).parents[1] / "scripts/install.sh").read_text()
+    start = installer.index("AGENTROUTE_BUILD_PROFILE=${AGENTROUTE_BUILD_PROFILE:-dev-small}")
+    end = installer.index("AGENTROUTE_CODEX_COMMIT=", start)
+    env = {**os.environ, "AGENTROUTE_BUILD_PROFILE": profile}
+    result = subprocess.check_output(
+        ["sh", "-eu", "-c", installer[start:end] + '\nprintf "%s" "$AGENTROUTE_ARTIFACT_DIR"'],
+        env=env,
+        text=True,
+    )
+    assert result == directory
+
+
+def test_installer_stages_dev_profile_binaries_from_debug(tmp_path):
+    installer = (Path(__file__).parents[1] / "scripts/install.sh").read_text()
+    mapping_start = installer.index(
+        "AGENTROUTE_BUILD_PROFILE=${AGENTROUTE_BUILD_PROFILE:-dev-small}"
+    )
+    mapping_end = installer.index("AGENTROUTE_CODEX_COMMIT=", mapping_start)
+    stage_start = installer.index(
+        '    if [ -z "$AGENTROUTE_SOURCE_CODE_MODE_HOST" ]; then\n'
+        '        AGENTROUTE_SOURCE_CODE_MODE_HOST='
+    )
+    stage_end = installer.index('    if [ "${AGENTROUTE_KEEP_BUILD:-0}" != 1 ]; then', stage_start)
+    home = tmp_path / "home"
+    target = tmp_path / "target"
+    (home / "bin").mkdir(parents=True)
+    (home / "venv/bin").mkdir(parents=True)
+    (target / "debug").mkdir(parents=True)
+    python = home / "venv/bin/python"
+    python.write_text(
+        '#!/bin/sh\ncp "$AGENTROUTE_CODEX_STAGED_PATH" "$AGENTROUTE_CODEX_DEST_PATH"\n'
+    )
+    python.chmod(0o755)
+    for name in ("codex", "codex-code-mode-host"):
+        binary = target / "debug" / name
+        binary.write_text(f"#!/bin/sh\n# {name} fixture\nexit 0\n")
+        binary.chmod(0o755)
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    uname = tools / "uname"
+    uname.write_text("#!/bin/sh\necho Linux\n")
+    uname.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": str(tools) + os.pathsep + os.environ["PATH"],
+        "AGENTROUTE_BUILD_PROFILE": "dev",
+        "AGENTROUTE_HOME_DIR": str(home),
+        "AGENTROUTE_BIN_DIR": str(home / "bin"),
+        "AGENTROUTE_CODEX_TARGET": str(target),
+        "AGENTROUTE_SOURCE_CODE_MODE_HOST": "",
+        "AGENTROUTE_BUILD_ID": "fixture",
+        "AGENTROUTE_BUILD_ID_FILE": str(home / "build-id"),
+    }
+    subprocess.run(
+        [
+            "sh",
+            "-eu",
+            "-c",
+            installer[mapping_start:mapping_end] + installer[stage_start:stage_end],
+        ],
+        env=env,
+        check=True,
+    )
+    assert (home / "bin/codex-bin").read_text() == (target / "debug/codex").read_text()
+    assert (home / "bin/codex-code-mode-host").read_text() == (
+        target / "debug/codex-code-mode-host"
+    ).read_text()
+    assert (home / "build-id").read_text() == "fixture\n"

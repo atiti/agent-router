@@ -17,6 +17,12 @@ cleanup_build() {
 }
 trap cleanup_build EXIT HUP INT TERM
 AGENTROUTE_BUILD_PROFILE=${AGENTROUTE_BUILD_PROFILE:-dev-small}
+# Cargo's built-in profiles use directory names different from their profile names.
+case "$AGENTROUTE_BUILD_PROFILE" in
+    dev|test) AGENTROUTE_ARTIFACT_DIR=debug ;;
+    release|bench) AGENTROUTE_ARTIFACT_DIR=release ;;
+    *) AGENTROUTE_ARTIFACT_DIR="$AGENTROUTE_BUILD_PROFILE" ;;
+esac
 AGENTROUTE_CODEX_COMMIT=5db21ec0c783cf993f8f8d59fd32c6d5e2831992
 AGENTROUTE_CODEX_UPSTREAM=50f488a05be806686c5a512dd32044d8ded0b3ac
 AGENTROUTE_CODEX_REPOSITORY=https://github.com/atiti/codex.git
@@ -40,7 +46,7 @@ if [ ! -x "$AGENTROUTE_BIN_DIR/codex-bin" ] \
     || [ ! -x "$AGENTROUTE_BIN_DIR/codex-code-mode-host" ] \
     || [ "$AGENTROUTE_INSTALLED_BUILD_ID" != "$AGENTROUTE_BUILD_ID" ]; then
     AGENTROUTE_DEFAULT_MIN_FREE_KB=6291456
-    if [ -d "$AGENTROUTE_CODEX_TARGET/$AGENTROUTE_BUILD_PROFILE" ]; then
+    if [ -d "$AGENTROUTE_CODEX_TARGET/$AGENTROUTE_ARTIFACT_DIR" ]; then
         AGENTROUTE_DEFAULT_MIN_FREE_KB=2097152
     fi
     AGENTROUTE_MIN_FREE_KB=${AGENTROUTE_MIN_FREE_KB:-$AGENTROUTE_DEFAULT_MIN_FREE_KB}
@@ -109,15 +115,15 @@ if [ ! -x "$AGENTROUTE_BIN_DIR/codex-bin" ] \
         fi
     )
     if [ -z "$AGENTROUTE_SOURCE_CODE_MODE_HOST" ]; then
-        AGENTROUTE_SOURCE_CODE_MODE_HOST="$AGENTROUTE_CODEX_TARGET/$AGENTROUTE_BUILD_PROFILE/codex-code-mode-host"
+        AGENTROUTE_SOURCE_CODE_MODE_HOST="$AGENTROUTE_CODEX_TARGET/$AGENTROUTE_ARTIFACT_DIR/codex-code-mode-host"
     fi
     if [ ! -x "$AGENTROUTE_SOURCE_CODE_MODE_HOST" ]; then
         printf 'No executable Code Mode host was found.\n' >&2
         exit 1
     fi
 
-    AGENTROUTE_STAGED_CODEX="$AGENTROUTE_CODEX_TARGET/$AGENTROUTE_BUILD_PROFILE/codex-agentroute-staged"
-    cp "$AGENTROUTE_CODEX_TARGET/$AGENTROUTE_BUILD_PROFILE/codex" "$AGENTROUTE_STAGED_CODEX"
+    AGENTROUTE_STAGED_CODEX="$AGENTROUTE_CODEX_TARGET/$AGENTROUTE_ARTIFACT_DIR/codex-agentroute-staged"
+    cp "$AGENTROUTE_CODEX_TARGET/$AGENTROUTE_ARTIFACT_DIR/codex" "$AGENTROUTE_STAGED_CODEX"
     chmod 755 "$AGENTROUTE_STAGED_CODEX"
     if [ "$(uname -s)" = Darwin ]; then
         # Sign and verify the staged file before it can replace the live binary.
