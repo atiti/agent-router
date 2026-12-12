@@ -1109,7 +1109,7 @@ class Router:
                 if (inherited or interrupted_turn_affinity) and context.previous_reasoning_effort
                 else "tier_default"
             )
-        if proposed is Tier.YOLO and model_target is None and not capacity_blocked:
+        if proposed is Tier.YOLO and not capacity_blocked:
             # Validate the final applied pair; never send an effort the provider
             # does not accept (for example `@grok @yolo @ultra`).
             effort_problem = yolo_effort_problem(
@@ -1341,7 +1341,12 @@ class Router:
             receipt["yolo"] = {
                 "requested": proposed is Tier.YOLO,
                 # A blocked attempt records no opt-in, so it cannot be continued.
-                "opt_in_source": None if capacity_blocked else yolo_opt_in,
+                "opt_in_source": (
+                    (yolo_opt_in if not capacity_blocked else "continuation")
+                    if not capacity_blocked or (context.previous_yolo_opt_in is not None
+                        and context.previous_yolo_effort == "persistent")
+                    else None
+                ),
                 "attempted_opt_in": yolo_opt_in,
                 "admitted": max_tier >= Tier.YOLO,
                 "status": (
@@ -1352,12 +1357,16 @@ class Router:
                     else "clamped_to_max"
                 ),
                 "blocked_reason": capacity_detail if capacity_blocked else None,
-                "backend": backend_name,
+                "backend": (context.previous_yolo_backend if capacity_blocked
+                            and context.previous_yolo_effort == "persistent" else backend_name),
                 "model": target.model,
                 "preset_reasoning_effort": target.reasoning_effort,
                 "requested_reasoning_effort": reasoning_effort_override,
                 # Explicit user effort, carried by continuations on the same backend.
-                "explicit_reasoning_effort": yolo_explicit_effort,
+                "explicit_reasoning_effort": (
+                    "persistent" if capacity_blocked
+                    and context.previous_yolo_effort == "persistent" else yolo_explicit_effort
+                ),
                 "applied_reasoning_effort": selected_reasoning_effort,
             }
         if economics:

@@ -602,6 +602,7 @@ def codex_user_prompt_submit(
             and tier_override is None
             and backend_override is None
             and previous_route is not None
+            and not previous_route["capacity_blocked"]
             and continues_previous_task(routed_prompt)
         ):
             previous_receipt = json.loads(previous_route["selection_receipt"] or "{}")
@@ -689,6 +690,16 @@ def codex_user_prompt_submit(
             previous_tier = None
             previous_reasoning_effort = None
         sticky_backend = store.route_preference(session_id, route_scope, agent_id)
+        if (
+            previous_route is not None
+            and previous_route["capacity_blocked"]
+            and previous_yolo_opt_in
+            and previous_yolo_effort == "persistent"
+            and tier_override is None
+            and backend_override is None
+            and continues_previous_task(routed_prompt)
+        ):
+            sticky_backend = previous_yolo_backend
         adaptive_provider = config.routing.provider_selection.mode == "adaptive"
         if goal_continuation and sticky_backend is None and not adaptive_provider:
             sticky_backend = store.previous_backend(session_id, route_scope, agent_id)

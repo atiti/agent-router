@@ -96,6 +96,8 @@ def effort_problem(
 ) -> str | None:
     """Return why a provider/model cannot run this effort, or None if it can."""
     efforts = supported_efforts(config, backend_name, model)
+    if effort == "persistent" and efforts is None:
+        return f"unsupported_effort:{model}/{effort}"
     if efforts is not None and effort is not None and effort not in efforts:
         return f"unsupported_effort:{model}/{effort}"
     return None
