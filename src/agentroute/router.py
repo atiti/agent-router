@@ -195,7 +195,9 @@ class Router:
         raw_score = sum(item.weight for item in contributions)
         inherited = False
         task_context_used = False
-        manual = override not in (None, "auto") or requested_model is not None
+        manual = override not in (None, "auto") or (
+            requested_model is not None and not context.inherited_yolo_model
+        )
         classification_source = "heuristic"
         classifier_confidence: float | None = None
         classifier_task_type: str | None = None
