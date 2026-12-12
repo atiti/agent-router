@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Locate Cargo's built-in `dev` and `test` build artifacts under `target/debug`, so source installs using those profiles complete.
+
 ## 0.5.97 — 2026-12-11
 
 - Port the native runtime to stable Codex 0.177.2 (runtime v78), retaining upstream's

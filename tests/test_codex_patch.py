@@ -3,6 +3,8 @@ import re
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from agentroute.codex_patch import install_binary, patch_path, patch_paths
 
 
@@ -331,7 +333,7 @@ def test_installer_bootstraps_checkout_toolchain_without_active_toolchain(tmp_pa
     binary.mkdir()
     rustup = binary / "rustup"
     rustup.write_text(
-        '#!/bin/sh\n'
+        "#!/bin/sh\n"
         'if [ "$1" != run ] || [ "$2" != --install ] || [ "$3" != 1.99.1 ]; then exit 42; fi\n'
         'printf "%s\\n" "$@" > "$RECEIPT"\n'
     )
@@ -363,3 +365,26 @@ def test_installer_bootstraps_checkout_toolchain_without_active_toolchain(tmp_pa
         "--bin",
         "codex",
     ]
+
+
+@pytest.mark.parametrize(
+    ("profile", "directory"),
+    [
+        ("dev", "debug"),
+        ("test", "debug"),
+        ("release", "release"),
+        ("bench", "release"),
+        ("dev-small", "dev-small"),
+    ],
+)
+def test_installer_resolves_cargo_profile_artifact_directory(tmp_path, profile, directory):
+    installer = (Path(__file__).parents[1] / "scripts/install.sh").read_text()
+    start = installer.index("AGENTROUTE_BUILD_PROFILE=${AGENTROUTE_BUILD_PROFILE:-dev-small}")
+    end = installer.index("AGENTROUTE_CODEX_COMMIT=", start)
+    env = {**os.environ, "AGENTROUTE_BUILD_PROFILE": profile}
+    result = subprocess.check_output(
+        ["sh", "-eu", "-c", installer[start:end] + '\nprintf "%s" "$AGENTROUTE_ARTIFACT_DIR"'],
+        env=env,
+        text=True,
+    )
+    assert result == directory
