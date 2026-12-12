@@ -801,6 +801,14 @@ def _scan_wake_history(client: Any, wait: dict[str, Any], scan: dict) -> str | N
                                and content[0].get("text") == expected_text)
                 if matched:
                     return turn["id"]
+            if (
+                turn.get("id") == wait["delivery"].get("hook_turn_id")
+                and turn.get("status") in {"completed", "failed", "interrupted"}
+            ):
+                # The hook saw this turn, but native admission stopped before
+                # recording the user input. Do not leave it queued indefinitely.
+                scan["rejected_turn_id"] = turn["id"]
+                return None
         next_cursor = page.get("nextCursor")
         if next_cursor and next_cursor == cursor:
             scan.update(cursor=None, exhausted=False)
@@ -915,6 +923,12 @@ def deliver(
                             state="delivered", at=now, mode=mode, turn_id=turn_id
                         )
                         current["state"] = "delivered"
+                    elif rejected := scan.get("rejected_turn_id"):
+                        current_delivery.update(
+                            state="failed", turn_id=rejected, last_error_phase="route",
+                            last_error="Codex ended the wake turn before accepting its input",
+                        )
+                        current["state"] = "undeliverable"
                     elif current_delivery["state"] == "unknown":
                         current_delivery["reconciliation"] = "unknown_hold"
 
@@ -954,6 +968,15 @@ def deliver(
 
         update(wait["id"], record_failure)
         return "error"
+
+
+def record_wake_route_turn(wait_id: str, thread_id: str, turn_id: str) -> None:
+    def observe(wait: dict[str, Any]) -> None:
+        delivery = wait["delivery"]
+        if wait["thread_id"] == thread_id and delivery["state"] in {"queued", "unknown"}:
+            delivery.setdefault("hook_turn_id", turn_id)
+
+    update(wait_id, observe)
 
 
 def record_wake_route_block(

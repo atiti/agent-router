@@ -737,6 +737,9 @@ def codex_user_prompt_submit(
                     "backend or @auto."
                 )
             if error:
+                if wake_id:
+                    _stop_wait_wake(sink, wake_id, error, payload=payload)
+                    return 0
                 json.dump(
                     {"continue": False, "stopReason": error, "systemMessage": error},
                     sink,
@@ -1304,6 +1307,13 @@ def codex_user_prompt_submit(
             specific["modelProvider"] = decision.model_provider
             if decision.requested_model or wake_id:
                 specific["requireAppliedRoute"] = True
+            if wake_id and payload.get("turn_id"):
+                from .waits import WaitError, record_wake_route_turn
+
+                try:
+                    record_wake_route_turn(wake_id, session_id, payload["turn_id"])
+                except (OSError, ValueError, WaitError):
+                    pass  # History still reconciles an accepted user message by its client ID.
             if (
                 profile_selection is not None
                 and profile_selection.selected is not None

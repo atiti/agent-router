@@ -1051,3 +1051,20 @@ def test_unavailable_native_queue_fails_without_steering():
     assert current["state"] == "undeliverable"
     assert current["delivery"]["state"] == "failed"
     assert "turn/start" not in client.methods()
+
+
+def test_native_rejection_after_route_hook_leaves_a_failed_receipt():
+    wait = waits.register(THREAD, "external", {}, fired_payload="dependency ready")
+
+    class NativeRejectedClient(FakeClient):
+        def request(self, method, params=None):
+            if method == "thread/queue/add":
+                waits.record_wake_route_turn(wait["id"], THREAD, "turn-1")
+            if method == "thread/turns/list":
+                return {"data": [{"id": "turn-1", "status": "failed", "items": []}]}
+            return super().request(method, params)
+
+    assert waits.deliver(wait, NativeRejectedClient) == "undeliverable"
+    current = waits.find(wait["id"])[0]
+    assert current["delivery"]["state"] == "failed"
+    assert current["delivery"]["turn_id"] == "turn-1"
