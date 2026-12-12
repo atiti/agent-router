@@ -78,7 +78,7 @@ tracked branch and development branch have different names.
 ## Release boundary
 
 The fork is the authoritative source for new builds. `scripts/install.sh` pins the exact
-downstream commit, its upstream ancestor, and the matching official Code Mode host version.
+downstream commit, its upstream ancestor, and the Code Mode host built from that same revision.
 It uses a separate `src/codex-stack` checkout and refuses dirty source trees. The older
 `src/codex` checkout is preserved. Legacy packaged patches remain available only for their
 old exact upstream base; they are not applied on top of the new fork stack.
@@ -357,3 +357,25 @@ later Azure turn failed with HTTP 400 `invalid_value`, which stopped four Herdr 
 outgoing request copy now converts that content to `output_text` and sets a completed status.
 Saved history is unchanged and other providers are unaffected. The change is 93 lines in
 `core/src/client.rs` and its test, behind the Azure provider check.
+
+
+## Stable 0.177.2 port
+
+The runtime uses the exact upstream `rust-v0.177.2` commit
+`50f488a05be806686c5a512dd32044d8ded0b3ac`. Runtime v78 and the Code Mode host are
+built from fork commit `5db21ec0c783cf993f8f8d59fd32c6d5e2831992`. The package retains Codex's upstream version.
+
+This port uses upstream's Guardian runtime, Persistent reasoning mode, retained-image
+compaction, hook context limits, search lifecycle, MCP attribution and SQLite migration
+handling. AgentRoute's reviewer account fallback and GitHub evidence policy remain as
+small additions to the upstream reviewer. The fork retains provider routing, portable
+compaction, goal progress checks and quota continuation where upstream has no equivalent.
+
+Live provider changes capture the provider and account with each request's model settings.
+A progress review can change the next request without pending user input; that request is
+sent to the captured backend. Trusted destination safety settings are checked before
+compatibility normalization, and same-provider updates preserve the selected OAuth profile.
+
+GPT-6.3 Astra is available to the new native harness. Configure an explicit GPT YOLO target
+as `gpt-6.3-astra` with `ultra` effort after refreshing the selected ChatGPT account's catalog.
+Persistent mode is supplied by upstream and remains subject to the account/model catalog.

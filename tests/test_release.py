@@ -190,6 +190,16 @@ def test_source_installer_records_provenance_after_last_runtime_write():
     )
 
 
+def test_release_docs_pin_code_mode_host_to_codex_source_revision():
+    docs = " ".join(
+        (Path(__file__).parents[1] / "docs" / "releasing.md").read_text().split()
+    )
+
+    assert "host built from the same Codex source revision" in docs
+    assert "no separate Code Mode host version pin" in docs
+    assert "matching Code Mode host version together" not in docs
+
+
 def test_macos_release_build_fails_closed_without_developer_id():
     builder = (Path(__file__).parents[1] / "scripts" / "build_release_artifact.sh").read_text()
 
