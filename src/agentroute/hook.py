@@ -529,6 +529,40 @@ def _abstain(sink: TextIO, prompt: str, config: AppConfig, reason: str) -> None:
     sink.write("\n")
 
 
+WAIT_WAKE_PREFIX = re.compile(r"^\[agentroute wait-event (w-[0-9a-f]{8})\] ")
+
+
+def _verified_wait_wake(wait_id: str, prompt: str, session_id: str) -> bool:
+    from .waits import find, wake_text
+
+    for wait in find(wait_id):
+        if (
+            wait["id"] == wait_id
+            and wait["thread_id"] == session_id
+            and wait["delivery"]["state"] in {"unknown", "queued", "delivered"}
+            and prompt.strip() == wake_text(wait)
+        ):
+            return True
+    return False
+
+
+def _stop_wait_wake(
+    sink: TextIO, wait_id: str, reason: str, *, payload: dict[str, Any] | None = None,
+) -> None:
+    from .waits import WaitError, record_wake_route_block
+
+    if payload is not None:
+        try:
+            record_wake_route_block(
+                wait_id, str(payload["session_id"]), payload.get("turn_id"), reason
+            )
+        except (OSError, ValueError, WaitError):
+            pass  # The wake still stops if its operator receipt cannot be written.
+    message = f"AgentRoute held wake {wait_id}: {reason}. No substitute model was run."
+    json.dump({"continue": False, "stopReason": message, "systemMessage": message}, sink)
+    sink.write("\n")
+
+
 def codex_user_prompt_submit(
     source: TextIO = sys.stdin,
     sink: TextIO = sys.stdout,
@@ -538,6 +572,7 @@ def codex_user_prompt_submit(
 ) -> int:
     """Handle Codex's UserPromptSubmit JSON protocol, failing open on errors."""
     explicit_intent = False
+    wake_id = None
     try:
         payload: dict[str, Any] = json.load(source)
         route_scope, agent_id = _subagent_identity(payload)
@@ -562,6 +597,12 @@ def codex_user_prompt_submit(
         current_model, current_claude_profile = split_profile_model(str(payload.get("model", "")))
         store = store or AuditStore()
         session_id = str(payload["session_id"])
+        if config.enabled and route_scope == "root" and (wake := WAIT_WAKE_PREFIX.match(prompt)):
+            explicit_intent = True
+            if not _verified_wait_wake(wake.group(1), prompt, session_id):
+                _stop_wait_wake(sink, wake.group(1), "the wake could not be verified")
+                return 0
+            wake_id = wake.group(1)
         checkpoint_path = (
             payload.get("agent_transcript_path") or payload.get("transcript_path")
             if route_scope == "subagent"
@@ -570,6 +611,9 @@ def codex_user_prompt_submit(
         if not checkpoint_path:
             # Some native auxiliary sessions have no durable transcript. Leave
             # their native settings untouched; never guess history or route them.
+            if wake_id:
+                _stop_wait_wake(sink, wake_id, "no transcript is available", payload=payload)
+                return 0
             _abstain(sink, prompt, config, "no conversation transcript is available")
             return 0
         checkpoint = latest_checkpoint(
@@ -577,6 +621,11 @@ def codex_user_prompt_submit(
             session_id,
         )
         if checkpoint and config.enabled:
+            if wake_id:
+                _stop_wait_wake(
+                    sink, wake_id, "saved checkpoint needs verification", payload=payload
+                )
+                return 0
             # The native runtime owns checkpoint validation. Abstain from every
             # route override, including explicit tags, rather than blocking valid
             # same-owner turns or inferring account ownership from audit records.
@@ -608,6 +657,13 @@ def codex_user_prompt_submit(
                 flags=re.I,
             )
         previous_route = store.latest_route(session_id, route_scope, agent_id)
+        if wake_id and config.enabled:
+            if previous_route is None:
+                _abstain(sink, prompt, config, "no prior route is recorded")
+                return 0
+            if previous_route["capacity_blocked"]:
+                _stop_wait_wake(sink, wake_id, "the prior route is blocked", payload=payload)
+                return 0
         current_tier, current_tier_source = _effective_current_tier(
             config, current_model, str(payload.get("model_provider", "openai")), previous_route
         )
@@ -653,6 +709,17 @@ def codex_user_prompt_submit(
                 )
                 reasoning_effort_override = reasoning_effort_override or previous_reasoning_effort
                 explicit_intent = True
+        if wake_id and previous_route is not None:
+            previous_receipt = json.loads(previous_route["selection_receipt"] or "{}")
+            _, previous_profile = split_profile_model(
+                previous_route["actual_model"] or previous_route["model"]
+            )
+            claude_profile = previous_receipt.get("claude_profile") or previous_profile
+            if (
+                previous_route["backend"] == "claude"
+                and current_model == (previous_route["actual_model"] or previous_route["model"])
+            ):
+                claude_profile = claude_profile or current_claude_profile
         if claude_profile is not None:
             configured_profile = config.claude_subscriptions.profiles.get(claude_profile)
             claude_backend = config.backends.get("claude")
@@ -670,6 +737,9 @@ def codex_user_prompt_submit(
                     "backend or @auto."
                 )
             if error:
+                if wake_id:
+                    _stop_wait_wake(sink, wake_id, error, payload=payload)
+                    return 0
                 json.dump(
                     {"continue": False, "stopReason": error, "systemMessage": error},
                     sink,
@@ -681,11 +751,11 @@ def codex_user_prompt_submit(
         interrupted_route = (
             previous_route
             if previous_route is not None
-            and previous_route["turn_outcome"] == "interrupted"
+            and (wake_id or previous_route["turn_outcome"] == "interrupted")
             and tier_override != "auto"
             else None
         )
-        failed_backends = _failed_previous_backends(previous_route)
+        failed_backends = {} if wake_id else _failed_previous_backends(previous_route)
         if failed_backends:
             # The provider failed the user's last turn; do not pin the retry back to it.
             interrupted_route = None
@@ -723,7 +793,9 @@ def codex_user_prompt_submit(
         if goal_continuation and claude_profile is None and requested_model is None:
             # Objective tags apply on activation; later explicit turns may change the route.
             tier_override = backend_override = reasoning_effort_override = None
-        if goal_id and not goal_continuation:
+        if wake_id and interrupted_route is not None:
+            reasoning_effort_override = previous_reasoning_effort
+        if goal_id and not goal_continuation and not wake_id:
             # A new or edited objective must not inherit a prior task's tier.
             interrupted_route = None
             previous_tier = None
@@ -786,7 +858,8 @@ def codex_user_prompt_submit(
             requested_model = current_model
             explicit_intent = True
         routing_input = (
-            "continue" if opaque_subagent_followup or goal_continuation else prompt_without_profile
+            "continue" if wake_id or opaque_subagent_followup or goal_continuation
+            else prompt_without_profile
         )
         continuation = continues_previous_task(routing_input)
         classifier_needs_context = (
@@ -800,10 +873,12 @@ def codex_user_prompt_submit(
             else None
         )
         agent_request = (
-            parse_agent_model_request(task_definition) if is_confirmation(routing_input) else None
+            parse_agent_model_request(task_definition)
+            if not wake_id and is_confirmation(routing_input)
+            else None
         )
         agent_request_auto = False
-        if agent_request is None and goal_continuation:
+        if agent_request is None and goal_continuation and not wake_id:
             agent_request = _auto_approved_request(
                 config, store, session_id, payload.get("transcript_path")
             )
@@ -1061,6 +1136,36 @@ def codex_user_prompt_submit(
                     decision.selection_receipt, sort_keys=True, separators=(",", ":")
                 ).encode("utf-8")
             ).hexdigest()
+        if wake_id and config.enabled:
+            routed_model = (
+                model_for_profile(decision.model, claude_profile)
+                if claude_profile is not None and decision.backend == "claude"
+                else decision.model
+            )
+            previous_model = previous_route["actual_model"] or previous_route["model"]
+            if claude_profile and previous_model == decision.model:
+                previous_model = model_for_profile(previous_model, claude_profile)
+            if (
+                decision.capacity_blocked
+                or decision.tier != previous_tier
+                or decision.backend != interrupted_backend
+                or decision.model_provider != interrupted_model_provider
+                or routed_model != previous_model
+                or decision.reasoning_effort != previous_reasoning_effort
+            ):
+                _stop_wait_wake(
+                    sink, wake_id, "the previous model, provider or effort is unavailable",
+                    payload=payload,
+                )
+                return 0
+            decision.selection_receipt["wait_resume"] = {
+                "wait_id": wake_id,
+                "previous_route_id": previous_route["id"],
+            }
+            prior_receipt = json.loads(previous_route["selection_receipt"] or "{}")
+            prior_model_choice = prior_receipt.get("explicit_model")
+            if prior_model_choice and not prior_model_choice.get("rejection"):
+                decision.selection_receipt["explicit_model"] = prior_model_choice
         decision.strip_provider_state = (
             store.provider_state_is_mixed(session_id, route_scope, agent_id)
             or decision.model_provider != context.current_model_provider
@@ -1115,6 +1220,8 @@ def codex_user_prompt_submit(
             "tier": str(current_tier), "source": current_tier_source,
             "previous_response_usage_observed": bool(context.previous_response_usage),
         }
+        if claude_profile is not None and decision.backend == "claude":
+            decision.selection_receipt["claude_profile"] = claude_profile
         _record_jev_shadow(decision, context, config)
         decision.selection_receipt_hash = hashlib.sha256(
             json.dumps(decision.selection_receipt, sort_keys=True, separators=(",", ":")).encode()
@@ -1129,7 +1236,7 @@ def codex_user_prompt_submit(
         )
         if config.audit.store_task_summary:
             store.set_task_summary(decision_id, prompt_without_profile)
-        if goal_id and config.enabled and not decision.capacity_blocked:
+        if goal_id and not wake_id and config.enabled and not decision.capacity_blocked:
             store.remember_goal_route(session_id, route_scope, agent_id, goal_id, goal_hash)
         action = "Selected" if config.enabled else "Would select"
         reasons = ", ".join(code.value for code in decision.reason_codes) or "DEFAULT"
@@ -1198,8 +1305,15 @@ def codex_user_prompt_submit(
                 else decision.model
             )
             specific["modelProvider"] = decision.model_provider
-            if decision.requested_model:
+            if decision.requested_model or wake_id:
                 specific["requireAppliedRoute"] = True
+            if wake_id and payload.get("turn_id"):
+                from .waits import WaitError, record_wake_route_turn
+
+                try:
+                    record_wake_route_turn(wake_id, session_id, payload["turn_id"])
+                except (OSError, ValueError, WaitError):
+                    pass  # History still reconciles an accepted user message by its client ID.
             if (
                 profile_selection is not None
                 and profile_selection.selected is not None
@@ -1343,6 +1457,9 @@ def codex_user_prompt_submit(
         sink.write("\n")
         return 0
     except DirectModelError as error:
+        if wake_id:
+            _stop_wait_wake(sink, wake_id, str(error), payload=payload)
+            return 0
         try:
             requested = locals().get("requested_model")
             rejected = RouteDecision(
@@ -1376,6 +1493,9 @@ def codex_user_prompt_submit(
         sink.write("\n")
         return 0
     except Exception as error:  # Hooks must not make Codex unusable.
+        if wake_id:
+            _stop_wait_wake(sink, wake_id, "the route could not be verified", payload=payload)
+            return 0
         json.dump(
             {
                 "continue": not explicit_intent,
