@@ -70,6 +70,19 @@ def test_claude_ultra_becomes_provider_max():
     assert claude_effort("claude-fable-5-2", "ultra") == "max"
 
 
+def test_yolo_persistent_is_admitted_for_gpt_63_astra_only(config):
+    config.backends["gpt"].tiers["yolo"] = ModelTarget(
+        model="gpt-6.3-astra", reasoning_effort="ultra"
+    )
+    decision = route(config, "@gpt @yolo @persistent work on this")
+    assert not decision.capacity_blocked, decision.capacity_detail
+    assert (decision.model, decision.reasoning_effort) == ("gpt-6.3-astra", "persistent")
+    config.backends["gpt"].tiers["yolo"] = ModelTarget(
+        model="gpt-6.2-astra", reasoning_effort="ultra"
+    )
+    assert route(config, "@gpt @yolo @persistent work on this").capacity_blocked
+
+
 def test_grok_yolo_equals_max(config):
     grok = config.backends["grok"]
     assert grok.tiers["yolo"] == grok.tiers["max"]
@@ -179,6 +192,16 @@ def test_session_pin_is_binding_for_yolo_continuation(config):
     assert (decision.tier, decision.backend, decision.model) == (
         Tier.YOLO, "claude", "claude-fable-5-2"
     )
+
+
+def test_persistent_continuation_cannot_silently_change_backend_effort(config):
+    decision = route(
+        config, "continue", sticky_backend="claude", current_tier=Tier.YOLO,
+        previous_task_tier=Tier.YOLO, previous_yolo_opt_in="explicit_tag",
+        previous_yolo_backend="gpt", previous_yolo_effort="persistent",
+    )
+    assert decision.capacity_blocked
+    assert "unsupported_effort" in decision.capacity_detail
 
 
 def test_account_yolo_override_and_unsupported_account_target(config):

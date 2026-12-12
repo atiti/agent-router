@@ -1061,7 +1061,8 @@ class Router:
             context.previous_yolo_effort
             if proposed is Tier.YOLO
             and yolo_opt_in in {"continuation", "interrupted_turn"}
-            and context.previous_yolo_backend == backend_name
+            and (context.previous_yolo_backend == backend_name
+                 or context.previous_yolo_effort == "persistent")
             else None
         )
         yolo_explicit_effort = reasoning_effort_override or yolo_carried_effort
