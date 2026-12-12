@@ -292,10 +292,95 @@ def test_hook_continuation_keeps_yolo_and_new_task_exits(tmp_path):
     assert store.latest_route("same-thread", "root", None)["selected_tier"] != "yolo"
 
 
-@pytest.mark.parametrize("blocked_prompt", [
-    "@gpt @yolo @model:gpt-6.2-astra @persistent test",
-    "@deepseek @yolo test",
-])
+def test_explicit_persistent_model_continues_as_yolo(tmp_path):
+    config = default_config()
+    config.enabled = True
+    config.policy.max_tier = "yolo"
+    config.backends["gpt"].tiers["yolo"] = ModelTarget(
+        model="gpt-6.3-astra", reasoning_effort="ultra"
+    )
+    store = AuditStore(tmp_path / "audit.db")
+    first = invoke(config, store, "@gpt @yolo @model:gpt-6.3-astra @persistent test", turn_id="t1")
+    assert first["continue"] is True
+    second = invoke(config, store, "continue", model="gpt-6.3-astra", turn_id="t2")
+    assert second["continue"] is True
+    row = store.latest_route("same-thread", "root", None)
+    assert row["selected_tier"] == "yolo"
+    assert row["reasoning_effort"] == "persistent"
+
+
+def test_account_rejection_keeps_persistent_continuation(tmp_path, monkeypatch):
+    from agentroute.capacity import CapacityState
+    from agentroute.config import SubscriptionProfileConfig
+    from agentroute.profiles import ProfileStatus, TurnProfileSelection
+
+    config = default_config()
+    config.enabled = True
+    config.policy.max_tier = "yolo"
+    config.backends["gpt"].tiers["yolo"] = ModelTarget(
+        model="gpt-6.3-astra", reasoning_effort="ultra"
+    )
+    config.capacity.profiles["older"] = SubscriptionProfileConfig(
+        tiers={"yolo": ModelTarget(model="gpt-6.2-astra", reasoning_effort="ultra")}
+    )
+    store = AuditStore(tmp_path / "audit.db")
+    assert invoke(config, store, "@gpt @yolo @persistent work", turn_id="t1")["continue"]
+    status = ProfileStatus(
+        "older", str(tmp_path), 0, True, True, "hash", CapacityState("gpt", "healthy", "available")
+    )
+    selection = TurnProfileSelection("default", None, status, True, "failover", False)
+    monkeypatch.setattr("agentroute.hook.select_turn_profile", lambda *a, **k: selection)
+    assert (
+        invoke(config, store, "continue", model="gpt-6.3-astra", turn_id="t2")["continue"] is False
+    )
+    row = store.latest_route("same-thread", "root", None)
+    receipt = json.loads(row["selection_receipt"])["yolo"]
+    assert receipt["opt_in_source"] == "continuation"
+    assert receipt["explicit_reasoning_effort"] == "persistent"
+    assert (
+        invoke(config, store, "continue", model="gpt-6.3-astra", turn_id="t3")["continue"] is False
+    )
+    row = store.latest_route("same-thread", "root", None)
+    assert row["selected_tier"] == "yolo"
+
+
+def test_account_alias_reresolution_cannot_bypass_yolo_validation(config, tmp_path):
+    from agentroute.capacity import CapacityState
+    from agentroute.config import SubscriptionProfileConfig
+    from agentroute.hook import _apply_profile_selection
+    from agentroute.profiles import ProfileStatus, TurnProfileSelection
+
+    config.backends["gpt"].tiers["max"] = ModelTarget(
+        model="gpt-6.3-astra", reasoning_effort="high"
+    )
+    config.backends["gpt"].tiers["yolo"] = ModelTarget(
+        model="gpt-6.3-astra", reasoning_effort="ultra"
+    )
+    decision = route(config, "@gpt @yolo @astra @persistent work")
+    assert not decision.capacity_blocked
+    config.capacity.profiles["older"] = SubscriptionProfileConfig(
+        tiers={
+            "max": ModelTarget(model="gpt-6.2-astra", reasoning_effort="high"),
+            "yolo": ModelTarget(model="gpt-6.2-astra", reasoning_effort="ultra"),
+        }
+    )
+    status = ProfileStatus(
+        "older", str(tmp_path), 0, True, True, "hash", CapacityState("gpt", "healthy", "available")
+    )
+    _apply_profile_selection(
+        decision, TurnProfileSelection("default", None, status, True, "failover", False), config
+    )
+    assert decision.capacity_blocked
+    assert "unsupported_effort:gpt-6.2-astra/persistent" in decision.capacity_detail
+
+
+@pytest.mark.parametrize(
+    "blocked_prompt",
+    [
+        "@gpt @yolo @model:gpt-6.2-astra @persistent test",
+        "@deepseek @yolo test",
+    ],
+)
 def test_blocked_route_does_not_forget_prior_persistent_turn(tmp_path, blocked_prompt):
     config = default_config()
     config.enabled = True

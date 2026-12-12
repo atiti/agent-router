@@ -275,7 +275,12 @@ def _apply_profile_selection(
                 yolo_receipt.update(
                     status="blocked",
                     blocked_reason=decision.capacity_detail,
-                    opt_in_source=None,
+                    opt_in_source=(
+                        yolo_receipt.get("opt_in_source")
+                        if yolo_receipt.get("opt_in_source") in {"continuation", "interrupted_turn"}
+                        and yolo_receipt.get("explicit_reasoning_effort") == "persistent"
+                        else None
+                    ),
                 )
             return
         target = yolo_target
@@ -295,7 +300,12 @@ def _apply_profile_selection(
                 yolo_receipt.update(
                     status="blocked",
                     blocked_reason=decision.capacity_detail,
-                    opt_in_source=None,
+                    opt_in_source=(
+                        yolo_receipt.get("opt_in_source")
+                        if yolo_receipt.get("opt_in_source") in {"continuation", "interrupted_turn"}
+                        and yolo_receipt.get("explicit_reasoning_effort") == "persistent"
+                        else None
+                    ),
                 )
             return
     else:
@@ -307,6 +317,33 @@ def _apply_profile_selection(
             if profile
             else fallback
         )
+        if decision.tier is Tier.YOLO:
+            effort = (
+                decision.requested_reasoning_effort
+                or decision.reasoning_effort
+                or target.reasoning_effort
+            )
+            problem = yolo_effort_problem(config, "gpt", target.model, effort)
+            if problem:
+                decision.capacity_blocked = True
+                decision.capacity_status = "yolo_blocked"
+                decision.capacity_trigger = "yolo_unavailable"
+                decision.capacity_detail = (
+                    f"No YOLO route is available on ChatGPT account {selection.selected.name}: "
+                    f"{problem}. Nothing was run; choose a supported effort or use @max."
+                )
+                yolo_receipt = decision.selection_receipt.get("yolo")
+                if isinstance(yolo_receipt, dict):
+                    source = yolo_receipt.get("opt_in_source")
+                    if source not in {"continuation", "interrupted_turn"} or (
+                        yolo_receipt.get("explicit_reasoning_effort") != "persistent"
+                    ):
+                        source = None
+                    yolo_receipt.update(
+                        status="blocked", blocked_reason=decision.capacity_detail,
+                        opt_in_source=source,
+                    )
+                return
     decision.backend = "gpt"
     decision.model_provider = backend.codex_provider
     decision.model = target.model
@@ -597,6 +634,7 @@ def codex_user_prompt_submit(
             # the next plain prompt is routed by ordinary classification.
             previous_tier = None
             previous_reasoning_effort = None
+        inherited_yolo_model = False
         if (
             requested_model is None
             and tier_override is None
@@ -608,6 +646,7 @@ def codex_user_prompt_submit(
             previous_receipt = json.loads(previous_route["selection_receipt"] or "{}")
             explicit_model = previous_receipt.get("explicit_model") or {}
             if explicit_model.get("requested") and not explicit_model.get("rejection"):
+                inherited_yolo_model = previous_tier is Tier.YOLO and bool(previous_yolo_opt_in)
                 requested_model = str(previous_route["actual_model"] or previous_route["model"])
                 backend_override = str(
                     previous_route["actual_backend"] or previous_route["backend"]
@@ -813,6 +852,7 @@ def codex_user_prompt_submit(
             requested_backend=requested_backend,
             requested_reasoning_effort=reasoning_effort_override,
             requested_model=requested_model,
+            inherited_yolo_model=inherited_yolo_model,
             spawn_model_explicit=spawn_model_explicit,
             inherited_backend=inherited_backend,
             current_model=current_model,
