@@ -140,7 +140,7 @@ def test_release_metadata_uses_current_version_and_runtime():
     assert f'__version__ = "{version}"' in public_api
     assert "provider-routing-v78" in installer
     assert 'EXPECTED_RUNTIME_REVISION = "provider-routing-v78"' in doctor
-    assert "58ad0063df27342f4d5a1e348b75879a097ae8b4" in installer
+    assert "5db21ec0c783cf993f8f8d59fd32c6d5e2831992" in installer
     assert "./scripts/check_upstream.sh" in ci
 
 
