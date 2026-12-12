@@ -986,6 +986,8 @@ def bundled_yolo_target(name: str, backend: ExecutionBackendConfig) -> ModelTarg
         if configured_max is None or not _ASTRA.search(configured_max.model):
             return None
         model = configured_max.model
+        if name == "azure" and model == "gpt-6.2-astra":
+            effort = "max"
         context_window = configured_max.context_window
     return ModelTarget(model=model, reasoning_effort=effort, context_window=context_window)
 
