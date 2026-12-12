@@ -331,7 +331,9 @@ def test_installer_bootstraps_checkout_toolchain_without_active_toolchain(tmp_pa
     binary.mkdir()
     rustup = binary / "rustup"
     rustup.write_text(
-        '#!/bin/sh\nif [ "$1" != run ] || [ "$2" != --install ] || [ "$3" != 1.99.1 ]; then exit 42; fi\nprintf "%s\\n" "$@" > "$RECEIPT"\n'
+        '#!/bin/sh\n'
+        'if [ "$1" != run ] || [ "$2" != --install ] || [ "$3" != 1.99.1 ]; then exit 42; fi\n'
+        'printf "%s\\n" "$@" > "$RECEIPT"\n'
     )
     rustup.chmod(0o755)
     receipt = tmp_path / "receipt"
