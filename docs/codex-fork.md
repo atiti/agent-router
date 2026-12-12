@@ -363,7 +363,7 @@ Saved history is unchanged and other providers are unaffected. The change is 93 
 
 The runtime uses the exact upstream `rust-v0.177.2` commit
 `50f488a05be806686c5a512dd32044d8ded0b3ac`. Runtime v78 and the Code Mode host are
-built from fork commit `5db21ec0c783cf993f8f8d59fd32c6d5e2831992`. The package retains Codex's upstream version.
+built from fork commit `f2751ef03040607ef78f43c51ece6aeab8417b6d`. The package retains Codex's upstream version.
 
 This port uses upstream's Guardian runtime, Persistent reasoning mode, retained-image
 compaction, hook context limits, search lifecycle, MCP attribution and SQLite migration
