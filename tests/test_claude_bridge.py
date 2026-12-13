@@ -18,6 +18,7 @@ from agentroute.claude_bridge import (
     API_KEY_BETAS,
     CLAUDE_CODE_BETAS,
     CLAUDE_CODE_USER_AGENT,
+    CLAUDE_PROGRESS_GUIDANCE,
     CREDENTIAL_EXPIRY_SKEW_MS,
     DEFAULT_MODEL,
     LONG_CONTEXT_BETA,
@@ -1074,7 +1075,10 @@ def test_stream_emits_text_deltas_then_completed():
     events += stream.feed(
         "content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": "llo"}}
     )
-    events += stream.feed("message_delta", {"usage": {"output_tokens": 2}})
+    events += stream.feed("content_block_stop", {"index": 0})
+    events += stream.feed(
+        "message_delta", {"delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}}
+    )
     events += stream.feed("message_stop", {})
 
     kinds = [json.loads(chunk.decode().split("data: ", 1)[1])["type"] for chunk in events]
@@ -1106,6 +1110,7 @@ def test_stream_emits_text_deltas_then_completed():
     assert completed["response"]["output"][0]["content"] == [
         {"type": "output_text", "text": "Hello"}
     ]
+    assert completed["response"]["output"][0]["phase"] == "final_answer"
 
 
 def test_stream_skips_empty_text_blocks():
@@ -1242,6 +1247,7 @@ def test_stream_completes_text_item_before_the_following_tool_call():
     ]
     done = payloads[3]
     assert done["item"]["type"] == "message"
+    assert done["item"]["phase"] == "commentary"
     assert done["item"]["content"] == [{"type": "output_text", "text": "Checking the repo."}]
     # The message item is emitted once, ahead of the tool call, with its own index.
     assert [payload["output_index"] for payload in payloads if "output_index" in payload] == [
@@ -1264,6 +1270,8 @@ def test_stream_item_ids_are_unique_across_requests():
             "content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": "hi"}}
         )
         stream.feed("content_block_stop", {"index": 0})
+        stream.feed("message_delta", {"delta": {"stop_reason": "end_turn"}})
+        stream.feed("message_stop", {})
 
     assert first.items[0]["id"] != second.items[0]["id"]
 
@@ -2579,3 +2587,84 @@ def test_history_only_identity_never_renames_a_declared_tool():
     with_history = collect_tool_catalog(tools, history)
     assert with_history.tools == without.tools
     assert with_history.names[(None, "alpha__run")] != "alpha__run"
+
+
+def test_text_blocks_share_final_message_and_keep_streaming():
+    stream = ResponsesStream("resp_multitext", "claude-sonnet-5")
+    events = []
+    for index, text in enumerate(("First ", "second")):
+        events += stream.feed(
+            "content_block_start", {"index": index, "content_block": {"type": "text"}}
+        )
+        events += stream.feed(
+            "content_block_delta", {"index": index, "delta": {"type": "text_delta", "text": text}}
+        )
+        events += stream.feed("content_block_stop", {"index": index})
+    events += stream.feed("message_delta", {"delta": {"stop_reason": "end_turn"}})
+    events += stream.feed("message_stop", {})
+    payloads = [json.loads(chunk.decode().split("data: ", 1)[1]) for chunk in events]
+    messages = [p["item"] for p in payloads if p["type"] == "response.output_item.done"]
+    assert len(messages) == 1
+    assert messages[0]["phase"] == "final_answer"
+    assert messages[0]["content"][0]["text"] == "First second"
+    assert [p["delta"] for p in payloads if p["type"] == "response.output_text.delta"] == [
+        "First ",
+        "second",
+    ]
+
+
+def test_incomplete_text_is_not_marked_final():
+    stream = ResponsesStream("resp_incomplete", "claude-sonnet-5")
+    stream.feed(
+        "content_block_start", {"index": 0, "content_block": {"type": "text", "text": "partial"}}
+    )
+    stream.feed("content_block_stop", {"index": 0})
+    stream.feed("message_delta", {"delta": {"stop_reason": "max_tokens"}})
+    events = stream.feed("message_stop", {})
+    done = [
+        json.loads(chunk.decode().split("data: ", 1)[1])
+        for chunk in events
+        if b"response.output_item.done" in chunk
+    ]
+    assert done[0]["item"]["phase"] == "commentary"
+    assert done[1]["item"]["phase"] == "commentary"
+
+
+def test_progress_guidance_applies_to_tool_capable_requests_only():
+    body = {
+        "model": DEFAULT_MODEL,
+        "instructions": "Be useful.",
+        "input": [],
+        "tools": [
+            {
+                "type": "function",
+                "name": "check",
+                "parameters": {"type": "object", "properties": {}},
+            }
+        ],
+    }
+    with_tools, _, _ = translate_request(body)
+    without_tools, _, _ = translate_request({**body, "tools": []})
+    assert CLAUDE_PROGRESS_GUIDANCE in with_tools["system"][0]["text"]
+    assert CLAUDE_PROGRESS_GUIDANCE not in without_tools["system"][0]["text"]
+
+
+def test_missing_text_block_stop_preserves_final_output():
+    stream = ResponsesStream("resp_missing_stop", "claude-sonnet-5")
+    events = stream.feed("content_block_start", {"index": 0, "content_block": {"type": "text"}})
+    events += stream.feed(
+        "content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": "first "}}
+    )
+    events += stream.feed("content_block_start", {"index": 1, "content_block": {"type": "text"}})
+    events += stream.feed(
+        "content_block_delta", {"index": 1, "delta": {"type": "text_delta", "text": "second"}}
+    )
+    events += stream.feed("content_block_stop", {"index": 1})
+    events += stream.feed("message_delta", {"delta": {"stop_reason": "end_turn"}})
+    events += stream.feed("message_stop", {})
+    payloads = [json.loads(chunk.decode().split("data: ", 1)[1]) for chunk in events]
+    added = [p for p in payloads if p["type"] == "response.output_item.added"]
+    done = [p for p in payloads if p["type"] == "response.output_item.done"]
+    assert len(added) == len(done) == 1
+    assert done[0]["item"]["phase"] == "final_answer"
+    assert done[0]["item"]["content"][0]["text"] == "first second"

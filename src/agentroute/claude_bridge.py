@@ -213,6 +213,12 @@ CLAUDE_CODE_IDENTITY_BLOCKS: tuple[dict[str, str], ...] = (
     },
 )
 
+CLAUDE_PROGRESS_GUIDANCE = (
+    "During sustained work, give the user concise progress updates after meaningful "
+    "findings and roughly once per minute when work is continuing. State what changed "
+    "and the next step; avoid repetitive updates when there is nothing new."
+)
+
 CredentialMode = Literal["api-key", "claude-code"]
 
 
@@ -1076,6 +1082,8 @@ def translate_request(
     instructions = body.get("instructions")
     if isinstance(instructions, str) and instructions.strip():
         system_blocks.append({"type": "text", "text": neutralize_codex_identity(instructions)})
+        if anthropic_tools:
+            system_blocks[-1]["text"] += "\n\n" + CLAUDE_PROGRESS_GUIDANCE
 
     messages: list[dict[str, Any]] = []
 
@@ -1184,9 +1192,10 @@ def translate_request(
                 # The preceding Codex message contains clickable URLs. Restore the
                 # original text and signed citations for Claude on this same prefix.
                 if messages and messages[-1]["role"] == "assistant":
-                    messages[-1]["content"][-1] = {
+                    restored = block.get("blocks") or [{
                         "type": "text", "text": block["text"], "citations": block["citations"],
-                    }
+                    }]
+                    messages[-1]["content"][-1:] = restored
             else:
                 push({"role": "assistant", "content": [block]})
             continue
@@ -1404,6 +1413,8 @@ class ResponsesStream:
         self.anthropic_usage: dict[str, Any] = {}
         self.actual_model = model
         self.stop_reason: str | None = None
+        self.pending_text: dict[str, Any] | None = None
+        self.open_text: dict[str, Any] | None = None
         self.terminal_error = False
         self.item_counter = 0
         # Item ids are recorded into the Codex transcript, so they must stay
@@ -1474,16 +1485,40 @@ class ResponsesStream:
         index = int(data.get("index") or 0)
         block = data.get("content_block") or {}
         block_type = block.get("type")
+        if self.pending_text is None and self.open_text is not None:
+            self.pending_text = self.open_text
+        self.open_text = None
+        if self.pending_text is not None:
+            if block_type == "text":
+                self.blocks[index] = self.pending_text
+                self.pending_text = None
+                self.open_text = self.blocks[index]
+                self.open_text["citations"].extend(block.get("citations") or [])
+                native_block = dict(block)
+                native_block["text"] = ""
+                self.open_text["native_text_blocks"].append(native_block)
+                initial_text = str(block.get("text") or "")
+                if initial_text:
+                    yield from self._on_content_block_delta({
+                        "index": index, "delta": {"type": "text_delta", "text": initial_text}
+                    })
+                return
+            yield from self._finish_pending_text("commentary")
+            if self.terminal_error:
+                return
         if block_type == "text":
             self.blocks[index] = {
                 "kind": "text",
                 "item_id": self._next_item_id("msg"),
                 "text": str(block.get("text") or ""),
                 "citations": list(block.get("citations") or []),
+                "native_text_blocks": [dict(block)],
                 "output_index": None,
                 "announced": False,
                 "done": False,
             }
+            self.blocks[index]["native_text_blocks"][0].setdefault("text", "")
+            self.open_text = self.blocks[index]
         elif block_type == "tool_use":
             name = str(block.get("name") or "tool")
             self.blocks[index] = {
@@ -1568,9 +1603,14 @@ class ResponsesStream:
             citation = delta.get("citation")
             if isinstance(citation, dict) and citation.get("type") == "web_search_result_location":
                 block["citations"].append(citation)
+                native_block = block["native_text_blocks"][-1]
+                if not isinstance(native_block.get("citations"), list):
+                    native_block["citations"] = []
+                native_block["citations"].append(citation)
         elif block["kind"] == "text" and delta_type == "text_delta":
             text = str(delta.get("text") or "")
             block["text"] += text
+            block["native_text_blocks"][-1]["text"] += text
             if text:
                 output_index = self._output_index(block)
                 if not block["announced"]:
@@ -1608,24 +1648,10 @@ class ResponsesStream:
         if block is None:
             return
         if block.get("kind") == "text":
-            # Close the assistant text item as soon as its content block ends.
-            #
-            # Codex records items in arrival order, so deferring this to
-            # ``message_stop`` put the text *after* the tool calls of the same
-            # response. That duplicated the text in the TUI and left the
-            # transcript ending on an assistant item, which Anthropic rejects
-            # with "The conversation must end with a user message."
-            yield from self._emit_text_item(block)
-            if block["text"] and block["citations"]:
-                self.blocks[int(data.get("index") or 0)] = {
-                    "kind": "thinking",
-                    "content": {
-                        "type": "web_search_cited_text",
-                        "text": block["text"],
-                        "citations": block["citations"],
-                    },
-                }
-                yield from self._on_content_block_stop(data)
+            # Keep streaming deltas, but defer item completion until the next
+            # block or stop reason identifies commentary versus final answer.
+            self.pending_text = block
+            self.open_text = None
             return
         if block.get("kind") != "tool_use":
             if block.get("kind") == "thinking":
@@ -1806,7 +1832,7 @@ class ResponsesStream:
         return
         yield  # pragma: no cover - keeps this handler a generator
 
-    def _emit_text_item(self, block: dict[str, Any]) -> Iterator[bytes]:
+    def _emit_text_item(self, block: dict[str, Any], phase: str) -> Iterator[bytes]:
         """Emit a finished assistant text block as a completed message item."""
         if block.get("done"):
             return
@@ -1856,6 +1882,7 @@ class ResponsesStream:
             "type": "message",
             "id": block["item_id"],
             "role": "assistant",
+            "phase": phase,
             "content": [{"type": "output_text", "text": text}],
         }
         self.items.append(item)
@@ -1869,15 +1896,53 @@ class ResponsesStream:
             },
         )
 
-    def _text_items(self) -> Iterator[bytes]:
-        for index in sorted(self.blocks):
-            block = self.blocks[index]
-            if block.get("kind") != "text":
-                continue
-            yield from self._emit_text_item(block)
+    def _finish_pending_text(self, phase: str) -> Iterator[bytes]:
+        block = self.pending_text
+        if block is None:
+            return
+        self.pending_text = None
+        # Joined text blocks may share the same object; stop markers can be
+        # absent in older/nonstandard streams, so complete it only once.
+        if block.get("done"):
+            return
+        if block["text"] and block["citations"]:
+            # Prepare the signed replay reference before exposing a final item.
+            # Its prefix includes the exact text item, so buffer its events and
+            # the replay events together until persistence has succeeded.
+            text_events = list(self._emit_text_item(block, phase))
+            index = next(i for i, candidate in self.blocks.items() if candidate is block)
+            self.blocks[index] = {
+                "kind": "thinking",
+                "content": {
+                    "type": "web_search_cited_text",
+                    "text": block["text"],
+                    "citations": block["citations"],
+                    "blocks": block["native_text_blocks"],
+                },
+            }
+            replay_events = list(self._on_content_block_stop({"index": index}))
+            if self.terminal_error:
+                yield from replay_events
+                return
+            yield from text_events
+            yield from replay_events
+        else:
+            yield from self._emit_text_item(block, phase)
 
     def _on_message_stop(self, data: dict[str, Any]) -> Iterator[bytes]:
-        yield from self._text_items()
+        phase = (
+            "final_answer" if self.stop_reason in {"end_turn", "stop_sequence", "refusal"}
+            else "commentary"
+        )
+        if self.pending_text is None:
+            self.pending_text = next(
+                (block for block in reversed(list(self.blocks.values()))
+                 if block.get("kind") == "text" and not block.get("done")),
+                None,
+            )
+        yield from self._finish_pending_text(phase)
+        if self.terminal_error:
+            return
         total = self.usage["input_tokens"] + self.usage["output_tokens"]
         if self.stop_reason == "refusal" and not any(
             item.get("type") == "message" for item in self.items
@@ -1918,6 +1983,7 @@ class ResponsesStream:
                 "type": "message",
                 "id": self._next_item_id("msg"),
                 "role": "assistant",
+                "phase": "commentary",
                 "content": [{"type": "output_text", "text": notice}],
             }
             self.items.append(item)
@@ -1960,6 +2026,9 @@ class ResponsesStream:
         )
 
     def _on_error(self, data: dict[str, Any]) -> Iterator[bytes]:
+        yield from self._finish_pending_text("commentary")
+        if self.terminal_error:
+            return
         error = data.get("error") or {}
         yield self.sse(
             "response.failed",
@@ -2635,6 +2704,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     self._start_sse()
                     started = True
                 chunks = stream.feed(event_type, data)
+                if stream.terminal_error:
+                    outcome = "failed"
                 # Thinking/signature/tool argument deltas can be buffered until
                 # block completion. Keep Codex's transport alive during that work.
                 if not chunks and time.monotonic() - last_heartbeat >= 10:
