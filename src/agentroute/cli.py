@@ -140,6 +140,7 @@ from .providers import (
 from .release import install_latest_release
 from .router import Router
 from .server_cli import server_app
+from .session_bridge_cli import app as session_bridge_app
 from .storage_cli import storage_app
 from .wait_cli import wait_app, wake
 from .work_cli import sessions_app, work_app
@@ -156,7 +157,8 @@ HELP_PANELS = {
         "account", "claude", "grok", "gemini", "backend", "gateway", "capacity",
     ),
     "Sessions and workspace": (
-        "server", "herdr", "zellij", "work", "sessions", "voice", "dashboard", "desktop",
+        "server", "herdr", "zellij", "work", "sessions", "session-bridge", "voice", "dashboard",
+        "desktop",
     ),
     "Automation": ("wait", "wake", "maintenance", "approvals"),
     "Diagnostics and storage": ("context", "memory", "storage", "browser", "commands"),
@@ -223,6 +225,7 @@ app.add_typer(backend_app, name="backend")
 app.add_typer(classifier_app, name="classifier")
 claude_app.add_typer(claude_cache_app, name="cache")
 app.add_typer(server_app, name="server")
+app.add_typer(session_bridge_app, name="session-bridge")
 app.add_typer(storage_app, name="storage")
 app.add_typer(work_app, name="work")
 app.add_typer(wait_app, name="wait")
