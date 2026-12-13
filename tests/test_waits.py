@@ -1077,7 +1077,7 @@ def test_resolve_verifies_queued_admission_before_daemon_scan(monkeypatch):
     client.message_client_id = 'exact-message'
     client.turn_texts = [waits.wake_text(wait)]
     waits.update(wait['id'], lambda w: w['delivery'].update(
-        state='queued', client_message_id='exact-message', hook_turn_id='turn-1'))
+        state='queued', client_message_id='exact-message'))
     monkeypatch.setattr(wait_cli, '_client', lambda: client)
     result = CliRunner().invoke(app, ['wait', 'resolve', wait['id'], '--action', 'complete'])
     assert result.exit_code == 0, result.output
@@ -1122,3 +1122,107 @@ def test_resolve_does_not_override_retirement_during_admission_scan(monkeypatch)
     recorded = waits.lookup(wait['id'])
     assert recorded['state'] == 'cancelled'
     assert recorded['recipient_read'] is None
+
+
+def test_active_turn_stages_then_daemon_verifies_and_records(monkeypatch):
+    wait = waits.register(THREAD, 'external', {}, fired_payload='hello')
+    class DelayedHistory(FakeClient):
+        visible = False
+        def request(self, method, params=None):
+            if method == 'thread/turns/list' and not self.visible:
+                return {'data': [], 'nextCursor': None}
+            return super().request(method, params)
+    client = DelayedHistory(goal=None)
+    client.message_client_id = 'exact-message'
+    client.turn_texts = [waits.wake_text(wait)]
+    waits.update(wait['id'], lambda w: w['delivery'].update(
+        state='queued', client_message_id='exact-message', hook_turn_id='turn-1'))
+    def no_history_while_active():
+        pytest.fail('resolve must not wait on active turn history')
+    monkeypatch.setattr(wait_cli, '_client', no_history_while_active)
+    result = CliRunner().invoke(app, ['wait', 'resolve', wait['id'], '--action', 'complete'])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)['state'] == 'pending_admission'
+    pending = waits.lookup(wait['id'])
+    assert pending['recipient_read'] is None and pending['disposition'] is None
+    assert pending['pending_recipient']['turn_id'] == 'turn-1'
+    waits.tick(lambda: client, now=2000000000)
+    assert waits.lookup(wait['id'])['recipient_read'] is None
+    client.visible = True
+    waits.tick(lambda: client, now=2000000061)
+    recorded = waits.lookup(wait['id'])
+    assert recorded['delivery']['state'] == 'delivered'
+    assert recorded['recipient_read']['thread'] == THREAD
+    assert recorded['disposition']['action'] == 'complete'
+    assert recorded.get('pending_recipient') is None
+
+
+def test_pending_receipt_never_promoted_for_mismatched_turn():
+    wait = waits.register(THREAD, 'external', {}, fired_payload='hello')
+    waits.update(wait['id'], lambda w: w['delivery'].update(
+        state='queued', client_message_id='exact', hook_turn_id='turn-1'))
+    waits.stage_recipient(wait['id'], THREAD, action='complete')
+    def other_turn(w):
+        w['state'] = 'delivered'
+        w['delivery'].update(state='delivered', turn_id='turn-2')
+    waits.update(wait['id'], other_turn)
+    waits.finalize_pending_recipient(wait['id'])
+    current = waits.lookup(wait['id'])
+    assert current['recipient_read'] is None and current['disposition'] is None
+    assert current['pending_recipient_error']
+
+
+def test_pending_receipt_rejects_wrong_owner_and_conflicting_replay():
+    wait = waits.register(THREAD, 'external', {}, fired_payload='hello')
+    waits.update(wait['id'], lambda w: w['delivery'].update(
+        state='unknown', client_message_id='exact', hook_turn_id='turn-1'))
+    with pytest.raises(waits.WaitError, match='target'):
+        waits.stage_recipient(wait['id'], 'other', action='complete')
+    waits.stage_recipient(wait['id'], THREAD, action='complete')
+    waits.stage_recipient(wait['id'], THREAD, action='complete')
+    with pytest.raises(waits.WaitError, match='pending disposition'):
+        waits.stage_recipient(wait['id'], THREAD, action='blocked')
+    assert waits.lookup(wait['id'])['recipient_read'] is None
+
+
+def test_unverified_hook_rejection_does_not_promote_pending_receipt():
+    wait = waits.register(THREAD, 'external', {}, fired_payload='hello')
+    waits.update(wait['id'], lambda w: w['delivery'].update(
+        state='unknown', client_message_id='exact', hook_turn_id='turn-1'))
+    waits.stage_recipient(wait['id'], THREAD, action='complete')
+    waits.record_wake_route_block(wait['id'], THREAD, 'turn-1', 'route denied')
+    waits.finalize_pending_recipient(wait['id'])
+    current = waits.lookup(wait['id'])
+    assert current['state'] == 'undeliverable'
+    assert current['recipient_read'] is None and current['disposition'] is None
+
+
+def test_pending_receipt_cannot_be_replaced_after_admission():
+    wait = waits.register(THREAD, 'external', {}, fired_payload='hello')
+    waits.update(wait['id'], lambda w: w['delivery'].update(
+        state='queued', client_message_id='exact', hook_turn_id='turn-1'))
+    waits.stage_recipient(wait['id'], THREAD, action='complete', reason='done')
+    def admit(w):
+        w['state'] = 'delivered'
+        w['delivery'].update(state='delivered', turn_id='turn-1')
+    waits.update(wait['id'], admit)
+    with pytest.raises(waits.WaitError, match='pending disposition'):
+        waits.record_recipient(wait['id'], THREAD, action='blocked')
+    waits.finalize_pending_recipient(wait['id'])
+    assert waits.lookup(wait['id'])['disposition']['action'] == 'complete'
+
+
+def test_pending_receipt_recovers_after_daemon_restart():
+    wait = waits.register(THREAD, 'external', {}, fired_payload='hello')
+    waits.update(wait['id'], lambda w: w['delivery'].update(
+        state='queued', client_message_id='exact', hook_turn_id='turn-1'))
+    waits.stage_recipient(wait['id'], THREAD, action='complete')
+    def admitted(w):
+        w['state'] = 'delivered'
+        w['delivery'].update(state='delivered', turn_id='turn-1')
+    waits.update(wait['id'], admitted)
+    assert waits.lookup(wait['id'])['recipient_read'] is None
+    waits.tick(lambda: FakeClient(goal=None))
+    result = waits.lookup(wait['id'])
+    assert result['recipient_read']['thread'] == THREAD
+    assert result['disposition']['action'] == 'complete'
