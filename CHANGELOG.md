@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Let Responses gateway operators expose independently signed-in Codex homes as explicit `gpt/<account>/<tier>` routes.
+
 - Restore routed Codex startup with task-awareness and progress-review CLI settings on runtime v78.
 
 - Locate Cargo's built-in `dev` and `test` build artifacts under `target/debug`, so source installs using those profiles complete.
