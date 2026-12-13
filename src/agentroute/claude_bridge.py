@@ -2062,7 +2062,7 @@ def model_catalog(
             "supports_experimental_context": False,
             "use_responses_lite": False,
             "supports_reasoning_effort_updates": slug in EFFORT_MODELS,
-            "node_repl_auto_review_required": False,
+            "node_repl_auto_review_required": True,
             "node_repl_disabled": False,
         }
         for slug, context_window in entries

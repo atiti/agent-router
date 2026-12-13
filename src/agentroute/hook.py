@@ -577,16 +577,13 @@ def codex_user_prompt_submit(
         payload: dict[str, Any] = json.load(source)
         route_scope, agent_id = _subagent_identity(payload)
         prompt = str(payload.get("prompt", ""))
-        prefix = re.match(r"^\s*(?:@[^\s]+\s*)+", prompt)
-        explicit_intent = bool(
-            prefix
-            and re.search(
-                r"@(terra|sol|luna|astra|haiku|sonnet|opus)(?=\s|$)|@model:",
-                prefix.group(),
-                re.I,
-            )
-        )
+        # Treat an unrecognized leading handle as explicit until configuration
+        # and parsing establish whether it is an AgentRoute selector.
+        explicit_intent = bool(re.match(r"^\s*@[a-zA-Z0-9][^\s]*", prompt))
         config = config or load_config()
+        parsed = model_route_overrides(prompt, config.backends)
+        tier, backend, effort, model, profile, _ = parsed
+        explicit_intent = bool(backend or effort or model or profile or (tier and tier != "auto"))
         from .quota_continuation import hook_route
 
         quota_route = hook_route(prompt, payload, config)
@@ -614,6 +611,12 @@ def codex_user_prompt_submit(
             if wake_id:
                 _stop_wait_wake(sink, wake_id, "no transcript is available", payload=payload)
                 return 0
+            if explicit_intent and config.enabled:
+                message = "Explicit route cannot be verified without a conversation transcript."
+                json.dump(
+                    {"continue": False, "stopReason": message, "systemMessage": message}, sink
+                )
+                return 0
             _abstain(sink, prompt, config, "no conversation transcript is available")
             return 0
         checkpoint = latest_checkpoint(
@@ -624,6 +627,12 @@ def codex_user_prompt_submit(
             if wake_id:
                 _stop_wait_wake(
                     sink, wake_id, "saved checkpoint needs verification", payload=payload
+                )
+                return 0
+            if explicit_intent:
+                message = "Explicit route cannot be verified with an opaque compaction checkpoint."
+                json.dump(
+                    {"continue": False, "stopReason": message, "systemMessage": message}, sink
                 )
                 return 0
             # The native runtime owns checkpoint validation. Abstain from every
@@ -646,6 +655,11 @@ def codex_user_prompt_submit(
             claude_profile,
             routed_prompt,
         ) = model_route_overrides(prompt, config.backends)
+        explicit_route = bool(
+            backend_override or claude_profile or (tier_override and tier_override != "auto")
+            or requested_model or reasoning_effort_override
+        )
+        explicit_intent = explicit_intent or explicit_route
         # Retain a routing prompt without the account selector, as before.
         prompt_without_profile = prompt
         if claude_profile is not None:
@@ -1305,7 +1319,7 @@ def codex_user_prompt_submit(
                 else decision.model
             )
             specific["modelProvider"] = decision.model_provider
-            if decision.requested_model or wake_id:
+            if decision.requested_model or wake_id or explicit_route:
                 specific["requireAppliedRoute"] = True
             if wake_id and payload.get("turn_id"):
                 from .waits import WaitError, record_wake_route_turn

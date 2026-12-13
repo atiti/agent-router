@@ -1308,6 +1308,7 @@ def test_named_profile_overrides_prior_provider_after_interrupt_or_resume(
     specific = output.get("hookSpecificOutput")
     assert specific is not None, output
     assert specific["modelProvider"] == "agentroute-claude"
+    assert specific["requireAppliedRoute"] is True
     assert specific["model"] == "claude-sonnet-5-5@agentroute-profile-second"
     assert specific["stripPromptPrefixBytes"] == len(f"{selector} ".encode())
     assert "BACKEND_OVERRIDE" in store.latest_route("same-thread")["reason_codes"]
@@ -2749,3 +2750,36 @@ def test_retry_after_a_plain_interrupt_stays_on_the_same_provider(tmp_path, monk
     invoke(config, store, "check status", turn_id="turn-2")
 
     assert store.latest_route("same-thread")["backend"] == "azure"
+
+
+def test_explicit_provider_config_failure_does_not_run_previous_model(monkeypatch, tmp_path):
+    def fail_config():
+        raise ValueError("bad config")
+
+    monkeypatch.setattr("agentroute.hook.load_config", fail_config)
+    sink = io.StringIO()
+    payload = {"session_id": "same-thread", "prompt": "@claude:second @smart continue"}
+    codex_user_prompt_submit(io.StringIO(json.dumps(payload)), sink)
+    assert json.loads(sink.getvalue())["continue"] is False
+
+
+def test_explicit_provider_without_transcript_does_not_run_previous_model(tmp_path):
+    config = default_config()
+    config.enabled = True
+    sink = io.StringIO()
+    payload = {"session_id": "same-thread", "prompt": "@claude:second @smart continue"}
+    codex_user_prompt_submit(io.StringIO(json.dumps(payload)), sink, config=config)
+    assert json.loads(sink.getvalue())["continue"] is False
+
+
+def test_custom_backend_without_transcript_does_not_run_previous_model(tmp_path):
+    config = default_config()
+    config.enabled = True
+    config.backends["ollama"] = ExecutionBackendConfig(
+        enabled=True, codex_provider="agentroute-ollama", base_url="http://127.0.0.1:11434",
+        display_name="Ollama", tiers={},
+    )
+    sink = io.StringIO()
+    payload = {"session_id": "same-thread", "prompt": "@ollama continue"}
+    codex_user_prompt_submit(io.StringIO(json.dumps(payload)), sink, config=config)
+    assert json.loads(sink.getvalue())["continue"] is False
