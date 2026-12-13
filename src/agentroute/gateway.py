@@ -89,7 +89,7 @@ def named_gpt_homes() -> dict[str, Path]:
             raise ValueError(f"{GPT_HOMES_ENV} contains an invalid account name")
         if not isinstance(value, str) or not Path(value).is_absolute() or "\0" in value:
             raise ValueError(f"{GPT_HOMES_ENV} account homes must be absolute paths")
-        homes[name] = Path(value)
+        homes[name] = Path(value).resolve()
     return homes
 
 
@@ -130,9 +130,11 @@ def gateway_model_ids(config: AppConfig, gpt_homes: Mapping[str, Path] | None = 
     ids = [AUTO_MODEL] + [f"{ROUTED_PREFIX}/{tier}" for tier in GATEWAY_TIERS]
     for name in servable_backends(config):
         ids.extend(f"{name}/{tier}" for tier in config.backends[name].tiers)
-    for name, home in (gpt_homes or {}).items():
-        if gateway_chatgpt.login_available(home):
-            ids.extend(f"gpt/{name}/{tier}" for tier in config.backends["gpt"].tiers)
+    gpt = config.backends.get(gateway_chatgpt.CHATGPT_BACKEND)
+    if gpt is not None and gpt.enabled:
+        for name, home in (gpt_homes or {}).items():
+            if gateway_chatgpt.login_available(home):
+                ids.extend(f"gpt/{name}/{tier}" for tier in gpt.tiers)
     return ids
 
 
@@ -184,7 +186,10 @@ def resolve_target(
         home = (gpt_homes or {}).get(name)
         if home is None:
             raise GatewayRequestError(f"GPT account {name!r} is not configured for the gateway")
-        targets = config.backends[prefix].tiers
+        backend = config.backends.get(prefix)
+        if backend is None or not backend.enabled:
+            raise GatewayRequestError("The GPT backend is disabled")
+        targets = backend.tiers
         if tier not in targets:
             raise GatewayRequestError(f"GPT account {name!r} has no {tier!r} tier")
         target = targets[tier]

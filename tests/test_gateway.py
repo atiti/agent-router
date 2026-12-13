@@ -308,6 +308,16 @@ def test_invalid_named_account_config_fails_at_startup(monkeypatch, value):
         named_gpt_homes()
 
 
+def test_named_account_model_is_unavailable_when_gpt_is_disabled(tmp_path):
+    write_login(tmp_path, 3600)
+    config = default_config()
+    config.backends["gpt"].enabled = False
+    homes = {"team": tmp_path}
+    assert "gpt/team/normal" not in gateway_model_ids(config, homes)
+    with pytest.raises(GatewayRequestError, match="disabled"):
+        resolve_target(config, RecordingRouter(), "gpt/team/normal", {}, homes)
+
+
 def test_named_gpt_requests_use_separate_refresh_subprocesses(monkeypatch, tmp_path):
     write_login(tmp_path, 3600, "default", account_id="acct-default")
     homes = {name: tmp_path / name for name in ("alpha", "beta", "missing", "invalid", "stale")}
