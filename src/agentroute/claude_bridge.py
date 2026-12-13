@@ -2494,6 +2494,15 @@ class BridgeHandler(BaseHTTPRequestHandler):
         from .claude_profiles import split_profile_model
 
         model, manual_profile = split_profile_model(requested_model)
+        if model == "codex-auto-review":
+            # A GPT turn routed to Claude keeps asking for Codex's GPT reviewer,
+            # which Anthropic rejects. Use the reviewer configured for Claude.
+            from .providers import CLAUDE_BRIDGE_TIERS, effective_review_model
+
+            try:
+                model = effective_review_model(agentroute_config.load_config(), "claude")
+            except KeyError:
+                model = CLAUDE_BRIDGE_TIERS["fast"]
         selector = getattr(self.credentials, "select", None)
         if manual_profile is not None and not callable(selector):
             self._json(

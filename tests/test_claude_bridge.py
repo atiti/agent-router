@@ -1609,6 +1609,38 @@ def test_http_bridge_streams_responses_events(bridge_server):
     assert captured["credentials"].mode == "api-key"
 
 
+def test_http_bridge_maps_codex_approval_reviewer_to_claude_reviewer(bridge_server):
+    from agentroute.providers import CLAUDE_BRIDGE_TIERS
+
+    server, captured = bridge_server
+    host, port = server.server_address[:2]
+    body = json.dumps(
+        {
+            "model": "codex-auto-review",
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "review this"}],
+                }
+            ],
+            "tools": [],
+        }
+    ).encode()
+    request = urllib.request.Request(
+        f"http://{host}:{port}/v1/responses",
+        data=body,
+        headers={"content-type": "application/json"},
+        method="POST",
+    )
+
+    with urllib.request.urlopen(request, timeout=30) as response:
+        response.read()
+
+    assert response.status == 200
+    assert captured["payload"]["model"] == CLAUDE_BRIDGE_TIERS["fast"]
+
+
 def test_http_bridge_forwards_upstream_pings_as_sse_heartbeats(bridge_server):
     server, captured = bridge_server
     captured["upstream_ping"] = True
