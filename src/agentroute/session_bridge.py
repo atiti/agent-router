@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import hmac
 import json
@@ -12,6 +13,8 @@ import sqlite3
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from uuid import UUID
+
+import typer
 
 from . import dashboard_actions, dashboard_packet_routes, herdr_team, waits
 from .config import agentroute_home, codex_home
@@ -110,23 +113,25 @@ def history(thread, limit=30, cursor=0):
     return {"messages": result, "next_cursor": cursor if cursor < size else None}
 
 
-def _deliver(thread, request_id, message):
-    thread, request_id = ident(thread), ident(request_id)
-    message = session_instruction(message)
-    marker = request_identity("rakazo-owner-bridge", request_id)
+def _preflight(thread):
     with RpcClient(socket_path(), name="agentroute_rakazo", timeout=10) as client:
         info = client.request("thread/read", {"threadId": thread, "includeTurns": False})["thread"]
         if info.get("id") != thread:
             raise ValueError("Session unavailable")
         if info.get("archived"):
-            return {
-                "state": "unsupported",
-                "reason": "Archived sessions cannot be resumed",
-                "recipient": thread,
-            }
+            return {"kind": "unsupported", "recipient": thread}
     member = dashboard_packet_routes.core_member(thread)
     if member:
         team, name, _ = member
+        return {"kind": "herdr", "team": team, "member": name, "recipient": thread}
+    return {"kind": "wait", "recipient": thread}
+
+
+def _submit(route, request_id, message):
+    thread = route["recipient"]
+    marker = request_identity("rakazo-owner-bridge", request_id)
+    if route["kind"] == "herdr":
+        team, name = route["team"], route["member"]
         mid = "voice-" + marker
         entry = herdr_team.submit_message(
             team, name, mid, message, expected_thread=thread, voice_reply_marker=marker
@@ -149,36 +154,147 @@ def _deliver(thread, request_id, message):
     return dashboard_actions.queued(wait)
 
 
+def _reconcile(route, request_id):
+    marker = request_identity("rakazo-owner-bridge", request_id)
+    if route["kind"] == "herdr":
+        team, mid = route["team"], "voice-" + marker
+        entry = herdr_team.load(team)["messages"].get(mid)
+        return team_receipt(team, mid, entry) if entry else None
+    matches = [
+        w
+        for w in waits.load() + waits.load_archive()
+        if w.get("spec", {}).get("dashboard_request") == marker
+    ]
+    if not matches:
+        return None
+    if len({w["id"] for w in matches}) != 1:
+        raise ValueError("Multiple delivery records require reconciliation")
+    return dashboard_actions.queued(matches[-1])
+
+
+def _ledger():
+    directory = agentroute_home() / "session-bridge"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = directory / "receipts.sqlite"
+    fd = os.open(path, os.O_CREAT | os.O_WRONLY, 0o600)
+    os.close(fd)
+    db = sqlite3.connect(path, timeout=10)
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, digest TEXT, receipt TEXT)"
+    )
+    db.commit()
+    return directory, db
+
+
+def _save(db, request_id, result):
+    db.execute("UPDATE requests SET receipt=? WHERE id=?", (json.dumps(result), request_id))
+    db.commit()
+
+
+def request_status(request_id):
+    request_id = ident(request_id)
+    directory, db = _ledger()
+    try:
+        with (directory / (request_id + ".lock")).open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            row = db.execute("SELECT receipt FROM requests WHERE id=?", (request_id,)).fetchone()
+            if not row:
+                raise ValueError("Request not found")
+            record = json.loads(row[0]) if row[0] else {"state": "unconfirmed"}
+            if record.get("state") == "submitting":
+                try:
+                    found = _reconcile(record["route"], request_id)
+                except Exception:
+                    return {"state": "unconfirmed", "request_id": request_id}
+                if found:
+                    _save(db, request_id, found)
+                    record = found
+                else:
+                    return {"state": "unconfirmed", "request_id": request_id}
+            if record.get("id"):
+                try:
+                    return {**record, **delivery_status(record["id"]), "request_id": request_id}
+                except (ValueError, KeyError):
+                    pass
+            return {**record, "request_id": request_id}
+    finally:
+        db.close()
+
+
 def followup(thread, request_id, message):
-    """Record intent before delivery. An uncertain result is never automatically repeated."""
     thread, request_id = ident(thread), ident(request_id)
     message = session_instruction(message)
     fingerprint = hashlib.sha256(json.dumps([thread, message]).encode()).hexdigest()
-    directory = agentroute_home() / "session-bridge"
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    db_path = directory / "receipts.sqlite"
-    fd = os.open(db_path, os.O_CREAT | os.O_WRONLY, 0o600)
-    os.close(fd)
-    with sqlite3.connect(db_path, timeout=10) as db:
-        db.execute(
-            "CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, digest TEXT, receipt TEXT)"
-        )
-        db.execute("BEGIN IMMEDIATE")
-        old = db.execute(
-            "SELECT digest, receipt FROM requests WHERE id=?", (request_id,)
-        ).fetchone()
-        if old:
-            if old[0] != fingerprint:
+    directory, db = _ledger()
+    try:
+        with (directory / (request_id + ".lock")).open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            old = db.execute(
+                "SELECT digest, receipt FROM requests WHERE id=?", (request_id,)
+            ).fetchone()
+            if old and old[0] != fingerprint:
                 raise ValueError("Request ID already used for different content")
-            return (
-                json.loads(old[1]) if old[1] else {"state": "unconfirmed", "request_id": request_id}
-            )
-        db.execute("INSERT INTO requests VALUES (?, ?, NULL)", (request_id, fingerprint))
-        db.commit()
-    result = _deliver(thread, request_id, message)
-    with sqlite3.connect(db_path, timeout=10) as db:
-        db.execute("UPDATE requests SET receipt=? WHERE id=?", (json.dumps(result), request_id))
-    return result
+            if not old:
+                db.execute(
+                    "INSERT INTO requests VALUES (?, ?, ?)",
+                    (request_id, fingerprint, json.dumps({"state": "retryable"})),
+                )
+                db.commit()
+                record = {"state": "retryable"}
+            else:
+                record = json.loads(old[1]) if old[1] else {"state": "unconfirmed"}
+            if record.get("state") == "submitting":
+                try:
+                    found = _reconcile(record["route"], request_id)
+                except Exception:
+                    return {"state": "unconfirmed", "request_id": request_id}
+                if found:
+                    _save(db, request_id, found)
+                    return found
+                return {"state": "unconfirmed", "request_id": request_id}
+            if record.get("state") != "retryable":
+                return record
+            try:
+                route = _preflight(thread)
+            except Exception:
+                return {
+                    "state": "retryable",
+                    "request_id": request_id,
+                    "reason": "Session preflight unavailable; no submission attempted",
+                }
+            if route["kind"] == "unsupported":
+                result = {
+                    "state": "unsupported",
+                    "reason": "Archived sessions cannot be resumed",
+                    "recipient": thread,
+                }
+                _save(db, request_id, result)
+                return result
+            _save(db, request_id, {"state": "submitting", "route": route})
+            try:
+                result = _submit(route, request_id, message)
+            except Exception as error:
+                try:
+                    result = _reconcile(route, request_id)
+                except Exception:
+                    return {"state": "unconfirmed", "request_id": request_id}
+                if result is None:
+                    if (
+                        route["kind"] == "herdr"
+                        and isinstance(error, typer.BadParameter)
+                        and str(error) == "Target is not live; no message sent"
+                    ):
+                        result = {
+                            "state": "retryable",
+                            "request_id": request_id,
+                            "reason": "Herdr terminal is stopped; no message sent",
+                        }
+                    else:
+                        return {"state": "unconfirmed", "request_id": request_id}
+            _save(db, request_id, result)
+            return result
+    finally:
+        db.close()
 
 
 TOOLS = [
@@ -221,7 +337,7 @@ TOOLS = [
     },
     {
         "name": "receipt",
-        "description": "Check follow-up delivery and read receipt.",
+        "description": "Check delivery by request UUID or follow-up receipt ID.",
         "inputSchema": {
             "type": "object",
             "properties": {"receipt_id": {"type": "string"}},
@@ -242,7 +358,12 @@ def call_operation(operation, args):
     if operation == "followup":
         return followup(**args)
     if operation == "receipt":
-        return delivery_status(args["receipt_id"])
+        reference = args["receipt_id"]
+        try:
+            ident(reference)
+        except (ValueError, TypeError):
+            return delivery_status(reference)
+        return request_status(reference)
     raise ValueError("Unknown operation")
 
 
@@ -355,6 +476,8 @@ def main():
     token = args.token_file.read_text().strip()
     if len(token) < 32 or not re.fullmatch(r"[A-Za-z0-9._~-]+", token):
         raise SystemExit("Token must contain at least 32 URL-safe characters")
+    if any(w.get("state") == "fired" for w in waits.load()):
+        waits.ensure_daemon()
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     server.token = token
     server.serve_forever()

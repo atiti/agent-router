@@ -70,8 +70,9 @@ def test_http_rejects_bad_token_and_handles_authenticated_call(monkeypatch):
 
 def test_followup_retries_do_not_send_twice(tmp_path, monkeypatch):
     monkeypatch.setattr(bridge, "agentroute_home", lambda: tmp_path)
+    monkeypatch.setattr(bridge, "_preflight", lambda thread: {"kind": "wait", "recipient": thread})
     calls = []
-    monkeypatch.setattr(bridge, "_deliver", lambda *args: calls.append(args) or {"id": "w-1234"})
+    monkeypatch.setattr(bridge, "_submit", lambda *args: calls.append(args) or {"id": "w-1234"})
     thread = "12345678-1234-4234-8234-123456789abc"
     request = "12345678-1234-4234-8234-123456789abd"
     assert bridge.followup(thread, request, "hello")["id"] == "w-1234"
@@ -81,21 +82,67 @@ def test_followup_retries_do_not_send_twice(tmp_path, monkeypatch):
         bridge.followup(thread, request, "different")
 
 
-def test_unknown_delivery_is_never_retried(tmp_path, monkeypatch):
+def test_preflight_failure_is_retryable_and_queryable(tmp_path, monkeypatch):
     monkeypatch.setattr(bridge, "agentroute_home", lambda: tmp_path)
+
+    def fail(_):
+        raise OSError("offline")
+
+    monkeypatch.setattr(bridge, "_preflight", fail)
+    thread = "12345678-1234-4234-8234-123456789abc"
+    request = "12345678-1234-4234-8234-123456789abd"
+    assert bridge.followup(thread, request, "hello")["state"] == "retryable"
+    assert bridge.request_status(request)["state"] == "retryable"
+    monkeypatch.setattr(bridge, "_preflight", lambda thread: {"kind": "wait", "recipient": thread})
+    monkeypatch.setattr(bridge, "_submit", lambda *a: {"id": "w-1234"})
+    assert bridge.followup(thread, request, "hello")["id"] == "w-1234"
+
+
+def test_unknown_submission_reconciles_without_resending(tmp_path, monkeypatch):
+    monkeypatch.setattr(bridge, "agentroute_home", lambda: tmp_path)
+    monkeypatch.setattr(bridge, "_preflight", lambda thread: {"kind": "wait", "recipient": thread})
     calls = []
 
     def fail(*args):
         calls.append(args)
         raise TimeoutError()
 
-    monkeypatch.setattr(bridge, "_deliver", fail)
+    monkeypatch.setattr(bridge, "_submit", fail)
+    monkeypatch.setattr(bridge, "_reconcile", lambda *a: (_ for _ in ()).throw(OSError()))
     thread = "12345678-1234-4234-8234-123456789abc"
     request = "12345678-1234-4234-8234-123456789abd"
-    with pytest.raises(TimeoutError):
-        bridge.followup(thread, request, "hello")
     assert bridge.followup(thread, request, "hello")["state"] == "unconfirmed"
+    monkeypatch.setattr(bridge, "_reconcile", lambda *a: {"id": "w-1234", "state": "queued"})
+    monkeypatch.setattr(bridge, "delivery_status", lambda _: {"receipt_state": "accepted_by_codex"})
+    assert bridge.request_status(request)["receipt_state"] == "accepted_by_codex"
+    assert bridge.followup(thread, request, "hello")["id"] == "w-1234"
     assert len(calls) == 1
+
+
+def test_stopped_herdr_is_recoverable_without_duplicate(tmp_path, monkeypatch):
+    monkeypatch.setattr(bridge, "agentroute_home", lambda: tmp_path)
+    monkeypatch.setattr(
+        bridge,
+        "_preflight",
+        lambda t: {"kind": "herdr", "team": "test", "member": "worker", "recipient": t},
+    )
+    attempts = []
+
+    def submit(*args):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise bridge.typer.BadParameter("Target is not live; no message sent")
+        return {"id": "herdr:test:voice-123", "state": "queued"}
+
+    monkeypatch.setattr(bridge, "_submit", submit)
+    monkeypatch.setattr(bridge, "_reconcile", lambda *a: None)
+    thread = "12345678-1234-4234-8234-123456789abc"
+    request = "12345678-1234-4234-8234-123456789abd"
+    assert bridge.followup(thread, request, "hello")["state"] == "retryable"
+    assert bridge.request_status(request)["state"] == "retryable"
+    assert bridge.followup(thread, request, "hello")["state"] == "queued"
+    assert bridge.followup(thread, request, "hello")["state"] == "queued"
+    assert len(attempts) == 2
 
 
 def test_mcp_initialize_discovery_call_and_notification(monkeypatch):
@@ -211,10 +258,8 @@ def test_archived_followup_returns_unsupported(monkeypatch):
             return {"thread": {"id": params["threadId"], "archived": True}}
 
     monkeypatch.setattr(bridge, "RpcClient", Client)
-    result = bridge._deliver(
-        "12345678-1234-4234-8234-123456789abc", "12345678-1234-4234-8234-123456789abd", "hello"
-    )
-    assert result["state"] == "unsupported"
+    result = bridge._preflight("12345678-1234-4234-8234-123456789abc")
+    assert result["kind"] == "unsupported"
 
 
 @pytest.mark.parametrize("status", ["idle", "notLoaded"])
@@ -241,9 +286,9 @@ def test_followup_queues_loaded_and_unloaded_sessions(monkeypatch, status):
         lambda *args, **kwargs: submitted.append((args, kwargs)) or {"id": "w-1234"},
     )
     monkeypatch.setattr(bridge.dashboard_actions, "queued", lambda wait: wait)
-    result = bridge._deliver(
-        "12345678-1234-4234-8234-123456789abc", "12345678-1234-4234-8234-123456789abd", "hello"
-    )
+    thread = "12345678-1234-4234-8234-123456789abc"
+    route = bridge._preflight(thread)
+    result = bridge._submit(route, "12345678-1234-4234-8234-123456789abd", "hello")
     assert result["id"] == "w-1234"
     assert len(submitted) == 1
 
@@ -264,3 +309,66 @@ def test_service_generates_private_token_and_preserves_it(tmp_path):
     assert secret.strip() not in str(payload)
     prepare_service("100.115.185.18", 18982, home=tmp_path, executable=tmp_path / "agentroute")
     assert token.read_text() == secret
+
+
+def test_bridge_restart_recovers_fired_waits(tmp_path, monkeypatch):
+    import sys
+
+    token = tmp_path / "token"
+    token.write_text("a" * 40)
+    token.chmod(0o600)
+    monkeypatch.setattr(sys, "argv", ["bridge", "--token-file", str(token)])
+    monkeypatch.setattr(bridge.waits, "load", lambda: [{"state": "fired"}])
+    starts = []
+    monkeypatch.setattr(bridge.waits, "ensure_daemon", lambda: starts.append("start"))
+
+    class Server:
+        def __init__(self, address, handler):
+            pass
+
+        def serve_forever(self):
+            pass
+
+    monkeypatch.setattr(bridge, "ThreadingHTTPServer", Server)
+    bridge.main()
+    assert starts == ["start"]
+
+
+def test_reconcile_finds_wait_by_request_id(monkeypatch):
+    request = "12345678-1234-4234-8234-123456789abd"
+    marker = bridge.request_identity("rakazo-owner-bridge", request)
+    wait = {"id": "w-1234", "spec": {"dashboard_request": marker}}
+    monkeypatch.setattr(bridge.waits, "load", lambda: [wait])
+    monkeypatch.setattr(bridge.waits, "load_archive", lambda: [])
+    monkeypatch.setattr(bridge.dashboard_actions, "queued", lambda w: {"id": w["id"]})
+    assert bridge._reconcile({"kind": "wait"}, request) == {"id": "w-1234"}
+
+
+def test_reconcile_finds_herdr_ledger_by_request_id(monkeypatch):
+    request = "12345678-1234-4234-8234-123456789abd"
+    marker = bridge.request_identity("rakazo-owner-bridge", request)
+    entry = {"state": "unknown"}
+    monkeypatch.setattr(
+        bridge.herdr_team, "load", lambda team: {"messages": {"voice-" + marker: entry}}
+    )
+    monkeypatch.setattr(bridge, "team_receipt", lambda team, mid, record: record)
+    assert bridge._reconcile({"kind": "herdr", "team": "test"}, request) == entry
+
+
+def test_missing_submission_evidence_remains_unconfirmed(tmp_path, monkeypatch):
+    monkeypatch.setattr(bridge, "agentroute_home", lambda: tmp_path)
+    monkeypatch.setattr(bridge, "_preflight", lambda t: {"kind": "wait", "recipient": t})
+    calls = []
+
+    def uncertain(*args):
+        calls.append(1)
+        raise TimeoutError()
+
+    monkeypatch.setattr(bridge, "_submit", uncertain)
+    monkeypatch.setattr(bridge, "_reconcile", lambda *args: None)
+    thread = "12345678-1234-4234-8234-123456789abc"
+    request = "12345678-1234-4234-8234-123456789abd"
+    assert bridge.followup(thread, request, "hello")["state"] == "unconfirmed"
+    assert bridge.request_status(request)["state"] == "unconfirmed"
+    assert bridge.followup(thread, request, "hello")["state"] == "unconfirmed"
+    assert len(calls) == 1

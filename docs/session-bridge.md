@@ -21,8 +21,11 @@ needed.
 
 `followup` takes `thread`, `message` and a caller-generated UUID `request_id`. Save and reuse the
 same request ID when retrying. It durably records intent before delivery. A reused ID with different
-content is rejected. An unconfirmed result requires reconciliation and is not resent automatically.
-The returned receipt ID can be checked with `receipt`. Delivery and recipient read are separate
+content is rejected. A failed preflight returns `retryable` and can be retried with the same ID. An uncertain
+submission is reconciled against the wait or Herdr ledger before retry. The `receipt` tool accepts
+either the request UUID or the returned receipt ID. A stopped Herdr terminal returns `retryable`
+when no submission was recorded. After the terminal is restored, retry the same request ID.
+The bridge restarts the wait daemon at startup if fired waits remain. Delivery and recipient read are separate
 states. Archived sessions return `unsupported` for follow-up. Unloaded sessions are queued through
 the existing wait daemon, which attempts to resume them. Successful queueing alone does not prove
 resume, delivery or recipient pickup.
