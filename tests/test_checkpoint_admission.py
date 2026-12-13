@@ -38,11 +38,8 @@ def write_checkpoint(path, provider="openai", *, portable=False):
 
 
 def assert_tag_not_applied(result, reason="opaque or unverifiable compaction checkpoint"):
-    assert set(result) == {"continue", "systemMessage"}
-    assert result["continue"] is True
-    assert "routing tag" in result["systemMessage"]
-    assert reason in result["systemMessage"]
-    assert "/compact" in result["systemMessage"]
+    assert result["continue"] is False
+    assert "cannot be verified" in result["stopReason"]
 
 
 def setup_route(tmp_path):
@@ -132,8 +129,10 @@ def test_opaque_checkpoint_keeps_native_without_switch_or_account_inference(tmp_
     before = store.latest("same-thread")["id"]
     with patch("agentroute.hook.select_turn_profile", return_value=selection):
         result = invoke(config, store, prompt, transcript_path=path, account_id="test-account")
-    if prompt.startswith("@"):
+    if prompt.startswith("@") and not prompt.startswith("@auto"):
         assert_tag_not_applied(result)
+    elif prompt.startswith("@auto"):
+        assert result["continue"] is True
     else:
         assert result == {"continue": True}
     assert store.latest("same-thread")["id"] == before
