@@ -1109,7 +1109,9 @@ def archivable(wait: dict[str, Any], now: float, retention: float) -> bool:
         return False
     if (wait.get("delivery") or {}).get("state", "none") not in SETTLED_DELIVERY_STATES:
         return False
-    if goal_release_pending(wait) or wait.get("pending_recipient"):
+    if goal_release_pending(wait):
+        return False
+    if wait.get("pending_recipient") and not wait.get("pending_recipient_error"):
         return False
     spec = wait.get("spec") or {}
     if spec.get("dashboard_request") or (wait.get("kind") == "event" and spec.get("event_id")):

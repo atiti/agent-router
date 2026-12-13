@@ -1226,3 +1226,18 @@ def test_pending_receipt_recovers_after_daemon_restart():
     result = waits.lookup(wait['id'])
     assert result['recipient_read']['thread'] == THREAD
     assert result['disposition']['action'] == 'complete'
+
+
+def test_errored_pending_receipt_retains_evidence_but_can_be_archived():
+    wait = waits.register(THREAD, 'external', {}, fired_payload='hello')
+    waits.update(wait['id'], lambda w: w['delivery'].update(
+        state='queued', client_message_id='exact', hook_turn_id='turn-1'))
+    waits.stage_recipient(wait['id'], THREAD, action='complete')
+    def admit_other(w):
+        w['state'] = 'delivered'
+        w['delivery'].update(state='delivered', turn_id='different')
+    waits.update(wait['id'], admit_other)
+    waits.finalize_pending_recipient(wait['id'])
+    current = waits.lookup(wait['id'])
+    assert current['pending_recipient_error']
+    assert waits.archivable(current, waits.last_activity(current) + 60, 60)
