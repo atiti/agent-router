@@ -1641,6 +1641,42 @@ def test_http_bridge_maps_codex_approval_reviewer_to_claude_reviewer(bridge_serv
     assert captured["payload"]["model"] == CLAUDE_BRIDGE_TIERS["fast"]
 
 
+def test_http_bridge_uses_configured_reviewer_and_keeps_account_selector(
+    bridge_server, monkeypatch,
+):
+    from agentroute.config import default_config
+    from agentroute.providers import ensure_claude_bridge_backend
+
+    server, captured = bridge_server
+    config = default_config()
+    ensure_claude_bridge_backend(config, 8090)
+    config.backends["claude"].review_model = "claude-sonnet-5"
+    monkeypatch.setattr("agentroute.claude_bridge.agentroute_config.load_config", lambda: config)
+    selected = {}
+
+    class Credentials:
+        def select(self, body, headers):
+            selected["model"] = body["model"]
+            return _FakeCredential()
+
+    BridgeHandler.credentials = Credentials()
+    host, port = server.server_address[:2]
+    body = json.dumps({
+        "model": "codex-auto-review@agentroute-profile-second",
+        "input": [{"role": "user", "content": "review this"}],
+        "tools": [],
+    }).encode()
+    request = urllib.request.Request(
+        f"http://{host}:{port}/v1/responses", data=body,
+        headers={"content-type": "application/json"}, method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        response.read()
+    assert response.status == 200
+    assert selected["model"] == "codex-auto-review@agentroute-profile-second"
+    assert captured["payload"]["model"] == "claude-sonnet-5"
+
+
 def test_http_bridge_forwards_upstream_pings_as_sse_heartbeats(bridge_server):
     server, captured = bridge_server
     captured["upstream_ping"] = True
