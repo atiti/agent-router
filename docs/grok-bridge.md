@@ -177,6 +177,27 @@ For foreground operation:
 agentroute grok serve --grok-binary /absolute/path/to/grok
 ```
 
+For a gateway-managed subscription bridge, set `backends.grok.api_key_env` to
+`AGENTROUTE_GROK_SUBSCRIPTION_BRIDGE_KEY` in the gateway's AgentRoute config
+and use `authorization` for `backends.grok.api_key_header`. Point
+`backends.grok.base_url` at the loopback bridge's `/v1` URL. Import a
+dedicated random bearer from a private environment variable, then start the
+bridge with the same protected backend credential store as the gateway:
+
+```sh
+agentroute backend import-credential grok GROK_SUBSCRIPTION_CLIENT_KEY
+unset GROK_SUBSCRIPTION_CLIENT_KEY
+agentroute grok serve --require-gateway-client-key
+```
+
+Use the flag in the command that supervises the protected bridge. The regular
+`grok install` command configures the default local service with no bearer
+requirement. Restart the protected bridge after rotating the bearer. With the
+flag, `POST /v1/responses`, `GET /usage`, and `GET /v1/models` require
+`Authorization: Bearer <key>`, and `GET /healthz` remains available for health
+checks. The current capacity probe sends no bearer to `/usage`, so it cannot
+refresh subscription allowance through a protected bridge.
+
 The installed service uses the absolute CLI path discovered during installation.
 It carries explicit `GROK_HOME`, `GROK_AUTH_PATH`, and `AGENTROUTE_HOME` overrides
 from installation. Reinstall after moving the CLI or changing these paths.
