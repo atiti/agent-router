@@ -12,6 +12,7 @@ import shutil
 import subprocess
 from enum import Enum
 from pathlib import Path
+from typing import Annotated
 
 import typer
 
@@ -22,6 +23,7 @@ from .grok_bridge import (
     BRIDGE_KEY_ENV,
     BRIDGE_KEY_PREFIX,
     DEFAULT_PORT,
+    SUBSCRIPTION_BRIDGE_KEY_ENV,
     GrokApiCredential,
     GrokCredential,
     GrokServer,
@@ -109,8 +111,25 @@ def serve(
     grok_binary: str = "grok",
     credential: CredentialMode = CredentialMode.subscription,
     instance: str = "",
+    require_gateway_client_key: Annotated[
+        bool,
+        typer.Option(
+            "--require-gateway-client-key",
+            help="Require a managed backend bearer for requests to the subscription bridge.",
+        ),
+    ] = False,
 ):
     """Serve the selected credential mode on loopback; subscription is the default."""
+    gateway_client_key = None
+    if require_gateway_client_key:
+        if credential != CredentialMode.subscription:
+            raise typer.BadParameter("--require-gateway-client-key is for subscription mode")
+        try:
+            gateway_client_key = read_managed_credential(SUBSCRIPTION_BRIDGE_KEY_ENV)
+        except (OSError, ValueError):
+            raise typer.BadParameter(
+                f"Import {SUBSCRIPTION_BRIDGE_KEY_ENV} into the owner-only backend credential store"
+            ) from None
     source = (
         GrokApiCredential() if credential == CredentialMode.api_key else GrokCredential(grok_binary)
     )
@@ -118,6 +137,7 @@ def serve(
         port or (API_PORT if credential == CredentialMode.api_key else DEFAULT_PORT),
         source,
         instance,
+        gateway_client_key=gateway_client_key,
     ).serve_forever()
 
 
