@@ -1111,6 +1111,8 @@ def archivable(wait: dict[str, Any], now: float, retention: float) -> bool:
         return False
     if goal_release_pending(wait):
         return False
+    if wait.get("pending_recipient") and not wait.get("pending_recipient_error"):
+        return False
     spec = wait.get("spec") or {}
     if spec.get("dashboard_request") or (wait.get("kind") == "event" and spec.get("event_id")):
         # Request and keyed-event deduplication scan the registry for a week.
@@ -1221,10 +1223,15 @@ def tick(
     for wait in sorted(due, key=lambda w: w["delivery"].get("reconciled_at", 0))[:1]:
         deliver(wait, client_factory, now)
     for wait in load():
+        if (wait.get("pending_recipient") and not wait.get("pending_recipient_error")
+                and wait["state"] == "delivered"):
+            finalize_pending_recipient(wait["id"])
         if goal_release_pending(wait):
             release_goal(wait, client_factory, now)
     return sum(
-        w["state"] in {"pending", "fired"} or goal_release_pending(w) for w in load()
+        w["state"] in {"pending", "fired"} or goal_release_pending(w)
+        or bool(w.get("pending_recipient") and not w.get("pending_recipient_error")
+                and w["state"] == "delivered") for w in load()
     )
 
 
@@ -1403,6 +1410,74 @@ def reconcile_for_recipient(wait_id: str, thread: str, client_factory: Callable[
     update(wait_id, admit)
 
 
+def stage_recipient(wait_id: str, thread: str, *, action: str, reason: str = "",
+                    triage_revision: int | None = None) -> dict[str, Any]:
+    """Save an unverified claim for later exact native admission reconciliation."""
+    if action not in {"continue", "waiting", "blocked", "replan", "complete", "duplicate"}:
+        raise WaitError("action must be continue, waiting, blocked, replan, complete or duplicate")
+
+    def stage(wait):
+        delivery = wait["delivery"]
+        if not thread or wait["thread_id"] != thread:
+            raise WaitError("record receipt from the target Codex thread")
+        if delivery["state"] in {"delivered", "inbox_pending"}:
+            return
+        if (wait["state"] != "fired" or delivery["state"] not in {"queued", "unknown"}
+                or not delivery.get("client_message_id") or not delivery.get("hook_turn_id")):
+            raise WaitError("wait must be admitted or projected before recording receipt")
+        pending = {"thread": thread, "turn_id": delivery["hook_turn_id"],
+                   "client_message_id": delivery["client_message_id"], "action": action,
+                   "reason": reason[:MAX_NOTE], "triage_revision": triage_revision}
+        old = wait.get("pending_recipient")
+        if old and old != pending:
+            raise WaitError("pending disposition already recorded; preserve the original receipt")
+        wait["pending_recipient"] = pending
+
+    return update(wait_id, stage)
+
+
+def finalize_pending_recipient(wait_id: str) -> None:
+    """Promote a staged claim only after the native queue's exact message is admitted."""
+    def finalize(wait):
+        pending = wait.get("pending_recipient")
+        delivery = wait["delivery"]
+        if not pending or wait["state"] != "delivered" or delivery["state"] != "delivered":
+            return
+        if (wait["thread_id"] != pending["thread"]
+                or delivery.get("turn_id") != pending["turn_id"]
+                or delivery.get("client_message_id") != pending["client_message_id"]):
+            wait["pending_recipient_error"] = "admission does not match pending receipt"
+            return
+        spec = wait["spec"]
+        triage = None
+        if pending.get("triage_revision") is not None:
+            try:
+                triage = verify_triage_result(wait_id, spec, pending["triage_revision"])
+            except WaitError as error:
+                wait["pending_recipient_error"] = str(error)
+                return
+        if spec.get("dashboard_workflow") == "owner_triage" and not triage:
+            wait["pending_recipient_error"] = "tracker triage revision required"
+            return
+        previous = wait.get("disposition")
+        if previous and (previous.get("action"), previous.get("reason")) != (
+                pending["action"], pending["reason"]):
+            wait["pending_recipient_error"] = "disposition already recorded"
+            return
+        now = time.time()
+        wait["recipient_read"] = wait.get("recipient_read") or {
+            "at": now, "thread": pending["thread"]
+        }
+        if not previous:
+            wait["disposition"] = {"action": pending["action"], "reason": pending["reason"],
+                                   "at": now, "thread": pending["thread"],
+                                   **({"triage": triage} if triage else {})}
+        wait.pop("pending_recipient", None)
+        wait.pop("pending_recipient_error", None)
+
+    update(wait_id, finalize)
+
+
 def record_recipient(
     wait_id: str,
     thread: str,
@@ -1421,6 +1496,13 @@ def record_recipient(
             raise WaitError("record receipt from the target Codex thread")
         if wait["delivery"]["state"] not in {"delivered", "inbox_pending"}:
             raise WaitError("wait must be admitted or projected before recording receipt")
+        pending = wait.get("pending_recipient")
+        if pending and (wait["delivery"].get("turn_id") != pending["turn_id"]
+                or wait["delivery"].get("client_message_id") != pending["client_message_id"]):
+            raise WaitError("admission does not match pending receipt")
+        if (pending and action and (pending["action"], pending["reason"])
+                != (action, reason[:MAX_NOTE])):
+            raise WaitError("pending disposition already recorded; preserve the original receipt")
         wait["recipient_read"] = wait.get("recipient_read") or {"at": now, "thread": thread}
         if action:
             disposition = {
