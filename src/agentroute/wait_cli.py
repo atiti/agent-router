@@ -561,8 +561,10 @@ def wait_resolve(
 ) -> None:
     """Record the recipient's next action; does not complete a work packet or grant approval."""
     try:
+        thread = os.environ.get("CODEX_THREAD_ID", "")
+        waits.reconcile_for_recipient(wait_id, thread, _client)
         wait = waits.record_recipient(
-            wait_id, os.environ.get("CODEX_THREAD_ID", ""), action=action, reason=reason,
+            wait_id, thread, action=action, reason=reason,
             triage_revision=triage_revision,
         )
     except waits.WaitError as error:

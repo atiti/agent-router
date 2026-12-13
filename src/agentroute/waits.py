@@ -1362,6 +1362,47 @@ def verify_triage_result(wait_id: str, spec: dict, revision: int) -> dict:
     return {"result": result, "revision": revision, "owner": owner}
 
 
+def reconcile_for_recipient(wait_id: str, thread: str, client_factory: Callable[[], Any]) -> None:
+    """Verify native admission before accepting a receipt during the daemon's scan delay."""
+    matches = find(wait_id)
+    if len(matches) != 1:
+        raise WaitError("wait not found")
+    wait = matches[0]
+    if not thread or wait["thread_id"] != thread:
+        raise WaitError("record receipt from the target Codex thread")
+    delivery = wait["delivery"]
+    if delivery["state"] in {"delivered", "inbox_pending"}:
+        return
+    message_id = delivery.get("client_message_id")
+    if wait["state"] != "fired" or delivery["state"] not in {"queued", "unknown"} or not message_id:
+        return
+    try:
+        with client_factory() as client:
+            turn_id = _scan_wake_history(client, wait, {"cursor": None})
+    except Exception as error:
+        raise WaitError("could not verify wait admission; retry resolve shortly") from error
+    if not turn_id:
+        raise WaitError("wait admission not yet visible; retry resolve shortly")
+
+    def admit(current):
+        current_delivery = current["delivery"]
+        if current["thread_id"] != thread:
+            raise WaitError("record receipt from the target Codex thread")
+        if current_delivery["state"] in {"delivered", "inbox_pending"}:
+            if current_delivery.get("turn_id") not in {None, turn_id}:
+                raise WaitError("wait admission changed during receipt verification")
+            return
+        if (current["state"] != "fired" or current_delivery["state"] not in {"queued", "unknown"}
+                or current_delivery.get("client_message_id") != message_id
+                or current_delivery.get("hook_turn_id") not in {None, turn_id}):
+            raise WaitError("wait admission changed during receipt verification")
+        current_delivery.update(state="delivered", mode="recipient_verified_admission",
+                                turn_id=turn_id, at=time.time())
+        current["state"] = "delivered"
+
+    update(wait_id, admit)
+
+
 def record_recipient(
     wait_id: str,
     thread: str,

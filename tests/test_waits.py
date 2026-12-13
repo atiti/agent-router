@@ -1068,3 +1068,57 @@ def test_native_rejection_after_route_hook_leaves_a_failed_receipt():
     current = waits.find(wait["id"])[0]
     assert current["delivery"]["state"] == "failed"
     assert current["delivery"]["turn_id"] == "turn-1"
+
+
+def test_resolve_verifies_queued_admission_before_daemon_scan(monkeypatch):
+    wait = waits.register(THREAD, 'external', {'dashboard_request': 'request-1'},
+                          fired_payload='hello')
+    client = FakeClient(goal=None)
+    client.message_client_id = 'exact-message'
+    client.turn_texts = [waits.wake_text(wait)]
+    waits.update(wait['id'], lambda w: w['delivery'].update(
+        state='queued', client_message_id='exact-message', hook_turn_id='turn-1'))
+    monkeypatch.setattr(wait_cli, '_client', lambda: client)
+    result = CliRunner().invoke(app, ['wait', 'resolve', wait['id'], '--action', 'complete'])
+    assert result.exit_code == 0, result.output
+    recorded = waits.lookup(wait['id'])
+    assert recorded['delivery']['state'] == 'delivered'
+    assert recorded['delivery']['turn_id'] == 'turn-1'
+    assert recorded['recipient_read']['thread'] == THREAD
+    assert recorded['disposition']['action'] == 'complete'
+
+
+def test_resolve_rejects_wrong_message_and_wrong_thread(monkeypatch):
+    wait = waits.register(THREAD, 'external', {}, fired_payload='hello')
+    client = FakeClient(goal=None)
+    client.message_client_id = 'different-message'
+    client.turn_texts = [waits.wake_text(wait)]
+    waits.update(wait['id'], lambda w: w['delivery'].update(
+        state='queued', client_message_id='expected-message'))
+    monkeypatch.setattr(wait_cli, '_client', lambda: client)
+    result = CliRunner().invoke(app, ['wait', 'resolve', wait['id'], '--action', 'complete'])
+    assert result.exit_code != 0
+    assert waits.lookup(wait['id'])['recipient_read'] is None
+    monkeypatch.setenv('CODEX_THREAD_ID', 'wrong-thread')
+    result = CliRunner().invoke(app, ['wait', 'resolve', wait['id'], '--action', 'complete'])
+    assert result.exit_code != 0
+    assert waits.lookup(wait['id'])['recipient_read'] is None
+
+
+def test_resolve_does_not_override_retirement_during_admission_scan(monkeypatch):
+    wait = waits.register(THREAD, 'external', {}, fired_payload='hello')
+    waits.update(wait['id'], lambda w: w['delivery'].update(
+        state='unknown', client_message_id='exact-message'))
+    def scan(client, snapshot, cursor):
+        def retire(current):
+            current['state'] = 'cancelled'
+            current['delivery']['state'] = 'retired'
+        waits.update(wait['id'], retire)
+        return 'turn-1'
+    monkeypatch.setattr(waits, '_scan_wake_history', scan)
+    monkeypatch.setattr(wait_cli, '_client', lambda: FakeClient(goal=None))
+    result = CliRunner().invoke(app, ['wait', 'resolve', wait['id'], '--action', 'complete'])
+    assert result.exit_code != 0
+    recorded = waits.lookup(wait['id'])
+    assert recorded['state'] == 'cancelled'
+    assert recorded['recipient_read'] is None
