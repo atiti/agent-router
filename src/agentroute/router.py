@@ -27,6 +27,7 @@ from .models import (
     Tier,
 )
 from .profiles import TurnProfileSelection
+from .provider_selection import candidate_capacity as selection_candidate_capacity
 from .provider_selection import failed_capacity, inferred_task_type, select_provider
 from .providers import backend_readiness
 from .signals import (
@@ -952,15 +953,11 @@ class Router:
                     if not ready:
                         fallback_details.append(f"{candidate}: unavailable")
                         continue
-                    candidate_capacity = backend_state(
-                        self.config,
-                        candidate,
-                        rate_limits=context.rate_limits,
-                        account_id=context.account_id,
-                        daily_spend=context.backend_daily_spend.get(candidate, 0.0),
-                        monthly_spend=context.backend_monthly_spend.get(candidate, 0.0),
+                    candidate_capacity = selection_candidate_capacity(
+                        self.config, context, candidate
                     )
-                    if candidate == "gpt" and self.gpt_profile_selector is not None:
+                    if (candidate == "gpt" and self.gpt_profile_selector is not None
+                            and self.config.capacity.profiles):
                         candidate_profile = self.gpt_profile_selector(proposed)
                         if candidate_profile is None or candidate_profile.selected is None:
                             fallback_details.append("gpt: no compatible account")
