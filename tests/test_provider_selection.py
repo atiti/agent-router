@@ -229,6 +229,25 @@ def test_revalidated_capacity_cannot_escape_adaptive_allowlist(setup_policy, mon
     assert decision.backend == "gpt"
 
 
+def test_exhausted_ranked_provider_uses_other_admitted_candidate(setup_policy, monkeypatch):
+    config, _ = setup_policy
+    config.capacity.enabled = True
+    config.routing.provider_selection.candidates = ["grok", "claude"]
+    config.routing.provider_selection.task_preferences = {"implementation": ["grok"]}
+    config.routing.backend_by_tier = dict.fromkeys(("fast", "normal", "smart", "max"), "grok")
+    config.backends["grok"].fallback_backend = "azure"
+    monkeypatch.setattr(
+        "agentroute.router.backend_state",
+        lambda _config, name, **kwargs: CapacityState(
+            name, "exhausted" if name == "grok" else "healthy", "test"
+        ),
+    )
+    decision = Router(config).route(context())
+    assert not decision.capacity_blocked
+    assert decision.backend == "claude"
+    assert decision.capacity_status == "fallback"
+
+
 def test_claude_pool_missing_sample_is_unknown_not_zero(monkeypatch):
     from agentroute.provider_selection import _claude_capacity
 
