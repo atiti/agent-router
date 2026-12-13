@@ -23,9 +23,12 @@ needed.
 same request ID when retrying. It durably records intent before delivery. A reused ID with different
 content is rejected. A failed preflight returns `retryable` and can be retried with the same ID. An uncertain
 submission is reconciled against the wait or Herdr ledger before retry. The `receipt` tool accepts
-either the request UUID or the returned receipt ID. A stopped Herdr terminal returns `retryable`
-when no submission was recorded. After the terminal is restored, retry the same request ID.
-The bridge restarts the wait daemon at startup if fired waits remain. Delivery and recipient read are separate
+either the request UUID or the returned receipt ID. When a Herdr terminal is stopped, the bridge
+keeps the instruction in its private local queue and retries the same request ID against the same
+thread when the terminal is available. The bridge checks its queue and fired waits every 15 seconds,
+restarting the wait daemon if needed. Recovery problems and restart attempts are recorded in the
+service log without message contents. Queued instructions are stored in the mode-0600 local receipt
+database until manually removed through a future retention workflow. Delivery and recipient read are separate
 states. Archived sessions return `unsupported` for follow-up. Unloaded sessions are queued through
 the existing wait daemon, which attempts to resume them. Successful queueing alone does not prove
 resume, delivery or recipient pickup.

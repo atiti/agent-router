@@ -10,6 +10,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from uuid import UUID
@@ -158,13 +159,29 @@ def _reconcile(route, request_id):
     marker = request_identity("rakazo-owner-bridge", request_id)
     if route["kind"] == "herdr":
         team, mid = route["team"], "voice-" + marker
-        entry = herdr_team.load(team)["messages"].get(mid)
-        return team_receipt(team, mid, entry) if entry else None
-    matches = [
-        w
-        for w in waits.load() + waits.load_archive()
-        if w.get("spec", {}).get("dashboard_request") == marker
-    ]
+        with herdr_team.locked(team) as data:
+            if data is None or not isinstance(data.get("messages"), dict):
+                raise ValueError("Herdr ledger unavailable")
+            entry = data["messages"].get(mid)
+            if entry and entry.get("target_thread") != route["recipient"]:
+                raise ValueError("Herdr receipt has a different recipient")
+            return team_receipt(team, mid, entry) if entry else None
+    with waits.locked_snapshot() as live:
+        archived = []
+        try:
+            with waits.archive_path().open() as stream:
+                for line in stream:
+                    entry = json.loads(line)
+                    if not isinstance(entry, dict):
+                        raise ValueError("Invalid wait archive entry")
+                    archived.append(entry)
+        except FileNotFoundError:
+            pass
+        matches = [
+            w for w in live + archived if w.get("spec", {}).get("dashboard_request") == marker
+        ]
+    if any(w.get("thread_id") != route["recipient"] for w in matches):
+        raise ValueError("Wait receipt has a different recipient")
     if not matches:
         return None
     if len({w["id"] for w in matches}) != 1:
@@ -182,6 +199,13 @@ def _ledger():
     db.execute(
         "CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, digest TEXT, receipt TEXT)"
     )
+    columns = {row[1] for row in db.execute("PRAGMA table_info(requests)")}
+    if "payload" not in columns:
+        try:
+            db.execute("ALTER TABLE requests ADD COLUMN payload TEXT")
+        except sqlite3.OperationalError:
+            if "payload" not in {row[1] for row in db.execute("PRAGMA table_info(requests)")}:
+                raise
     db.commit()
     return directory, db
 
@@ -210,7 +234,11 @@ def request_status(request_id):
                     _save(db, request_id, found)
                     record = found
                 else:
-                    return {"state": "unconfirmed", "request_id": request_id}
+                    return {
+                        "state": "retryable",
+                        "request_id": request_id,
+                        "reason": "No submission found; same request ID can be retried",
+                    }
             if record.get("id"):
                 try:
                     return {**record, **delivery_status(record["id"]), "request_id": request_id}
@@ -236,8 +264,13 @@ def followup(thread, request_id, message):
                 raise ValueError("Request ID already used for different content")
             if not old:
                 db.execute(
-                    "INSERT INTO requests VALUES (?, ?, ?)",
-                    (request_id, fingerprint, json.dumps({"state": "retryable"})),
+                    "INSERT INTO requests (id,digest,receipt,payload) VALUES (?, ?, ?, ?)",
+                    (
+                        request_id,
+                        fingerprint,
+                        json.dumps({"state": "retryable"}),
+                        json.dumps({"thread": thread, "message": message}),
+                    ),
                 )
                 db.commit()
                 record = {"state": "retryable"}
@@ -251,7 +284,8 @@ def followup(thread, request_id, message):
                 if found:
                     _save(db, request_id, found)
                     return found
-                return {"state": "unconfirmed", "request_id": request_id}
+                record = {"state": "retryable"}
+                _save(db, request_id, record)
             if record.get("state") != "retryable":
                 return record
             try:
@@ -464,6 +498,44 @@ class Handler(BaseHTTPRequestHandler):
             )
 
 
+def recovery_tick():
+    """Restart delivery and retry durable, exact-target admissions."""
+    if any(w.get("state") == "fired" for w in waits.load()):
+        if waits.ensure_daemon():
+            print("session bridge: wait daemon restart requested", flush=True)
+    _, db = _ledger()
+    try:
+        rows = db.execute(
+            "SELECT id,receipt,payload FROM requests WHERE payload IS NOT NULL"
+        ).fetchall()
+    finally:
+        db.close()
+    failures = 0
+    for request_id, receipt, payload in rows:
+        try:
+            record = json.loads(receipt) if receipt else {}
+            if record.get("state") not in {"retryable", "submitting"}:
+                continue
+            data = json.loads(payload)
+            result = followup(data["thread"], request_id, data["message"])
+            if result.get("state") in {"retryable", "unconfirmed"}:
+                failures += 1
+        except Exception:
+            failures += 1
+    return failures
+
+
+def recovery_loop(stop, interval=15):
+    while not stop.is_set():
+        try:
+            failures = recovery_tick()
+            if failures:
+                print(f"session bridge: {failures} requests awaiting recovery", flush=True)
+        except Exception as error:
+            print(f"session bridge recovery failed: {type(error).__name__}", flush=True)
+        stop.wait(interval)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="127.0.0.1")
@@ -476,11 +548,17 @@ def main():
     token = args.token_file.read_text().strip()
     if len(token) < 32 or not re.fullmatch(r"[A-Za-z0-9._~-]+", token):
         raise SystemExit("Token must contain at least 32 URL-safe characters")
-    if any(w.get("state") == "fired" for w in waits.load()):
-        waits.ensure_daemon()
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     server.token = token
-    server.serve_forever()
+    stop = threading.Event()
+    worker = threading.Thread(target=recovery_loop, args=(stop,), daemon=True)
+    worker.start()
+    try:
+        server.serve_forever()
+    finally:
+        stop.set()
+        worker.join(timeout=5)
+        server.server_close()
 
 
 if __name__ == "__main__":

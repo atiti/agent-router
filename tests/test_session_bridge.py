@@ -319,6 +319,7 @@ def test_bridge_restart_recovers_fired_waits(tmp_path, monkeypatch):
     token.chmod(0o600)
     monkeypatch.setattr(sys, "argv", ["bridge", "--token-file", str(token)])
     monkeypatch.setattr(bridge.waits, "load", lambda: [{"state": "fired"}])
+    monkeypatch.setattr(bridge, "agentroute_home", lambda: tmp_path)
     starts = []
     monkeypatch.setattr(bridge.waits, "ensure_daemon", lambda: starts.append("start"))
 
@@ -327,6 +328,11 @@ def test_bridge_restart_recovers_fired_waits(tmp_path, monkeypatch):
             pass
 
         def serve_forever(self):
+            import time
+
+            time.sleep(0.1)
+
+        def server_close(self):
             pass
 
     monkeypatch.setattr(bridge, "ThreadingHTTPServer", Server)
@@ -334,41 +340,157 @@ def test_bridge_restart_recovers_fired_waits(tmp_path, monkeypatch):
     assert starts == ["start"]
 
 
-def test_reconcile_finds_wait_by_request_id(monkeypatch):
+def test_reconcile_finds_wait_by_request_id(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
     request = "12345678-1234-4234-8234-123456789abd"
+    thread = "12345678-1234-4234-8234-123456789abc"
     marker = bridge.request_identity("rakazo-owner-bridge", request)
-    wait = {"id": "w-1234", "spec": {"dashboard_request": marker}}
-    monkeypatch.setattr(bridge.waits, "load", lambda: [wait])
-    monkeypatch.setattr(bridge.waits, "load_archive", lambda: [])
+    wait = {"id": "w-1234", "thread_id": thread, "spec": {"dashboard_request": marker}}
+
+    @contextmanager
+    def snapshot():
+        yield [wait]
+
+    monkeypatch.setattr(bridge.waits, "locked_snapshot", snapshot)
+    monkeypatch.setattr(bridge.waits, "archive_path", lambda: tmp_path / "absent")
     monkeypatch.setattr(bridge.dashboard_actions, "queued", lambda w: {"id": w["id"]})
-    assert bridge._reconcile({"kind": "wait"}, request) == {"id": "w-1234"}
+    assert bridge._reconcile({"kind": "wait", "recipient": thread}, request) == {"id": "w-1234"}
+    with pytest.raises(ValueError):
+        bridge._reconcile({"kind": "wait", "recipient": "wrong"}, request)
 
 
 def test_reconcile_finds_herdr_ledger_by_request_id(monkeypatch):
+    from contextlib import contextmanager
+
     request = "12345678-1234-4234-8234-123456789abd"
+    thread = "12345678-1234-4234-8234-123456789abc"
     marker = bridge.request_identity("rakazo-owner-bridge", request)
-    entry = {"state": "unknown"}
-    monkeypatch.setattr(
-        bridge.herdr_team, "load", lambda team: {"messages": {"voice-" + marker: entry}}
-    )
+    entry = {"state": "unknown", "target_thread": thread}
+
+    @contextmanager
+    def locked(team):
+        yield {"messages": {"voice-" + marker: entry}}
+
+    monkeypatch.setattr(bridge.herdr_team, "locked", locked)
     monkeypatch.setattr(bridge, "team_receipt", lambda team, mid, record: record)
-    assert bridge._reconcile({"kind": "herdr", "team": "test"}, request) == entry
+    assert (
+        bridge._reconcile({"kind": "herdr", "team": "test", "recipient": thread}, request) == entry
+    )
+    with pytest.raises(ValueError):
+        bridge._reconcile({"kind": "herdr", "team": "test", "recipient": "wrong"}, request)
 
 
-def test_missing_submission_evidence_remains_unconfirmed(tmp_path, monkeypatch):
+def test_crash_before_submit_recovers_with_same_request(tmp_path, monkeypatch):
     monkeypatch.setattr(bridge, "agentroute_home", lambda: tmp_path)
+    monkeypatch.setattr(bridge.waits, "load", lambda: [])
     monkeypatch.setattr(bridge, "_preflight", lambda t: {"kind": "wait", "recipient": t})
+    thread = "12345678-1234-4234-8234-123456789abc"
+    request = "12345678-1234-4234-8234-123456789abd"
+    directory, db = bridge._ledger()
+    fingerprint = bridge.hashlib.sha256(json.dumps([thread, "hello"]).encode()).hexdigest()
+    db.execute(
+        "INSERT INTO requests VALUES (?, ?, ?, ?)",
+        (
+            request,
+            fingerprint,
+            json.dumps({"state": "submitting", "route": {"kind": "wait", "recipient": thread}}),
+            json.dumps({"thread": thread, "message": "hello"}),
+        ),
+    )
+    db.commit()
+    db.close()
+    monkeypatch.setattr(bridge, "_reconcile", lambda *a: None)
     calls = []
+    monkeypatch.setattr(bridge, "_submit", lambda *a: calls.append(a) or {"id": "w-1234"})
+    assert bridge.recovery_tick() == 0
+    assert len(calls) == 1 and calls[0][1] == request and calls[0][0]["recipient"] == thread
+    assert bridge.followup(thread, request, "hello")["id"] == "w-1234"
+    assert len(calls) == 1
 
-    def uncertain(*args):
-        calls.append(1)
-        raise TimeoutError()
 
-    monkeypatch.setattr(bridge, "_submit", uncertain)
+def test_stopped_herdr_is_automatically_retried_to_exact_session(tmp_path, monkeypatch):
+    monkeypatch.setattr(bridge, "agentroute_home", lambda: tmp_path)
+    monkeypatch.setattr(bridge.waits, "load", lambda: [])
+    monkeypatch.setattr(
+        bridge,
+        "_preflight",
+        lambda t: {"kind": "herdr", "team": "test", "member": "worker", "recipient": t},
+    )
+    attempts = []
+
+    def submit(route, request, message):
+        attempts.append((route["recipient"], request, message))
+        if len(attempts) == 1:
+            raise bridge.typer.BadParameter("Target is not live; no message sent")
+        return {"id": "herdr:test:voice-123", "state": "queued"}
+
+    monkeypatch.setattr(bridge, "_submit", submit)
     monkeypatch.setattr(bridge, "_reconcile", lambda *args: None)
     thread = "12345678-1234-4234-8234-123456789abc"
     request = "12345678-1234-4234-8234-123456789abd"
-    assert bridge.followup(thread, request, "hello")["state"] == "unconfirmed"
-    assert bridge.request_status(request)["state"] == "unconfirmed"
-    assert bridge.followup(thread, request, "hello")["state"] == "unconfirmed"
-    assert len(calls) == 1
+    assert bridge.followup(thread, request, "hello")["state"] == "retryable"
+    assert bridge.recovery_tick() == 0
+    assert attempts == [(thread, request, "hello"), (thread, request, "hello")]
+    assert bridge.followup(thread, request, "hello")["state"] == "queued"
+    assert len(attempts) == 2
+
+
+def test_daemon_supervision_rechecks_each_tick(tmp_path, monkeypatch):
+    monkeypatch.setattr(bridge, "agentroute_home", lambda: tmp_path)
+    monkeypatch.setattr(bridge.waits, "load", lambda: [{"state": "fired"}])
+    starts = []
+    monkeypatch.setattr(bridge.waits, "ensure_daemon", lambda: starts.append(1))
+    assert bridge.recovery_tick() == 0
+    assert bridge.recovery_tick() == 0
+    assert len(starts) == 2
+
+
+def test_herdr_queue_recovers_with_real_team_ledger(tmp_path, monkeypatch):
+    from agentroute import herdr_team
+
+    monkeypatch.setattr(bridge, "agentroute_home", lambda: tmp_path)
+    monkeypatch.setattr(herdr_team, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(bridge.waits, "load", lambda: [])
+    thread = "12345678-1234-4234-8234-123456789abc"
+    request = "12345678-1234-4234-8234-123456789abd"
+    team = {
+        "id": "demo",
+        "namespace": "markster",
+        "packet": "packet",
+        "item": "item",
+        "core_session": "ar123",
+        "tui_session": "agentroute",
+        "messages": {},
+        "members": {"worker": {"attempt": "a", "thread": thread}},
+    }
+    path = herdr_team.path_for("demo")
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(team))
+    monkeypatch.setattr(herdr_team, "save", lambda name, data: path.write_text(json.dumps(data)))
+    active = {"live": False}
+    monkeypatch.setattr(
+        herdr_team,
+        "own_terminal",
+        lambda *_: {"state": "live", "address": "t1"} if active["live"] else None,
+    )
+    sent = []
+    monkeypatch.setattr(herdr_team, "core", lambda *args, **kw: sent.append(args) or {"ok": True})
+    monkeypatch.setattr(
+        bridge,
+        "_preflight",
+        lambda t: {"kind": "herdr", "team": "demo", "member": "worker", "recipient": t},
+    )
+    monkeypatch.setattr(
+        bridge,
+        "team_receipt",
+        lambda team, mid, record: {"id": f"herdr:{team}:{mid}", "state": record["state"]},
+    )
+    assert bridge.followup(thread, request, "hello")["state"] == "retryable"
+    active["live"] = True
+    assert bridge.recovery_tick() == 0
+    assert len(sent) == 1
+    entry = next(iter(json.loads(path.read_text())["messages"].values()))
+    assert entry["target_thread"] == thread and entry["state"] == "submitted"
+    bridge.recovery_tick()
+    assert len(sent) == 1
