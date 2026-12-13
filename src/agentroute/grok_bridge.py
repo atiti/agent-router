@@ -41,6 +41,7 @@ MODELS = ("grok-4.7-build-fast", "grok-4.6", "grok-4.7", "grok-4.5")
 API_MODELS = tuple(model for model in MODELS if model != "grok-4.7-build-fast")
 BRIDGE_KEY_ENV = "AGENTROUTE_GROK_BRIDGE_KEY"
 BRIDGE_KEY_PREFIX = "ar-grok-"
+SUBSCRIPTION_BRIDGE_KEY_ENV = "AGENTROUTE_GROK_SUBSCRIPTION_BRIDGE_KEY"
 
 
 class GrokCredential:
@@ -295,9 +296,10 @@ def open_upstream(request, *, timeout):
 class GrokServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, port, credential, instance=""):
+    def __init__(self, port, credential, instance="", *, gateway_client_key=None):
         self.credential = credential
         self.instance = instance
+        self.gateway_client_key = gateway_client_key
         try:
             self.api_client_key = read_managed_credential(BRIDGE_KEY_ENV)
         except (OSError, ValueError):
@@ -317,6 +319,20 @@ class GrokHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
+
+    def _gateway_client_authorized(self):
+        key = self.server.gateway_client_key
+        if key is None:
+            return True
+        supplied = self.headers.get_all("Authorization", [])
+        if (
+            len(supplied) == 1
+            and supplied[0].isascii()
+            and hmac.compare_digest(supplied[0], "Bearer " + key)
+        ):
+            return True
+        self._json(401, {"error": "Local bridge authentication required"})
+        return False
 
     def do_GET(self):
         if self.headers.get("Origin") or self.headers.get("Host", "").split(":")[0] not in {
@@ -350,6 +366,8 @@ class GrokHandler(BaseHTTPRequestHandler):
                     **proof,
                 },
             )
+        elif self.path in {"/usage", "/v1/models"} and not self._gateway_client_authorized():
+            return
         elif self.path == "/usage":
             from .grok_usage import fetch_usage, read_snapshot
 
@@ -380,6 +398,8 @@ class GrokHandler(BaseHTTPRequestHandler):
             "localhost",
         }:
             self._json(403, {"error": "Browser origins are not accepted"})
+            return
+        if not self._gateway_client_authorized():
             return
         if getattr(self.server.credential, "mode", "subscription") == "api-key":
             try:
