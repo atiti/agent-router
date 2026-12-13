@@ -229,6 +229,25 @@ def test_revalidated_capacity_cannot_escape_adaptive_allowlist(setup_policy, mon
     assert decision.backend == "gpt"
 
 
+def test_exhausted_ranked_provider_uses_other_admitted_candidate(setup_policy, monkeypatch):
+    config, _ = setup_policy
+    config.capacity.enabled = True
+    config.routing.provider_selection.candidates = ["grok", "claude"]
+    config.routing.provider_selection.task_preferences = {"implementation": ["grok"]}
+    config.routing.backend_by_tier = dict.fromkeys(("fast", "normal", "smart", "max"), "grok")
+    config.backends["grok"].fallback_backend = "azure"
+    monkeypatch.setattr(
+        "agentroute.router.backend_state",
+        lambda _config, name, **kwargs: CapacityState(
+            name, "exhausted" if name == "grok" else "healthy", "test"
+        ),
+    )
+    decision = Router(config).route(context())
+    assert not decision.capacity_blocked
+    assert decision.backend == "claude"
+    assert decision.capacity_status == "fallback"
+
+
 def test_claude_pool_missing_sample_is_unknown_not_zero(monkeypatch):
     from agentroute.provider_selection import _claude_capacity
 
@@ -274,8 +293,12 @@ def test_builtin_claude_limits_match_bridge_and_keep_long_history_eligible(setup
 def test_subscription_preferred_despite_api_score_and_switching(setup_policy):
     config, states = setup_policy
     states["gpt"] = CapacityState("gpt", "healthy", "74% used", used_percent=74)
-    selected, receipt = pick(config, task="formatting", current_model="deepseek-flash",
-                             current_model_provider="agentroute-deepseek")
+    selected, receipt = pick(
+        config,
+        task="formatting",
+        current_model="deepseek-flash",
+        current_model_provider="agentroute-deepseek",
+    )
     assert selected in {"gpt", "claude", "grok"}
     assert receipt["selection_pool"] == "subscription"
     assert next(r for r in receipt["candidates"] if r["backend"] == "deepseek")["eligible"]
@@ -310,8 +333,11 @@ def test_subscription_api_equivalent_price_does_not_penalize_score(setup_policy)
     config, _ = setup_policy
     config.routing.provider_selection.cost_weight = 2
     _, receipt = pick(config)
-    assert all(row["cost_penalty"] == 0 for row in receipt["candidates"]
-               if row["backend"] in {"gpt", "claude", "grok"})
+    assert all(
+        row["cost_penalty"] == 0
+        for row in receipt["candidates"]
+        if row["backend"] in {"gpt", "claude", "grok"}
+    )
 
 
 @pytest.mark.parametrize(
@@ -324,7 +350,11 @@ def test_subscription_api_equivalent_price_does_not_penalize_score(setup_policy)
     ],
 )
 def test_adaptive_capacity_revalidation_honors_admitted_fallback_chain(
-    setup_policy, monkeypatch, exhausted, allowed, expected,
+    setup_policy,
+    monkeypatch,
+    exhausted,
+    allowed,
+    expected,
 ):
     config, _ = setup_policy
     config.capacity.enabled = True
@@ -341,9 +371,53 @@ def test_adaptive_capacity_revalidation_honors_admitted_fallback_chain(
         return CapacityState(name, "exhausted" if name in exhausted else "healthy", "test")
 
     monkeypatch.setattr("agentroute.router.backend_state", capacity)
+    monkeypatch.setattr(
+        "agentroute.router.selection_candidate_capacity",
+        lambda config, context, name: capacity(config, name),
+    )
     d = Router(config).route(context())
     assert d.capacity_blocked == (expected is None)
     assert d.backend == (expected or "grok")
     assert set(checked) <= set(allowed)
     if expected:
         assert d.capacity_status == "fallback"
+
+
+def test_fallback_to_gpt_without_configured_profiles(setup_policy, monkeypatch):
+    config, _ = setup_policy
+    config.capacity.enabled = True
+    config.capacity.profiles = {}
+    config.routing.provider_selection.candidates = ["grok", "gpt"]
+    config.routing.provider_selection.task_preferences = {"implementation": ["grok"]}
+    config.routing.backend_by_tier = dict.fromkeys(("fast", "normal", "smart", "max"), "grok")
+    config.backends["grok"].fallback_backend = "gpt"
+    monkeypatch.setattr(
+        "agentroute.router.backend_state",
+        lambda c, n, **kw: CapacityState(n, "exhausted" if n == "grok" else "healthy", "test"),
+    )
+    monkeypatch.setattr(
+        "agentroute.router.selection_candidate_capacity",
+        lambda c, ctx, n: CapacityState(n, "healthy", "test"),
+    )
+    decision = Router(config, gpt_profile_selector=lambda tier: None).route(context())
+    assert not decision.capacity_blocked
+    assert decision.backend == "gpt"
+
+
+def test_revalidation_skips_newly_exhausted_claude(setup_policy, monkeypatch):
+    config, _ = setup_policy
+    config.capacity.enabled = True
+    config.routing.provider_selection.candidates = ["grok", "claude", "deepseek"]
+    config.routing.provider_selection.task_preferences = {"implementation": ["grok"]}
+    config.routing.backend_by_tier = dict.fromkeys(("fast", "normal", "smart", "max"), "grok")
+    config.backends["grok"].fallback_backend = "claude"
+    monkeypatch.setattr(
+        "agentroute.router.backend_state", lambda c, n, **kw: CapacityState(n, "exhausted", "test")
+    )
+    monkeypatch.setattr(
+        "agentroute.router.selection_candidate_capacity",
+        lambda c, ctx, n: CapacityState(n, "exhausted" if n == "claude" else "healthy", "test"),
+    )
+    decision = Router(config).route(context())
+    assert not decision.capacity_blocked
+    assert decision.backend == "deepseek"
