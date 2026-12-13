@@ -1,22 +1,29 @@
 import base64
+import io
 import json
+import os
 import stat
+import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from textwrap import dedent
 from types import SimpleNamespace
 
 import pytest
 
-from agentroute import gateway_chatgpt
+from agentroute import gateway, gateway_chatgpt
 from agentroute.config import default_config
 from agentroute.gateway import (
+    GPT_HOMES_ENV,
     GatewayRequestError,
     GatewayServer,
     gateway_model_ids,
     load_or_create_gateway_key,
+    named_gpt_homes,
     normalized_input,
     resolve_target,
 )
@@ -35,12 +42,12 @@ class RecordingRouter:
         )
 
 
-real_login_available = gateway_chatgpt.login_available
-
-
 @pytest.fixture(autouse=True)
-def no_chatgpt_login(monkeypatch):
-    monkeypatch.setattr(gateway_chatgpt, "login_available", lambda: False)
+def isolate_credentials(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setenv("AGENTROUTE_HOME", str(tmp_path / "agentroute"))
+    monkeypatch.setenv("AGENTROUTE_CREDENTIALS_FILE", str(tmp_path / "backend-credentials.env"))
+    monkeypatch.delenv(GPT_HOMES_ENV, raising=False)
 
 
 def deepseek_config(monkeypatch, base_url="https://api.deepseek.com"):
@@ -186,14 +193,14 @@ def fake_token(expires_in):
     return "h." + base64.urlsafe_b64encode(claims).decode().rstrip("=") + ".s"
 
 
-def write_login(home, expires_in, token_name="access"):
+def write_login(home, expires_in, token_name="access", *, account_id="acct-1"):
     (home / "auth.json").write_text(
         json.dumps(
             {
                 "auth_mode": "chatgpt",
                 "tokens": {
                     "access_token": fake_token(expires_in) + token_name,
-                    "account_id": "acct-1",
+                    "account_id": account_id,
                     "refresh_token": "never-read",
                 },
             }
@@ -223,7 +230,6 @@ def test_subscription_body_sends_system_messages_as_developer_messages():
 
 
 def test_subscription_is_served_only_with_a_chatgpt_login(monkeypatch, tmp_path):
-    monkeypatch.setattr(gateway_chatgpt, "login_available", real_login_available)
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     assert not gateway_chatgpt.login_available()
     write_login(tmp_path, 3600)
@@ -251,8 +257,9 @@ def test_expiring_token_is_refreshed_by_codex_then_reread(monkeypatch, tmp_path)
     refreshed = []
 
     class FakeCodex:
-        def __init__(self, binary):
-            pass
+        def __init__(self, binary, *, codex_home, model_provider):
+            assert codex_home == tmp_path
+            assert model_provider == "openai"
 
         def __enter__(self):
             return self
@@ -274,7 +281,7 @@ def test_refresh_that_leaves_an_expired_token_fails(monkeypatch, tmp_path):
     write_login(tmp_path, -5)
 
     class IdleCodex:
-        def __init__(self, binary):
+        def __init__(self, binary, **kwargs):
             pass
 
         def __enter__(self):
@@ -289,3 +296,140 @@ def test_refresh_that_leaves_an_expired_token_fails(monkeypatch, tmp_path):
     monkeypatch.setattr(gateway_chatgpt, "_CodexAppServer", IdleCodex)
     with pytest.raises(gateway_chatgpt.ChatGptLoginError, match="expired"):
         gateway_chatgpt.current_login()
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["not-json", "[]", '{"team/other":"/absolute"}', '{"team":"relative"}', '{"team":null}'],
+)
+def test_invalid_named_account_config_fails_at_startup(monkeypatch, value):
+    monkeypatch.setenv(GPT_HOMES_ENV, value)
+    with pytest.raises(ValueError, match=GPT_HOMES_ENV):
+        named_gpt_homes()
+
+
+def test_named_account_model_is_unavailable_when_gpt_is_disabled(tmp_path):
+    write_login(tmp_path, 3600)
+    config = default_config()
+    config.backends["gpt"].enabled = False
+    homes = {"team": tmp_path}
+    assert "gpt/team/normal" not in gateway_model_ids(config, homes)
+    with pytest.raises(GatewayRequestError, match="disabled"):
+        resolve_target(config, RecordingRouter(), "gpt/team/normal", {}, homes)
+
+
+def test_named_gpt_requests_use_separate_refresh_subprocesses(monkeypatch, tmp_path):
+    write_login(tmp_path, 3600, "default", account_id="acct-default")
+    homes = {name: tmp_path / name for name in ("alpha", "beta", "missing", "invalid", "stale")}
+    for name in ("alpha", "beta", "stale"):
+        home = homes[name]
+        home.mkdir()
+        if name != "stale":
+            write_login(home, 3600, f"{name}-new", account_id=f"acct-{name}")
+            (home / "auth.json").rename(home / "refreshed.json")
+        write_login(home, -60, f"{name}-old", account_id=f"acct-{name}")
+    homes["invalid"].mkdir()
+    (homes["invalid"] / "auth.json").write_text(
+        '{"auth_mode":"chatgpt","tokens":{"access_token":42,"account_id":"acct-invalid"}}'
+    )
+    monkeypatch.setenv(GPT_HOMES_ENV, json.dumps({name: str(path) for name, path in homes.items()}))
+
+    codex = tmp_path / "fixture-codex"
+    codex.write_text(
+        f"#!{sys.executable}\n"
+        + dedent("""\
+        import json
+        import os
+        import sys
+        from pathlib import Path
+
+        assert sys.argv[1:] == ["app-server", "--stdio", "-c", 'model_provider="openai"']
+        home = Path(os.environ["CODEX_HOME"])
+        for line in sys.stdin:
+            request = json.loads(line)
+            if request["method"] == "model/list":
+                with (home / "refresh-attempts").open("a") as log:
+                    log.write("refresh\\n")
+                if home.name == "stale":
+                    print(json.dumps({"id": request["id"], "error": "fixture secret"}), flush=True)
+                    continue
+                (home / "refreshed.json").replace(home / "auth.json")
+            if "id" in request:
+                print(json.dumps({"id": request["id"], "result": {}}), flush=True)
+        """)
+    )
+    codex.chmod(0o700)
+    monkeypatch.setattr(gateway_chatgpt, "routed_codex_binary", lambda: codex)
+
+    class FakeUpstream(io.BytesIO):
+        status = 200
+        headers = {"Content-Type": "text/event-stream"}
+
+    def upstream(request, *, timeout):
+        assert request.full_url == f"{gateway_chatgpt.CHATGPT_BASE_URL}/responses"
+        body = json.loads(request.data)
+        return FakeUpstream(
+            json.dumps(
+                {
+                    "account": request.get_header("Chatgpt-account-id"),
+                    "auth": request.get_header("Authorization"),
+                    "model": body["model"],
+                }
+            ).encode()
+        )
+
+    monkeypatch.setattr(gateway, "open_upstream", upstream)
+    config = default_config()
+    router = RecordingRouter("gpt")
+    with GatewayServer("127.0.0.1", 0, "client-key", config, router) as server:
+        url = serve_in_thread(server)
+        headers = {"Authorization": "Bearer client-key"}
+
+        def post(model):
+            request = urllib.request.Request(
+                f"{url}/v1/responses", data=json.dumps({"model": model}).encode(), headers=headers
+            )
+            with urllib.request.urlopen(request, timeout=10) as response:
+                return response.headers["X-AgentRoute-Route"], json.load(response)
+
+        try:
+            # Configuration is captured when the server starts.
+            monkeypatch.delenv(GPT_HOMES_ENV)
+            request = urllib.request.Request(f"{url}/v1/models", headers=headers)
+            with urllib.request.urlopen(request, timeout=10) as response:
+                models = {model["id"] for model in json.load(response)["data"]}
+            assert {"gpt/normal", "gpt/alpha/normal", "gpt/beta/normal"} <= models
+            assert {"gpt/missing/normal", "gpt/invalid/normal"}.isdisjoint(models)
+
+            selections = ["alpha", "beta", "alpha"]
+            with ThreadPoolExecutor(max_workers=3) as executor:
+                responses = list(executor.map(lambda name: post(f"gpt/{name}/normal"), selections))
+            model = config.backends["gpt"].tiers["normal"].model
+            for name, (route, payload) in zip(selections, responses, strict=True):
+                assert route == f"gpt/{name}/normal {model}"
+                assert payload["account"] == f"acct-{name}"
+                assert payload["auth"].startswith("Bearer ")
+                assert payload["auth"].endswith(f"{name}-new")
+                assert payload["model"] == model
+            for name in ("alpha", "beta"):
+                assert (homes[name] / "refresh-attempts").read_text() == "refresh\n"
+            for model_id, error_code in (
+                ("gpt/unknown/normal", 400),
+                ("gpt/alpha/unknown", 400),
+                ("gpt/missing/normal", 502),
+                ("gpt/invalid/normal", 502),
+                ("gpt/stale/normal", 502),
+            ):
+                with pytest.raises(urllib.error.HTTPError) as rejected:
+                    post(model_id)
+                with rejected.value as error:
+                    assert error.code == error_code
+                    assert b"fixture secret" not in error.read()
+            assert not router.contexts
+            assert post("gpt/normal")[1]["account"] == "acct-default"
+            assert post("agentroute/normal")[1]["account"] == "acct-default"
+            assert router.contexts[0].latest_prompt.startswith("@normal ")
+            assert os.environ["CODEX_HOME"] == str(tmp_path)
+            assert not (tmp_path / "refresh-attempts").exists()
+        finally:
+            server.shutdown()

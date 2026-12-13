@@ -13,6 +13,11 @@ existing endpoint. Clients choose one of these model names:
 Backends with an HTTP base URL are served directly. The ChatGPT subscription
 (``gpt``) is served from the Codex login: the gateway reads Codex's access token
 and has Codex refresh it, and never writes the login file.
+
+Set ``AGENTROUTE_GATEWAY_GPT_HOMES`` to a JSON object mapping account names to
+absolute Codex home paths to expose ``gpt/<name>/<tier>`` on this server. Each
+home must have its own Codex file login. The gateway key grants access to all
+configured accounts. These model IDs are explicit selections.
 """
 
 from __future__ import annotations
@@ -20,17 +25,19 @@ from __future__ import annotations
 import hmac
 import json
 import os
+import re
 import secrets
 import stat
 import urllib.error
 import urllib.request
+from collections.abc import Mapping
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 from . import gateway_chatgpt
-from .config import AppConfig, agentroute_home, load_config
+from .config import AppConfig, agentroute_home, codex_home, load_config
 from .grok_bridge import MissingCredential, open_upstream, read_managed_credential
 from .models import RouteContext
 from .providers import backend_readiness
@@ -41,6 +48,7 @@ DEFAULT_GATEWAY_PORT = 8095
 ROUTED_PREFIX = "agentroute"
 AUTO_MODEL = f"{ROUTED_PREFIX}/auto"
 GATEWAY_TIERS = ("fast", "normal", "smart", "max")
+GPT_HOMES_ENV = "AGENTROUTE_GATEWAY_GPT_HOMES"
 UPSTREAM_TIMEOUT_SECONDS = 600
 MAX_REQUEST_BYTES = 32 * 1024 * 1024
 STREAM_CHUNK_BYTES = 16 * 1024
@@ -59,7 +67,30 @@ class GatewayTarget:
     base_url: str
     api_key: str | None
     api_key_header: str
-    subscription: bool = False
+    subscription_home: Path | None = None
+
+    @property
+    def subscription(self) -> bool:
+        return self.subscription_home is not None
+
+
+def named_gpt_homes() -> dict[str, Path]:
+    """Load the operator's gateway-specific account allowlist at startup."""
+    raw = os.environ.get(GPT_HOMES_ENV, "{}")
+    try:
+        settings = json.loads(raw)
+    except ValueError:
+        raise ValueError(f"{GPT_HOMES_ENV} must be a JSON object") from None
+    if not isinstance(settings, dict):
+        raise ValueError(f"{GPT_HOMES_ENV} must be a JSON object")
+    homes = {}
+    for name, value in settings.items():
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", name):
+            raise ValueError(f"{GPT_HOMES_ENV} contains an invalid account name")
+        if not isinstance(value, str) or not Path(value).is_absolute() or "\0" in value:
+            raise ValueError(f"{GPT_HOMES_ENV} account homes must be absolute paths")
+        homes[name] = Path(value).resolve()
+    return homes
 
 
 def gateway_key_path() -> Path:
@@ -95,10 +126,15 @@ def servable_backends(config: AppConfig) -> list[str]:
     return names
 
 
-def gateway_model_ids(config: AppConfig) -> list[str]:
+def gateway_model_ids(config: AppConfig, gpt_homes: Mapping[str, Path] | None = None) -> list[str]:
     ids = [AUTO_MODEL] + [f"{ROUTED_PREFIX}/{tier}" for tier in GATEWAY_TIERS]
     for name in servable_backends(config):
         ids.extend(f"{name}/{tier}" for tier in config.backends[name].tiers)
+    gpt = config.backends.get(gateway_chatgpt.CHATGPT_BACKEND)
+    if gpt is not None and gpt.enabled:
+        for name, home in (gpt_homes or {}).items():
+            if gateway_chatgpt.login_available(home):
+                ids.extend(f"gpt/{name}/{tier}" for tier in gpt.tiers)
     return ids
 
 
@@ -136,11 +172,30 @@ def backend_api_key(config: AppConfig, name: str) -> str | None:
 
 
 def resolve_target(
-    config: AppConfig, router: Router, model: str, body: dict[str, Any]
+    config: AppConfig,
+    router: Router,
+    model: str,
+    body: dict[str, Any],
+    gpt_homes: Mapping[str, Path] | None = None,
 ) -> GatewayTarget:
     prefix, _, tier = model.partition("/")
     if not tier:
         raise GatewayRequestError(f"Unknown model {model!r}; list models with GET /v1/models")
+    if prefix == gateway_chatgpt.CHATGPT_BACKEND and "/" in tier:
+        name, _, tier = tier.partition("/")
+        home = (gpt_homes or {}).get(name)
+        if home is None:
+            raise GatewayRequestError(f"GPT account {name!r} is not configured for the gateway")
+        backend = config.backends.get(prefix)
+        if backend is None or not backend.enabled:
+            raise GatewayRequestError("The GPT backend is disabled")
+        targets = backend.tiers
+        if tier not in targets:
+            raise GatewayRequestError(f"GPT account {name!r} has no {tier!r} tier")
+        target = targets[tier]
+        return subscription_target(
+            f"{prefix}/{name}", tier, target.model, target.reasoning_effort, home
+        )
     servable = servable_backends(config)
     if prefix == ROUTED_PREFIX:
         if tier != "auto" and tier not in GATEWAY_TIERS:
@@ -177,16 +232,7 @@ def resolve_target(
         target_model, effort = targets[tier].model, targets[tier].reasoning_effort
     backend = config.backends[backend_name]
     if backend_name == gateway_chatgpt.CHATGPT_BACKEND:
-        return GatewayTarget(
-            backend=backend_name,
-            tier=target_tier,
-            model=target_model,
-            reasoning_effort=effort,
-            base_url=gateway_chatgpt.CHATGPT_BASE_URL,
-            api_key=None,
-            api_key_header="authorization",
-            subscription=True,
-        )
+        return subscription_target(backend_name, target_tier, target_model, effort, codex_home())
     return GatewayTarget(
         backend=backend_name,
         tier=target_tier,
@@ -195,6 +241,21 @@ def resolve_target(
         base_url=backend.base_url.rstrip("/"),
         api_key=backend_api_key(config, backend_name),
         api_key_header=backend.api_key_header,
+    )
+
+
+def subscription_target(
+    backend: str, tier: str, model: str, effort: str | None, home: Path
+) -> GatewayTarget:
+    return GatewayTarget(
+        backend=backend,
+        tier=tier,
+        model=model,
+        reasoning_effort=effort,
+        base_url=gateway_chatgpt.CHATGPT_BASE_URL,
+        api_key=None,
+        api_key_header="authorization",
+        subscription_home=home,
     )
 
 
@@ -232,8 +293,9 @@ def upstream_body(body: dict[str, Any], target: GatewayTarget) -> dict[str, Any]
 
 def upstream_request(body: dict[str, Any], target: GatewayTarget) -> urllib.request.Request:
     headers = {"Content-Type": "application/json", "Accept": "text/event-stream, application/json"}
-    if target.subscription:
-        headers.update(gateway_chatgpt.request_headers(gateway_chatgpt.current_login()))
+    if target.subscription_home is not None:
+        login = gateway_chatgpt.current_login(target.subscription_home)
+        headers.update(gateway_chatgpt.request_headers(login))
     elif target.api_key:
         if target.api_key_header.lower() == "authorization":
             headers["Authorization"] = f"Bearer {target.api_key}"
@@ -259,6 +321,7 @@ class GatewayServer(ThreadingHTTPServer):
         router: Router | None = None,
     ):
         self.client_key = client_key
+        self.gpt_homes = named_gpt_homes()
         self.config = config or load_config()
         self.router = router or Router(self.config)
         super().__init__((host, port), GatewayHandler)
@@ -298,7 +361,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
         if path.endswith("/models"):
             data = [
                 {"id": model, "object": "model", "owned_by": "agentroute"}
-                for model in gateway_model_ids(self.server.config)
+                for model in gateway_model_ids(self.server.config, self.server.gpt_homes)
             ]
             self._json(200, {"object": "list", "data": data})
             return
@@ -320,7 +383,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
             if not isinstance(body, dict):
                 raise GatewayRequestError("Request body must be a JSON object")
             model = str(body.get("model") or AUTO_MODEL)
-            target = resolve_target(self.server.config, self.server.router, model, body)
+            target = resolve_target(
+                self.server.config, self.server.router, model, body, self.server.gpt_homes
+            )
         except json.JSONDecodeError:
             self._error(400, "Request body is not valid JSON")
             return
