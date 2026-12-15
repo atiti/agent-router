@@ -37,6 +37,7 @@ API_UPSTREAM = "https://api.x.ai/v1"
 DEFAULT_PORT = 8092
 API_PORT = 8093
 MAX_BODY = 50 * 1024 * 1024
+COMPACTION_OUTPUT_TOKENS = 32_768
 MODELS = ("grok-4.7-build-fast", "grok-4.6", "grok-4.7", "grok-4.5")
 API_MODELS = tuple(model for model in MODELS if model != "grok-4.7-build-fast")
 BRIDGE_KEY_ENV = "AGENTROUTE_GROK_BRIDGE_KEY"
@@ -293,6 +294,14 @@ def open_upstream(request, *, timeout):
     return urllib.request.build_opener(NoRedirect).open(request, timeout=timeout)
 
 
+def _is_codex_compaction(metadata: str) -> bool:
+    try:
+        turn = json.loads(metadata)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(turn, dict) and turn.get("request_kind") == "compaction"
+
+
 class GrokServer(ThreadingHTTPServer):
     daemon_threads = True
 
@@ -438,8 +447,15 @@ class GrokHandler(BaseHTTPRequestHandler):
                 raise ValueError("Unknown Grok model")
             body["stream"] = True
             body["store"] = False
+            if (
+                "max_output_tokens" not in body
+                and not body.get("tools")
+                and getattr(self.server.credential, "mode", "subscription") == "subscription"
+                and _is_codex_compaction(self.headers.get("x-codex-turn-metadata", ""))
+            ):
+                body["max_output_tokens"] = COMPACTION_OUTPUT_TOKENS
             names = tool_names(body)
-            body = translate_request(body)
+            body = translate_request(body, copy_input=False)
             from .grok_usage import account_key
 
             login = self.server.credential.current()
@@ -551,9 +567,11 @@ class GrokHandler(BaseHTTPRequestHandler):
 PATCH_FUNCTION = "agentroute_apply_patch"
 
 
-def translate_request(body):
+def translate_request(body, *, copy_input=True):
     """Encode Codex's freeform tools as ordinary functions."""
-    body = json.loads(json.dumps(body))
+    if copy_input:
+        # Direct callers retain independent input. The HTTP handler owns its decoded body.
+        body = json.loads(json.dumps(body))
     # OpenAI account service tiers are not Grok subscription entitlements.
     body = {
         key: value
@@ -784,8 +802,8 @@ def patch_item(item, names=None):
     return item
 
 
-def sequential_stream(upstream):
-    """Keep each output item contiguous for Codex's single active-item decoder.
+def _sequential_events(upstream):
+    """Yield parsed events or raw lines, keeping each output item contiguous.
 
     Grok can finish a tool call while a message is still streaming. Forwarding
     that done event clears Codex's active message; its next text delta can panic
@@ -804,38 +822,41 @@ def sequential_stream(upstream):
         except ValueError:
             yield raw
             continue
+        if not isinstance(event, dict):
+            yield raw
+            continue
         kind = event.get("type", "")
         item = event.get("item") or {}
         key = event.get("output_index", event.get("item_id", item.get("id")))
         if key is None:
-            yield raw
+            yield event
             continue
-        pending.setdefault(key, []).append(raw)
+        backlog = pending.setdefault(key, [])
         if kind == "response.output_item.done":
             finished.add(key)
-        while pending:
-            first = next(iter(pending))
-            yield from pending[first]
-            pending[first].clear()
-            if first not in finished:
-                break
+        first = next(iter(pending))
+        if first != key:
+            # Only overlapping items wait. Keep them in their compact wire form.
+            backlog.append(raw)
+            continue
+        yield event
+        while first in finished:
             del pending[first]
             finished.remove(first)
+            if not pending:
+                break
+            first = next(iter(pending))
+            for buffered in pending[first]:
+                yield json.loads(buffered[6:])
+            pending[first].clear()
 
 
 def translate_stream(upstream, names=None):
     """Leave Responses events intact except freeform function encoding."""
     patches = set()
-    for raw in sequential_stream(upstream):
-        if not raw.startswith(b"data: "):
-            # Reconstruct event names from the payload after translating.
-            if not raw.startswith(b"event:"):
-                yield raw
-            continue
-        try:
-            event = json.loads(raw[6:])
-        except ValueError:
-            yield raw
+    for event in _sequential_events(upstream):
+        if isinstance(event, bytes):
+            yield event
             continue
         kind = event.get("type", "")
         item = event.get("item")

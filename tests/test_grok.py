@@ -302,6 +302,23 @@ def test_compaction_without_tools_removes_tool_controls():
     assert "tool_choice" not in body and "parallel_tool_calls" not in body
 
 
+def test_owned_request_matches_copy_and_direct_call_keeps_input_independent():
+    raw = json.dumps({
+        "model": "grok-4.6",
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+            {"type": "reasoning", "content": None, "summary": []},
+            {"type": "function_call", "name": "read", "namespace": "files", "arguments": "{}"},
+        ],
+        "tools": [{"type": "web_search", "external_web_access": True}],
+    })
+    original = json.loads(raw)
+    copied = translate_request(original)
+    assert translate_request(json.loads(raw), copy_input=False) == copied
+    copied["input"][0]["content"][0]["text"] = "changed"
+    assert original == json.loads(raw)
+
+
 def test_http_streams_and_rejects_browser_origin(monkeypatch):
     import threading
     import urllib.error
@@ -749,6 +766,63 @@ def test_default_output_is_bounded_and_explicit_limit_preserved():
     assert explicit["max_output_tokens"] == 1024
 
 
+def test_subscription_compaction_has_headroom_without_raising_turn_limits(tmp_path, monkeypatch):
+    import threading
+    import urllib.request
+    from email.message import Message
+
+    import agentroute.grok_bridge as bridge
+
+    monkeypatch.setenv("AGENTROUTE_HOME", str(tmp_path / "route"))
+    monkeypatch.delenv("GROK_AUTH_PATH", raising=False)
+    login(tmp_path)
+    credential = GrokCredential("grok", tmp_path)
+    monkeypatch.setattr(credential, "version", lambda: "1.0.70")
+    limits = []
+
+    def upstream(request, *, timeout):
+        body = json.loads(request.data)
+        assert "client_metadata" not in body
+        assert not any(key.lower() == "x-codex-turn-metadata" for key in request.headers)
+        limit = body["max_output_tokens"]
+        limits.append(limit)
+        # A summary that needs 17,000 output tokens exhausted the old default.
+        event = {"type": "response.completed", "response": {"output": []}}
+        if limit < 17_000:
+            event["type"] = "response.incomplete"
+            event["response"]["incomplete_details"] = {"reason": "max_output_tokens"}
+        response = BytesIO(b"data: " + json.dumps(event).encode() + b"\n\n")
+        response.headers = Message()
+        return response
+
+    monkeypatch.setattr(bridge, "open_upstream", upstream)
+    with bridge.GrokServer(0, credential) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def request(kind, **overrides):
+            body = {"model": "grok-4.6", "tools": [], "client_metadata": {}, **overrides}
+            target = urllib.request.Request(
+                f"http://127.0.0.1:{server.server_port}/v1/responses",
+                data=json.dumps(body).encode(),
+                headers={"x-codex-turn-metadata": kind},
+            )
+            with urllib.request.urlopen(target) as response:
+                return response.read()
+
+        try:
+            compaction = '{"request_kind":"compaction"}'
+            assert b"response.completed" in request(compaction)
+            assert b"response.incomplete" in request('{"request_kind":"turn"}')
+            assert b"response.incomplete" in request(compaction, max_output_tokens=1024)
+            assert b"response.incomplete" in request(compaction, tools=[{"type": "web_search"}])
+            assert b"response.incomplete" in request("invalid")
+        finally:
+            server.shutdown()
+            thread.join()
+    assert limits == [32_768, 16_384, 1024, 16_384, 16_384]
+
+
 def test_interleaved_search_and_tool_calls_preserve_active_message():
     events = [
         {"type": "response.output_item.added", "output_index": 0,
@@ -756,8 +830,6 @@ def test_interleaved_search_and_tool_calls_preserve_active_message():
         {"type": "response.output_text.delta", "output_index": 0,
          "item_id": "m", "delta": "Before "},
         {"type": "response.output_item.added", "output_index": 1,
-         "item": {"id": "s", "type": "web_search_call"}},
-        {"type": "response.output_item.done", "output_index": 1,
          "item": {"id": "s", "type": "web_search_call"}},
         {"type": "response.output_item.added", "output_index": 2,
          "item": {"id": "f", "type": "function_call", "name": "read"}},
@@ -767,6 +839,9 @@ def test_interleaved_search_and_tool_calls_preserve_active_message():
          "item_id": "m", "delta": "after"},
         {"type": "response.output_item.done", "output_index": 0,
          "item": {"id": "m", "type": "message", "role": "assistant", "content": []}},
+        # A buffered item can become active before its own done event arrives.
+        {"type": "response.output_item.done", "output_index": 1,
+         "item": {"id": "s", "type": "web_search_call"}},
         {"type": "response.completed", "response": {"output": []}},
     ]
     source = iter(b"data: " + json.dumps(e).encode() + b"\n\n" for e in events)
@@ -791,6 +866,23 @@ def test_interleaved_search_and_tool_calls_preserve_active_message():
     assert parsed[-1]["type"] == "response.completed"
     frames = [frame for frame in result.split(b"\n\n") if frame.strip()]
     assert all(frame.count(b"data: ") == 1 for frame in frames)
+
+
+def test_stream_preserves_raw_lines_and_frames_valid_events():
+    source = [
+        b": keepalive\n\n",
+        b"data: [DONE]\n\n",
+        b"data: null\n\n",
+        b"event: original-name\n",
+        b'data: {"type":"response.completed","response":{"output":[]}}\n\n',
+    ]
+    assert b"".join(translate_stream(source)) == (
+        b": keepalive\n\n"
+        b"data: [DONE]\n\n"
+        b"data: null\n\n"
+        b"event: response.completed\n"
+        b'data: {"type": "response.completed", "response": {"output": []}}\n\n'
+    )
 
 
 @pytest.mark.parametrize(
