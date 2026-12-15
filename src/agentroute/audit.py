@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from calendar import monthrange
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -17,6 +18,10 @@ def _bounded_string(value: object, limit: int) -> str | None:
         return None
     normalized = " ".join(value.split())
     return normalized[:limit] or None
+
+
+class AuditDatabaseBusy(sqlite3.OperationalError):
+    """SQLite contention in the audit database after the wait budget ran out."""
 
 
 AUDIT_SCHEMA_VERSION = 1
@@ -307,12 +312,39 @@ class AuditStore:
                 raise
 
     @contextmanager
-    def connection(self) -> Iterator[sqlite3.Connection]:
+    def connection(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
         connection = sqlite3.connect(self.path, timeout=self.timeout)
         connection.row_factory = sqlite3.Row
+        stage = "accessing the audit database"
         try:
+            if write:
+                deadline = time.monotonic() + self.timeout
+                stage = "reserving the audit writer"
+                connection.execute("BEGIN IMMEDIATE")
+                stage = "writing the audit transaction"
+                remaining_ms = max(0, int((deadline - time.monotonic()) * 1_000))
+                connection.execute(f"PRAGMA busy_timeout = {remaining_ms}")
             yield connection
+            stage = "committing the audit transaction"
+            if write:
+                remaining_ms = max(0, int((deadline - time.monotonic()) * 1_000))
+                connection.execute(f"PRAGMA busy_timeout = {remaining_ms}")
             connection.commit()
+        except sqlite3.OperationalError as error:
+            code = getattr(error, "sqlite_errorcode", None)
+            if code is None:
+                # Python 3.10 exposes SQLite's error text without a result code.
+                locked = str(error).partition(":")[0] in {
+                    "database is locked",
+                    "database table is locked",
+                    "database schema is locked",
+                }
+            else:
+                # SQLite primary result codes for BUSY and LOCKED.
+                locked = (code & 0xFF) in {5, 6}
+            if locked:
+                raise AuditDatabaseBusy(f"{error} while {stage}") from error
+            raise
         finally:
             connection.close()
 
@@ -322,11 +354,23 @@ class AuditStore:
         current_tier: Tier,
         prompt: str | None = None,
         application_state: str = "pending",
+        *,
+        task_summary: str | None = None,
+        goal_route: tuple[str, str] | None = None,
     ) -> int:
-        with self.connection() as connection:
+        reason_codes = json.dumps([code.value for code in decision.reason_codes])
+        contributions = json.dumps(
+            [item.model_dump(mode="json") for item in decision.contributions]
+        )
+        classifier_usage = json.dumps(
+            decision.classifier_usage, sort_keys=True, separators=(",", ":")
+        )
+        selection_receipt = json.dumps(
+            decision.selection_receipt, sort_keys=True, separators=(",", ":")
+        )
+        summary = self._task_summary(task_summary) if task_summary is not None else None
+        with self.connection(write=True) as connection:
             if decision.manual_override:
-                # Reserve the write lock before reading the predecessor for override evidence.
-                connection.execute("BEGIN IMMEDIATE")
                 previous = connection.execute(
                     "SELECT id, manual_override FROM routing_decisions "
                     "WHERE session_id = ? AND route_scope = ? AND agent_id IS ? "
@@ -360,10 +404,11 @@ class AuditStore:
                     classifier_reasoning_effort, reasoning_effort_source,
                     classifier_reason_hash, selection_receipt, selection_receipt_hash
                     ,capacity_status, capacity_detail, capacity_trigger,
-                    capacity_requested_backend, capacity_account_id, capacity_blocked
+                    capacity_requested_backend, capacity_account_id, capacity_blocked,
+                    route_application_state, task_summary
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 """,
                 (
@@ -383,8 +428,8 @@ class AuditStore:
                     decision.reasoning_effort,
                     decision.confidence,
                     decision.raw_score,
-                    json.dumps([code.value for code in decision.reason_codes]),
-                    json.dumps([item.model_dump(mode="json") for item in decision.contributions]),
+                    reason_codes,
+                    contributions,
                     decision.prompt_hash,
                     prompt,
                     int(decision.manual_override),
@@ -398,7 +443,7 @@ class AuditStore:
                     int(decision.resolved_task_inherited),
                     decision.classifier_latency_ms,
                     decision.classifier_request_hash,
-                    json.dumps(decision.classifier_usage, sort_keys=True, separators=(",", ":")),
+                    classifier_usage,
                     decision.classifier_status,
                     decision.classifier_error_type,
                     int(decision.risk_floor_applied),
@@ -414,7 +459,7 @@ class AuditStore:
                     decision.classifier_reasoning_effort,
                     decision.reasoning_effort_source,
                     decision.classifier_reason_hash,
-                    json.dumps(decision.selection_receipt, sort_keys=True, separators=(",", ":")),
+                    selection_receipt,
                     decision.selection_receipt_hash,
                     decision.capacity_status,
                     decision.capacity_detail,
@@ -422,14 +467,16 @@ class AuditStore:
                     decision.capacity_requested_backend,
                     decision.capacity_account_id,
                     int(decision.capacity_blocked),
+                    application_state,
+                    summary,
                 ),
             )
-            decision_id = int(cursor.lastrowid)
-            connection.execute(
-                "UPDATE routing_decisions SET route_application_state = ? WHERE id = ?",
-                (application_state, decision_id),
-            )
-            return decision_id
+            if goal_route is not None:
+                self._remember_goal_route(
+                    connection, decision.session_id, decision.route_scope, decision.agent_id,
+                    *goal_route,
+                )
+            return int(cursor.lastrowid)
 
     def record_interruption(
         self,
@@ -732,12 +779,25 @@ class AuditStore:
         objective_hash: str,
     ) -> None:
         with self.connection() as connection:
-            connection.execute(
-                "INSERT OR REPLACE INTO goal_routing_state "
-                "(session_id, route_scope, agent_id, goal_id, objective_hash) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (session_id, route_scope, agent_id or "", goal_id, objective_hash),
+            self._remember_goal_route(
+                connection, session_id, route_scope, agent_id, goal_id, objective_hash,
             )
+
+    @staticmethod
+    def _remember_goal_route(
+        connection: sqlite3.Connection,
+        session_id: str,
+        route_scope: str,
+        agent_id: str | None,
+        goal_id: str,
+        objective_hash: str,
+    ) -> None:
+        connection.execute(
+            "INSERT OR REPLACE INTO goal_routing_state "
+            "(session_id, route_scope, agent_id, goal_id, objective_hash) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (session_id, route_scope, agent_id or "", goal_id, objective_hash),
+        )
 
     def latest_route(
         self, session_id: str, route_scope: str = "root", agent_id: str | None = None
@@ -828,8 +888,12 @@ class AuditStore:
             return 0
         return int(state.get("streak", 0)) if state.get("held") else 0
 
+    @staticmethod
+    def _task_summary(prompt: str) -> str:
+        return " ".join(prompt.split())[:160]
+
     def set_task_summary(self, decision_id: int, prompt: str) -> None:
-        summary = " ".join(prompt.strip().split())[:160]
+        summary = self._task_summary(prompt)
         with self.connection() as connection:
             connection.execute(
                 "UPDATE routing_decisions SET task_summary = ? WHERE id = ?",

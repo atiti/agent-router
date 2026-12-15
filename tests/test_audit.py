@@ -1,7 +1,12 @@
 import json
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from threading import Event
 
-from agentroute.audit import AuditStore
+import pytest
+
+from agentroute.audit import AuditDatabaseBusy, AuditStore
 from agentroute.config import default_config
 from agentroute.models import RouteContext, Tier
 from agentroute.router import Router
@@ -323,6 +328,95 @@ def test_upgraded_store_opens_during_another_write_transaction(tmp_path):
 
         reopened = AuditStore(store.path, timeout=0)
         assert reopened.rows_since() == []
+
+
+@pytest.mark.parametrize(
+    ("message", "code", "contention"),
+    [
+        ("database is locked", None, True),
+        ("database table is locked: routing_decisions", None, True),
+        ("database schema is locked: main", None, True),
+        ("attempt to write a readonly database", None, False),
+        ("no such table: database is locked", None, False),
+        ("database is locked", 8, False),
+        ("database is locked", 5 | (2 << 8), True),
+    ],
+)
+def test_audit_wraps_only_lock_contention(tmp_path, message, code, contention):
+    store = AuditStore(tmp_path / "audit.db")
+    original = sqlite3.OperationalError(message)
+    if code is not None:
+        original.sqlite_errorcode = code
+
+    with pytest.raises(sqlite3.OperationalError) as caught, store.connection():
+        raise original
+
+    if contention:
+        assert isinstance(caught.value, AuditDatabaseBusy)
+        assert caught.value.__cause__ is original
+    else:
+        assert caught.value is original
+
+
+def test_route_commit_waits_for_reader_and_saves_metadata_atomically(tmp_path, monkeypatch):
+    store = AuditStore(tmp_path / "audit.db", timeout=1.0)
+    decision = Router(default_config()).route(
+        RouteContext(session_id="session-1", turn_id="turn-1", latest_prompt="@yolo show status")
+    )
+    commit_attempted = Event()
+    connect = sqlite3.connect
+
+    def track_commit(statement):
+        if statement == "COMMIT":
+            commit_attempted.set()
+
+    def connect_writer(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        connection.set_trace_callback(track_commit)
+        return connection
+
+    with ThreadPoolExecutor(max_workers=1) as pool, closing(connect(store.path)) as reader:
+        assert reader.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+        reader.execute("BEGIN")
+        reader.execute("SELECT id FROM routing_decisions").fetchall()
+        monkeypatch.setattr("agentroute.audit.sqlite3.connect", connect_writer)
+        write = pool.submit(
+            store.record, decision, Tier.NORMAL,
+            task_summary="show   status", goal_route=("goal-1", "hash-1"),
+        )
+        try:
+            assert commit_attempted.wait(timeout=2)
+            assert not write.done()
+        finally:
+            reader.rollback()
+        assert write.result(timeout=2) == store.latest("session-1")["id"]
+
+    row = store.latest("session-1")
+    assert row["selected_tier"] == "yolo" and row["task_summary"] == "show status"
+    assert store.goal_route_is_current("session-1", "root", None, "goal-1", "hash-1")
+
+
+def test_route_commit_timeout_rolls_back_override_and_goal_state(tmp_path):
+    store = AuditStore(tmp_path / "audit.db", timeout=0.02)
+    router = Router(default_config())
+    context = RouteContext(session_id="session-1", turn_id="first", latest_prompt="show status")
+    store.record(router.route(context), Tier.NORMAL)
+    decision = router.route(context.model_copy(
+        update={"turn_id": "retry", "latest_prompt": "@yolo show status"}
+    ))
+    with closing(sqlite3.connect(store.path)) as reader:
+        reader.execute("BEGIN")
+        reader.execute("SELECT id FROM routing_decisions").fetchall()
+        with pytest.raises(AuditDatabaseBusy, match="committing the audit transaction"):
+            store.record(decision, Tier.NORMAL, goal_route=("goal-1", "hash-1"))
+
+    assert len(store.history("session-1")) == 1
+    before_retry = store.latest("session-1")
+    assert before_retry["turn_outcome"] == "pending"
+    assert before_retry["next_manual_override_tier"] is None
+    assert not store.goal_route_is_current("session-1", "root", None, "goal-1", "hash-1")
+    store.record(decision, Tier.NORMAL, goal_route=("goal-1", "hash-1"))
+    assert [row["turn_id"] for row in store.history("session-1")] == ["retry", "first"]
 
 
 def test_concurrent_upgrades_and_records_leave_only_last_turn_pending(tmp_path):
