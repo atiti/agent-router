@@ -108,6 +108,27 @@ def invoke(
     return json.loads(sink.getvalue())
 
 
+def test_direct_selection_keeps_requested_model_when_retried_after_audit_lock(tmp_path):
+    config = default_config()
+    config.enabled = True
+    config.policy.max_tier = "yolo"
+    store = AuditStore(tmp_path / "audit.db", timeout=0.02)
+    with store.connection() as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        blocked = invoke(config, store, "@yolo check status")
+        assert blocked["continue"] is False
+        assert "Retry the same selection" in blocked["stopReason"], blocked
+        assert "reserving the audit writer" in blocked["systemMessage"]
+        assert "hookSpecificOutput" not in blocked
+
+    assert store.history("same-thread") == []
+    resumed = invoke(config, store, "@yolo check status")
+    assert resumed["continue"] is True, resumed
+    row, = store.history("same-thread")
+    assert row["selected_tier"] == "yolo"
+    assert resumed["hookSpecificOutput"]["model"] == row["model"]
+
+
 @pytest.mark.parametrize("prompt,expected_continue", [("@auto respond briefly", True),
                                                     ("@gpt respond briefly", False)])
 @pytest.mark.parametrize("classifier_enabled", [False, True])

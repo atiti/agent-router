@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, TextIO
 
 from . import __version__
-from .audit import AuditStore
+from .audit import AuditDatabaseBusy, AuditStore
 from .bridge_service import service_credential
 from .capacity import backend_spend, local_time_description, subscription_state
 from .checkpoints import latest_checkpoint
@@ -592,7 +592,8 @@ def codex_user_prompt_submit(
             sink.write("\n")
             return 0
         current_model, current_claude_profile = split_profile_model(str(payload.get("model", "")))
-        store = store or AuditStore()
+        # A direct selection cannot proceed until its audit row is committed.
+        store = store or (AuditStore(timeout=12.0) if explicit_intent else AuditStore())
         session_id = str(payload["session_id"])
         if config.enabled and route_scope == "root" and (wake := WAIT_WAKE_PREFIX.match(prompt)):
             explicit_intent = True
@@ -1248,11 +1249,13 @@ def codex_user_prompt_submit(
             application_state=(
                 "pending" if config.enabled and not decision.capacity_blocked else "not_requested"
             ),
+            task_summary=prompt_without_profile if config.audit.store_task_summary else None,
+            goal_route=(
+                (goal_id, goal_hash)
+                if goal_id and not wake_id and config.enabled and not decision.capacity_blocked
+                else None
+            ),
         )
-        if config.audit.store_task_summary:
-            store.set_task_summary(decision_id, prompt_without_profile)
-        if goal_id and not wake_id and config.enabled and not decision.capacity_blocked:
-            store.remember_goal_route(session_id, route_scope, agent_id, goal_id, goal_hash)
         action = "Selected" if config.enabled else "Would select"
         reasons = ", ".join(code.value for code in decision.reason_codes) or "DEFAULT"
         confidence_kind = (
@@ -1521,7 +1524,13 @@ def codex_user_prompt_submit(
                     else f"AgentRoute failed open: {type(error).__name__}: {error}"
                 ),
                 **(
-                    {"stopReason": "Direct model selection could not be verified."}
+                    {
+                        "stopReason": (
+                            "AgentRoute audit database is busy. Retry the same selection shortly."
+                            if isinstance(error, AuditDatabaseBusy)
+                            else "Direct model selection could not be verified."
+                        ),
+                    }
                     if explicit_intent
                     else {}
                 ),
