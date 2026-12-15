@@ -47,7 +47,7 @@ def route(config, prompt, **kwargs):
     ("prompt", "backend", "model", "effort"),
     [
         ("@gpt @yolo review this design", "gpt", "gpt-6.2-astra", "ultra"),
-        ("@azure @yolo use my Astra deployment", "azure", "dev-gpt-6-astra", "ultra"),
+        ("@azure @yolo use my Astra deployment", "azure", "dev-gpt-6-astra", "max"),
         ("@claude @yolo investigate the failure", "claude", "claude-fable-5-2", "ultra"),
         ("@fable @yolo investigate the failure", "fable", "claude-fable-5-2", "ultra"),
         ("@grok @yolo research this question", "grok", "grok-4.7", "xhigh"),
@@ -73,6 +73,22 @@ def test_explicit_yolo_routes_keep_provider_effort(config, prompt, backend, mode
 
 def test_claude_ultra_becomes_provider_max():
     assert claude_effort("claude-fable-5-2", "ultra") == "max"
+
+
+@pytest.mark.parametrize("model", ["dev-gpt-6-astra", "gpt-6-astra", "gpt-6.2-astra"])
+def test_azure_astra_yolo_validates_final_model_effort(config, model):
+    azure = config.backends["azure"]
+    azure.tiers.pop("yolo")
+    azure.tiers["max"] = ModelTarget(model=model, reasoning_effort="high")
+    merge_default_yolo_targets(config)
+    prompt = f"@azure @yolo @model:{model}"
+    selected = route(config, f"{prompt} review the design")
+    assert not selected.capacity_blocked
+    assert (selected.model, selected.reasoning_effort) == (model, "max")
+
+    rejected = route(config, f"{prompt} @ultra review the design")
+    assert rejected.capacity_blocked
+    assert f"unsupported_effort:{model}/ultra" in (rejected.capacity_detail or "")
 
 
 def test_yolo_persistent_is_admitted_for_gpt_63_astra_only(config):
@@ -162,7 +178,7 @@ def test_azure_is_reached_only_after_subscriptions_are_ineligible(config, monkey
     assert (decision.backend, decision.model, decision.reasoning_effort) == (
         "azure",
         "dev-gpt-6-astra",
-        "ultra",
+        "max",
     )
     assert decision.selection_receipt["provider_selection"]["selection_pool"] == "yolo_azure"
 

@@ -968,6 +968,7 @@ BUNDLED_YOLO_TARGETS: dict[str, tuple[str, str | None, str, int | None]] = {
     "grok": ("agentroute-grok", "grok-4.7", "xhigh", GROK_SUBSCRIPTION_CONTEXT_WINDOW),
 }
 _ASTRA = re.compile(r"(?:^|[-_/])astra(?:$|[-_/])", re.I)
+AZURE_ASTRA_MAX_MODELS = frozenset({"gpt-6-astra", "dev-gpt-6-astra", "gpt-6.2-astra"})
 
 
 def bundled_yolo_target(name: str, backend: ExecutionBackendConfig) -> ModelTarget | None:
@@ -987,6 +988,8 @@ def bundled_yolo_target(name: str, backend: ExecutionBackendConfig) -> ModelTarg
             return None
         model = configured_max.model
         context_window = configured_max.context_window
+        if name == "azure" and model in AZURE_ASTRA_MAX_MODELS:
+            effort = "max"
     return ModelTarget(model=model, reasoning_effort=effort, context_window=context_window)
 
 

@@ -22,7 +22,7 @@ rewritten.
 | ChatGPT (`gpt`) | The exact Astra model the configured MAX names (`gpt-6.2-astra` in new installs, `gpt-6-astra` on some accounts); unmapped if MAX is not Astra | `ultra` | `ultra` | `ultra` is the existing Codex spelling for the highest GPT effort (`ReasoningEffortConfig::Ultra` in the pinned runtime patch). Account entitlement is checked through the existing account catalog. |
 | Claude subscription (`claude`, explicit `fable`) | `claude-fable-5-2` | `ultra` | `max` | The router represents Claude `max` as `ultra`; `claude_effort()` and the bridge translate it back to `max`. |
 | Grok subscription (`grok`) | `grok-4.7` | `xhigh` | `xhigh` | Intentionally equal to Grok MAX. No stronger Grok effort is known; `ultra`/`max` are rejected. |
-| Azure (`azure`) | The exact Astra deployment the configured Azure MAX names (for example `dev-gpt-6-astra`); unmapped if MAX is not an Astra deployment (the bundled `gpt-5` default is not) | `ultra` | `ultra` | Deployment availability and accepted effort are independent of ChatGPT access. Azure is the last automatic fallback, and only when it is an admitted candidate. |
+| Azure (`azure`) | The exact Astra deployment the configured Azure MAX names (for example `dev-gpt-6-astra`); unmapped if MAX is not an Astra deployment (the bundled `gpt-5` default is not) | `max` for known Azure Astra deployment names, `ultra` otherwise | Same as router effort | Deployment availability and accepted effort are independent of ChatGPT access. Azure is the last automatic fallback, and only when it is an admitted candidate. |
 
 These bundled targets are recommendations, not quality benchmarks. They are merged in
 memory when configuration loads (or a bridge registers), only where no `tiers.yolo` entry

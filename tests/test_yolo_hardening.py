@@ -118,7 +118,7 @@ def test_pin_reaches_a_backend_outside_the_allowlist(config):
     decision = route(config, "@azure @yolo use my Astra deployment")
     assert not decision.capacity_blocked, decision.capacity_detail
     assert (decision.backend, decision.model, decision.reasoning_effort) == (
-        "azure", "dev-gpt-6-astra", "ultra"
+        "azure", "dev-gpt-6-astra", "max"
     )
 
 
@@ -212,7 +212,7 @@ def test_astra_derivation(tmp_path, name, max_model, expected):
     yolo = load_config(path).backends[name].tiers.get("yolo")
     assert (yolo.model if yolo else None) == expected
     if yolo:
-        assert yolo.reasoning_effort == "ultra"
+        assert yolo.reasoning_effort == ("max" if name == "azure" else "ultra")
 
 
 def test_unmapped_azure_is_explicitly_unavailable(config):
