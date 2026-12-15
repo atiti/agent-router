@@ -471,7 +471,7 @@ target.
 | `gpt` | The Astra model your MAX names (`gpt-6.2-astra` by default), `ultra`; none if MAX is not Astra | `ultra` |
 | `claude`, `fable` | `claude-fable-5-2`, `ultra` | Anthropic `max` (bridge translation) |
 | `grok` | `grok-4.7`, `xhigh` (equal to MAX; no stronger Grok effort is known) | `xhigh` |
-| `azure` | The Astra deployment your Azure MAX names (for example `dev-gpt-6-astra`), `ultra`; none otherwise | `ultra` |
+| `azure` | The Astra deployment your Azure MAX names (for example `dev-gpt-6-astra`); none otherwise | `max` for known Azure Astra deployment names, `ultra` otherwise |
 
 Bundled targets are added in memory without changing any mapping and are never written to
 your config file unless you configure or change them. They cannot be removed by deleting

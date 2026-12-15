@@ -10,7 +10,7 @@ lowers an effort to make a target fit.
 from __future__ import annotations
 
 from .claude_models import EFFORT_MODELS
-from .config import AppConfig, ModelTarget, model_capabilities
+from .config import AZURE_ASTRA_MAX_MODELS, AppConfig, ModelTarget, model_capabilities
 from .models import Tier
 
 # Subscription routes tried first, in this order unless task preferences reorder
@@ -18,8 +18,8 @@ from .models import Tier
 SUBSCRIPTION_BACKENDS: tuple[str, ...] = ("gpt", "claude", "grok")
 LAST_RESORT_BACKEND = "azure"
 
-# Router-level effort spellings each provider family is known to accept. GPT and
-# Azure take the Codex wire efforts up to `ultra`; the Claude bridge normalizes
+# Router-level effort spellings each provider family is known to accept.
+# Known Azure Astra deployments use `max`; the Claude bridge normalizes
 # `ultra` to Anthropic `max`; Grok's highest documented effort is `xhigh`.
 OPENAI_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "ultra"})
 CLAUDE_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max", "ultra"})
@@ -59,6 +59,8 @@ def supported_efforts(config: AppConfig, backend_name: str, model: str) -> froze
     if backend_name in config.backends:
         if model_capabilities(config, backend_name, model).reasoning is False:
             return frozenset()
+    if family == "azure" and model in AZURE_ASTRA_MAX_MODELS:
+        return (OPENAI_EFFORTS - {"ultra"}) | {"max"}
     if family in {"openai", "azure"}:
         if family == "openai" and model == "gpt-6.3-astra":
             return OPENAI_EFFORTS | {"persistent"}
