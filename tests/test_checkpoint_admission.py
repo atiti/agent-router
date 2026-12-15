@@ -192,6 +192,68 @@ def test_bounded_scan_cannot_claim_older_checkpoint_absent(tmp_path, monkeypatch
     assert latest_checkpoint(str(path), "same-thread") == Checkpoint(None, "")
 
 
+@pytest.mark.parametrize("rolled_back", [False, True])
+def test_explicit_azure_checks_long_portable_history(tmp_path, monkeypatch, rolled_back):
+    config, store, path, _ = setup_route(tmp_path)
+    portable = tmp_path / "portable.jsonl"
+    write_checkpoint(portable, portable=True)
+    _, checkpoint, _ = portable.read_text().splitlines()
+    padding = "x" * (1024 * 1024)
+    with path.open("a") as transcript:
+        transcript.write(checkpoint + "\n")
+        for _ in range(65):
+            transcript.write(json.dumps({"type": "event_msg", "payload": padding}) + "\n")
+        if rolled_back:
+            transcript.write(
+                json.dumps(
+                    {"type": "event_msg", "payload": {"type": "thread_rolled_back", "num_turns": 1}}
+                )
+                + "\n"
+            )
+    config.backends["azure"].enabled = True
+    config.backends["azure"].base_url = "https://example.openai.azure.com/openai/v1"
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "test-key")
+    result = invoke(
+        config, store, "@azure @smart continue", transcript_path=path, account_id="test-account"
+    )
+    if rolled_back:
+        assert_tag_not_applied(result)
+    else:
+        assert result["hookSpecificOutput"]["modelProvider"] == "agentroute-azure"
+
+
+@pytest.mark.parametrize("portable", [True, False])
+def test_checkpoint_spanning_scan_chunks(tmp_path, monkeypatch, portable):
+    monkeypatch.setattr("agentroute.checkpoints.SCAN_CHUNK_BYTES", 37, raising=False)
+    path = tmp_path / "checkpoint.jsonl"
+    write_checkpoint(path, portable=portable)
+    expected = None if portable else Checkpoint("openai", "2026-01-01T01:00:00+00:00")
+    assert latest_checkpoint(str(path), "same-thread") == expected
+    with path.open("a") as transcript:
+        transcript.write("invalid json\n")
+    assert latest_checkpoint(str(path), "same-thread") == Checkpoint(None, "")
+
+
+def test_fresh_checkpoint_after_rollback_can_be_verified(tmp_path):
+    path = tmp_path / "checkpoint.jsonl"
+    write_checkpoint(path, portable=True)
+    header, checkpoint, usage = path.read_text().splitlines()
+    rollback = json.dumps(
+        {"type": "event_msg", "payload": {"type": "thread_rolled_back", "num_turns": 1}}
+    )
+    path.write_text("\n".join((header, rollback, checkpoint, usage)) + "\n")
+    assert latest_checkpoint(str(path), "same-thread") is None
+
+
+def test_oversized_session_header_does_not_authorize_portable_history(tmp_path, monkeypatch):
+    path = tmp_path / "checkpoint.jsonl"
+    write_checkpoint(path, portable=True)
+    header, rest = path.read_bytes().split(b"\n", 1)
+    path.write_bytes(header + b" " * 512 + b"\n" + rest)
+    monkeypatch.setattr("agentroute.checkpoints.MAX_RECORD_BYTES", 512)
+    assert latest_checkpoint(str(path), "same-thread") == Checkpoint(None, "")
+
+
 def test_malformed_complete_record_and_replacement_are_unknown(tmp_path):
     path = tmp_path / "rollout.jsonl"
     write_checkpoint(path, portable=True)
