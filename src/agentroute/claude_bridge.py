@@ -974,19 +974,31 @@ def neutralize_codex_identity(instructions: str) -> str:
 
 
 def _reasoning_prefix_digests(
-    body: dict[str, Any], input_items: list[Any], *, omit_assistant_ids: bool = False
-) -> list[str]:
-    """Hash every history prefix with one serialization pass through the input list."""
+    body: dict[str, Any],
+    input_items: list[Any],
+    indices: set[int],
+    *,
+    omit_assistant_ids: bool = False,
+) -> dict[int, str]:
+    """Hash selected history prefixes using the existing replay envelope format."""
+    if not indices:
+        return {}
     instructions = json.dumps(
         body.get("instructions"), sort_keys=True, separators=(",", ":"), default=str
     )
     tools = json.dumps(body.get("tools"), sort_keys=True, separators=(",", ":"), default=str)
+    suffix = f'],"instructions":{instructions},"tools":{tools}}}'.encode()
     prefix = hashlib.sha256(b'{"input":[')
-    digests = []
-    for index, item in enumerate(input_items):
-        completed = prefix.copy()
-        completed.update(f'],"instructions":{instructions},"tools":{tools}}}'.encode())
-        digests.append(completed.hexdigest())
+    digests: dict[int, str] = {}
+    last_index = max(indices)
+    for index in range(last_index + 1):
+        if index in indices:
+            completed = prefix.copy()
+            completed.update(suffix)
+            digests[index] = completed.hexdigest()
+        if index == last_index:
+            break
+        item = input_items[index]
         if index:
             prefix.update(b",")
         if (
@@ -995,9 +1007,6 @@ def _reasoning_prefix_digests(
         ):
             item = {key: value for key, value in item.items() if key != "id"}
         prefix.update(json.dumps(item, sort_keys=True, separators=(",", ":"), default=str).encode())
-    completed = prefix.copy()
-    completed.update(f'],"instructions":{instructions},"tools":{tools}}}'.encode())
-    digests.append(completed.hexdigest())
     return digests
 
 
@@ -1104,9 +1113,14 @@ def translate_request(
         messages.append(message)
 
     input_items = body.get("input") or []
-    prefix_digests = _reasoning_prefix_digests(body, input_items)
+    reasoning_indices = {
+        index for index, item in enumerate(input_items)
+        if isinstance(item, dict) and item.get("type") == "reasoning"
+    }
+    prefix_digests = _reasoning_prefix_digests(body, input_items, reasoning_indices)
     web_search_prefix_digests = (
-        _reasoning_prefix_digests(body, input_items, omit_assistant_ids=True) if search else None
+        _reasoning_prefix_digests(body, input_items, reasoning_indices, omit_assistant_ids=True)
+        if search else {}
     )
     for item_index, item in enumerate(input_items):
         if not isinstance(item, dict):
@@ -1182,9 +1196,7 @@ def translate_request(
                 prefix_digest=prefix_digests[item_index],
                 profile_scope=profile_scope,
                 legacy_profile_digests=legacy_profile_digests,
-                web_search_prefix_digest=(
-                    web_search_prefix_digests[item_index] if web_search_prefix_digests else None
-                ),
+                web_search_prefix_digest=web_search_prefix_digests.get(item_index),
             )
             if block is None:
                 continue
@@ -1658,11 +1670,15 @@ class ResponsesStream:
                 if block.get("json"):
                     block["content"]["input"] = json.loads(block["json"])
                 web_search = _web_search_replay_block(block["content"])
+                history_length = len(self.reasoning_history)
                 envelope = {
                     "profile": hashlib.sha256(self.profile_scope.encode()).hexdigest()[:16],
                     "prefix": _reasoning_prefix_digests(
-                        self.request_body, self.reasoning_history, omit_assistant_ids=web_search
-                    )[-1],
+                        self.request_body,
+                        self.reasoning_history,
+                        {history_length},
+                        omit_assistant_ids=web_search,
+                    )[history_length],
                     "block": block["content"],
                 }
                 if web_search:

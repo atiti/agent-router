@@ -161,6 +161,80 @@ def state(tmp_path, monkeypatch):
     return dashboard.Collector(["Ana"])
 
 
+def test_snapshot_reuses_packet_json_and_applies_current_cutoff(state, monkeypatch):
+    monkeypatch.setattr(dashboard, "SNAPSHOT_TTL", 0)
+    path = dashboard.packets_root() / "tasks/packets/private/completed.json"
+    path.write_text(json.dumps({
+        "id": "completed", "objective": "Original", "updated_at": NOW - 7200,
+        "items": [{"id": "build", "status": "done"}],
+    }))
+    packet_open = Mock(wraps=Path.open)
+
+    def open_path(file, *args, **kwargs):
+        if file == path:
+            return packet_open(file, *args, **kwargs)
+        return original_open(file, *args, **kwargs)
+
+    original_open = Path.open
+    monkeypatch.setattr(Path, "open", open_path)
+
+    def completed_packets(window):
+        return [packet for packet in state.snapshot(window)["packets"]
+                if packet["id"] == "completed"]
+
+    assert completed_packets(86400)[0]["objective"] == "Original"
+    assert completed_packets(3600) == []
+    assert packet_open.call_count == 1
+
+    # A tracker writer replaces the inode. Even with equal length and mtime,
+    # the next snapshot must read the replacement.
+    before = path.stat()
+    replacement = path.with_suffix(".tmp")
+    replacement.write_text(json.dumps({
+        "id": "completed", "objective": "Replaced", "updated_at": NOW - 7200,
+        "items": [{"id": "build", "status": "done"}],
+    }))
+    os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+    replacement.replace(path)
+    assert completed_packets(86400)[0]["objective"] == "Replaced"
+    assert packet_open.call_count == 2
+
+    path.unlink()
+    assert completed_packets(86400) == []
+    assert path not in state._packet_cache
+
+
+@pytest.mark.parametrize("limit", ["PACKET_CACHE_MAX_FILES", "PACKET_CACHE_MAX_SOURCE_BYTES"])
+def test_packet_cache_budget_evicts_and_reloads(limit, tmp_path, monkeypatch):
+    monkeypatch.setenv("WORK_PACKETS_ROOT", str(tmp_path))
+    directory = tmp_path / "tasks/packets/private"
+    directory.mkdir(parents=True)
+    first = directory / "first.json"
+    second = directory / "second.json"
+    for path in (first, second):
+        path.write_text(json.dumps({"objective": "A packet"}))
+    monkeypatch.setattr(dashboard, limit, 1 if limit.endswith("FILES") else first.stat().st_size)
+    read_packet = Mock(wraps=json.load)
+    monkeypatch.setattr(dashboard.json, "load", read_packet)
+    cache: dashboard.ParsedPacketCache = {}
+
+    def packet_ids():
+        return {packet["id"] for packet in dashboard.load_packets(0, cache=cache)}
+
+    assert packet_ids() == {"first", "second"}
+    assert cache.keys() == {first}
+    assert read_packet.call_count == 2
+    assert packet_ids() == {"first", "second"}
+    assert read_packet.call_count == 3
+
+    first.unlink()
+    assert packet_ids() == {"second"}
+    assert cache.keys() == {second}
+    assert read_packet.call_count == 4
+    assert packet_ids() == {"second"}
+    assert read_packet.call_count == 4
+
+
 @pytest.mark.parametrize(("text", "hidden", "kept"), [
     ("curl -H 'Authorization: Bearer abc.def-123456' https://x.example", "abc.def", "x.example"),
     ("GH_TOKEN=ghp_abcdefgh12345678 gh pr view 12", "ghp_", "gh pr view 12"),

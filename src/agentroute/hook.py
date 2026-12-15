@@ -898,9 +898,10 @@ def codex_user_prompt_submit(
             )
             agent_request_auto = agent_request is not None
         # Spend affects API budget routing only while capacity management is enabled.
-        daily_spend, monthly_spend = (
-            backend_spend(store.rows_since(), config) if config.capacity.enabled else ({}, {})
-        )
+        daily_spend, monthly_spend = {}, {}
+        if config.capacity.enabled:
+            now = datetime.now(timezone.utc)
+            daily_spend, monthly_spend = backend_spend(store.spend_rows(now), config, now=now)
         rate_limits = (
             dict(payload.get("rate_limits"))
             if isinstance(payload.get("rate_limits"), dict)

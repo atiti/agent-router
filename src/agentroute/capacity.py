@@ -231,9 +231,11 @@ def backend_state(
     )
 
 
-def backend_spend(rows: list[Any], config: AppConfig) -> tuple[dict[str, float], dict[str, float]]:
+def backend_spend(
+    rows: list[Any], config: AppConfig, *, now: datetime | None = None,
+) -> tuple[dict[str, float], dict[str, float]]:
     """Calculate measured API-equivalent spend by backend for today and this month."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(timezone.utc) if now is None else now.astimezone(timezone.utc)
     daily: dict[str, float] = {}
     monthly: dict[str, float] = {}
     for row in rows:
@@ -242,6 +244,8 @@ def backend_spend(rows: list[Any], config: AppConfig) -> tuple[dict[str, float],
         try:
             created = datetime.fromisoformat(str(row["created_at"])).astimezone(timezone.utc)
         except ValueError:
+            continue
+        if (created.year, created.month) != (now.year, now.month):
             continue
         backend = str(row["backend"] or "unknown")
         model = str(row["answer_model"] or row["model"] or "unknown")
@@ -256,10 +260,9 @@ def backend_spend(rows: list[Any], config: AppConfig) -> tuple[dict[str, float],
             # Budget guards use the conservative aggregate upper bound when
             # individual requests are unavailable, never a zero-cost unknown.
             cost = token_cost_upper_bound(model, usage, config.pricing)
-        if created.year == now.year and created.month == now.month:
-            monthly[backend] = monthly.get(backend, 0.0) + cost
-            if created.date() == now.date():
-                daily[backend] = daily.get(backend, 0.0) + cost
+        monthly[backend] = monthly.get(backend, 0.0) + cost
+        if created.date() == now.date():
+            daily[backend] = daily.get(backend, 0.0) + cost
     return daily, monthly
 
 
