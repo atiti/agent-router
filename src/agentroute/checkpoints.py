@@ -83,8 +83,15 @@ def latest_checkpoint(path: object, session_id: str) -> Checkpoint | None:
                 except (ValueError, UnicodeDecodeError):
                     corrupt_tail = True
                     continue
-                if event.get("type") == "compacted":
+                kind = event.get("type")
+                if kind == "compacted":
                     return Checkpoint(None, "") if corrupt_tail else _checkpoint(event)
+                if kind == "event_msg":
+                    payload = event.get("payload")
+                    if isinstance(payload, dict) and payload.get("type") == "thread_rolled_back":
+                        # Codex reconstructs which older turns survived the rollback.
+                        # The bounded scanner cannot prove their checkpoint ownership.
+                        return Checkpoint(None, "")
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return Checkpoint(None, "")
     # A bounded tail without a checkpoint cannot establish portable history.
