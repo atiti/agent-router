@@ -156,7 +156,7 @@ requests cross a context threshold in aggregate. Server-side tool fees are not
 included. Ephemeral Codex runs do not persist the transcript needed for standard
 per-turn auditing.
 
-The bridge defaults `max_output_tokens` to 16,384 when the caller does not specify a limit. An explicit caller limit takes precedence. This bounds runaway generations; an incomplete response is still reported as an error by Codex and may require retrying in a fresh or shorter context.
+The bridge defaults `max_output_tokens` to 16,384 when the caller does not specify a limit. For tool-free Codex subscription requests marked as context compaction, the default is 32,768. An explicit caller limit takes precedence. Codex reports incomplete responses as errors.
 
 For local summary compaction on `@grok`, the bundled Codex runtime retries an
 output-limit failure once with the original history and a concise checkpoint
