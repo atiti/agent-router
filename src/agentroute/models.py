@@ -125,6 +125,7 @@ class RouteContext(BaseModel):
     # carried only to the same backend.
     previous_yolo_effort: str | None = None
     previous_yolo_backend: str | None = None
+    inherited_yolo_model: bool = False
     previous_reasoning_effort: str | None = None
     interrupted_turn_affinity: bool = False
     interrupted_backend: str | None = None

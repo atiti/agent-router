@@ -179,10 +179,13 @@ are `continue`, `waiting`, `blocked`, `replan`, `complete`, and `duplicate`. Thi
 complete the packet or prove useful work. Subsequent effects and validation remain the proof.
 
 The registry stores probe/error/change counters, first/last observation times, the last error
-after recovery, and at most twelve observation transitions. `stats` distinguishes admission
-into a new idle turn from an existing or queued active turn when the pre-admission status is
-available. Status can race, so these modes are observations, not atomic native receipts.
-Legacy records lack these counters. No token savings are inferred from parked time.
+after recovery, and at most twelve observation transitions. The daemon keeps a fired wake
+pending while the target thread is active or its status is unknown. Codex's native queue
+also dispatches only when the thread is idle, guarding against work starting after the status
+check. AgentRoute matches the queued message's ID in turn history before marking it delivered.
+The routing hook verifies the wake against the wait registry
+and preserves the previous model, provider and reasoning effort. If that route is unavailable,
+the hook stops the wake visibly. Earlier delivery records can show an active or queued turn.
 
 After a transport timeout, a visible exact wake marker can reconcile admission. Absence from
 history cannot prove rejection: it leaves `unknown_hold`, with no automatic resend. Inspect

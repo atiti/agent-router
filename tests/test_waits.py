@@ -49,12 +49,12 @@ class FakeClient:
         if method == "thread/resume":
             self.loaded = True
             return {}
-        if method == "turn/start":
+        if method == "thread/queue/add":
             self.message_client_id = params["clientUserMessageId"]
             if self.fail_turn:
-                raise TimeoutError("timed out waiting for turn/start")
+                raise TimeoutError("timed out waiting for thread/queue/add")
             self.turn_texts.append(params["input"][0]["text"])
-            return {"turn": {"id": "turn-1"}}
+            return {"queuedSubmission": {"clientUserMessageId": self.message_client_id}}
         if method == "thread/read":
             return {
                 "thread": {
@@ -238,14 +238,14 @@ def test_wake_starts_one_turn_with_fixed_text_and_reactivates_the_goal(monkeypat
     waits.fire("build-done", "Attila approves the production deploy")
     client = FakeClient(goal="paused", loaded=False)
     assert waits.tick(lambda: client, now=1010) == 0
-    assert client.methods().count("turn/start") == 1 and "thread/resume" in client.methods()
+    assert client.methods().count("thread/queue/add") == 1 and "thread/resume" in client.methods()
     assert client.goal == "active"
     text = client.turn_texts[0]
     # Outside payloads and agent notes are data: they must never enter the user-role wake text.
     assert wait["id"] in text and "approves" not in text and "smoke test" not in text
     assert waits.load()[0]["state"] == "delivered"
     waits.tick(lambda: client, now=1020)
-    assert client.methods().count("turn/start") == 1
+    assert client.methods().count("thread/queue/add") == 1
 
 
 def test_goal_the_user_changed_is_left_alone():
@@ -526,7 +526,7 @@ def test_unknown_admission_with_missing_history_never_resends():
     client.message_client_id = "other-id"
     for now in (1100, 1500, 2000):
         waits.tick(lambda: client, now=now)
-    assert client.methods().count("turn/start") == 1
+    assert client.methods().count("thread/queue/add") == 1
     assert waits.load()[0]["delivery"]["reconciliation"] == "unknown_hold"
 
 
@@ -552,13 +552,13 @@ def test_receipt_scan_keeps_progress_across_daemon_restarts():
         scanned = [int(params["cursor"] or "0") for method, params in client.calls
                    if method == "thread/turns/list"]
         assert scanned == ([page, page + 1] if page < 10 else [10])
-        assert "turn/start" not in client.methods()
+        assert "thread/queue/add" not in client.methods()
         if page < 10:
             assert waits.lookup(wait["id"])["delivery"]["history_scan"]["cursor"] == str(page + 2)
     receipt = waits.lookup(wait["id"])
     assert receipt["state"] == "delivered"
     assert receipt["delivery"]["turn_id"] == "turn-10"
-    assert first_client.methods().count("turn/start") == 1
+    assert first_client.methods().count("thread/queue/add") == 1
 
 
 def test_invalid_history_cursor_restarts_search_without_admitting_another_wake():
@@ -594,8 +594,11 @@ def test_due_timer_delivers_before_bounded_uncertain_history_scans():
     client = FakeClient()
     waits.tick(lambda: client, now=1100)
     assert waits.lookup(timer["id"])["state"] == "delivered"
-    assert client.methods().index("turn/start") < client.methods().index("thread/turns/list")
-    assert client.methods().count("thread/turns/list") <= waits.WAKE_HISTORY_MAX_PAGES
+    assert client.methods().index("thread/queue/add") < client.methods().index("thread/turns/list")
+    calls = client.methods()
+    enqueue_index = calls.index("thread/queue/add")
+    # At most one bounded sweep for the newly queued wake plus one older wake.
+    assert calls[enqueue_index:].count("thread/turns/list") <= 2 * waits.WAKE_HISTORY_MAX_PAGES
     assert sum(bool(waits.lookup(w["id"])["delivery"].get("reconciled_at")) for w in uncertain) == 1
     waits.tick(lambda: client, now=1105)
     assert all(waits.lookup(w["id"])["delivery"].get("reconciled_at") for w in uncertain)
@@ -606,7 +609,7 @@ def test_retire_obsolete_wake_preserves_failure_and_current_wait(monkeypatch):
     client = FakeClient(fail_turn=True)
     waits.tick(lambda: client, now=1002)
     original = waits.lookup(old["id"])
-    assert original["delivery"]["last_error_phase"] == "start_turn"
+    assert original["delivery"]["last_error_phase"] == "enqueue"
     with pytest.raises(waits.WaitError, match="first reconciliation"):
         waits.retire_unknown(old["id"], "Obsolete")
 
@@ -635,7 +638,7 @@ def test_retire_obsolete_wake_preserves_failure_and_current_wait(monkeypatch):
     monkeypatch.setattr(waits, "_scan_wake_history", late_receipt)
     assert waits.deliver(stale, lambda: client, now=1200) == "cancelled"
     assert waits.lookup(old["id"]) == retired
-    assert client.methods().count("turn/start") == 1
+    assert client.methods().count("thread/queue/add") == 1
     assert "thread/goal/set" not in client.methods()
 
 
@@ -965,3 +968,276 @@ def test_wait_parks_old_goal_and_only_resumes_its_own_pause(
     assert finished["goal"]["release"]["state"] == (
         "ownership_unverified" if user_paused_again else "resumed"
     )
+
+
+@pytest.mark.parametrize("busy_status", ["active", "unknown"])
+def test_wake_defers_until_thread_is_idle(busy_status):
+    wait = waits.register(THREAD, "external", {}, fired_payload="dependency ready")
+    status = busy_status
+
+    class BusyClient(FakeClient):
+        def request(self, method, params=None):
+            if method == "thread/read":
+                return {"thread": {"status": {"type": status}}}
+            return super().request(method, params)
+
+    client = BusyClient()
+    assert waits.deliver(wait, lambda: client) == "thread_busy"
+    current = waits.find(wait["id"])[0]
+    assert current["state"] == "fired"
+    assert current["delivery"]["attempts"] == 0
+    assert "thread/queue/add" not in client.methods()
+
+    status = "idle"
+    assert waits.deliver(current, lambda: client) == "delivered"
+    assert client.methods().count("thread/queue/add") == 1
+
+
+def test_native_queue_waits_for_admission_without_resending():
+    wait = waits.register(THREAD, "external", {}, fired_payload="dependency ready")
+
+    class DelayedQueueClient(FakeClient):
+        admitted = False
+
+        def request(self, method, params=None):
+            if method == "thread/turns/list" and not self.admitted:
+                return {"data": [], "nextCursor": None}
+            return super().request(method, params)
+
+    client = DelayedQueueClient()
+    assert waits.deliver(wait, lambda: client, now=1000) == "queued"
+    recorded = waits.find(wait["id"])[0]
+    assert recorded["state"] == "fired"
+    assert recorded["delivery"]["state"] == "queued"
+    assert recorded["delivery"].get("turn_id") is None
+    client.admitted = True
+    assert waits.deliver(recorded, lambda: client, now=1500) == "delivered"
+    assert client.methods().count("thread/queue/add") == 1
+    assert "turn/start" not in client.methods()
+    assert waits.find(wait["id"])[0]["delivery"]["turn_id"] == "turn-1"
+
+
+def test_route_rejection_survives_enqueue_receipt():
+    wait = waits.register(THREAD, "external", {}, fired_payload="dependency ready")
+
+    class RejectingHookClient(FakeClient):
+        def request(self, method, params=None):
+            if method == "thread/queue/add":
+                waits.record_wake_route_block(wait["id"], THREAD, "turn-1", "model unavailable")
+            return super().request(method, params)
+
+    client = RejectingHookClient()
+    assert waits.deliver(wait, lambda: client) == "undeliverable"
+    current = waits.find(wait["id"])[0]
+    assert current["delivery"]["state"] == "failed"
+    assert current["delivery"]["last_error"] == "model unavailable"
+    assert "thread/turns/list" not in client.methods()
+
+
+def test_unavailable_native_queue_fails_without_steering():
+    from agentroute.shared_server import SharedServerRpcError
+
+    wait = waits.register(THREAD, "external", {}, fired_payload="dependency ready")
+
+    class UnsupportedClient(FakeClient):
+        def request(self, method, params=None):
+            if method == "thread/queue/add":
+                raise SharedServerRpcError(method, {"code": -32601, "message": "Method not found"})
+            return super().request(method, params)
+
+    client = UnsupportedClient()
+    assert waits.deliver(wait, lambda: client) == "error"
+    current = waits.find(wait["id"])[0]
+    assert current["state"] == "undeliverable"
+    assert current["delivery"]["state"] == "failed"
+    assert "turn/start" not in client.methods()
+
+
+def test_native_rejection_after_route_hook_leaves_a_failed_receipt():
+    wait = waits.register(THREAD, "external", {}, fired_payload="dependency ready")
+
+    class NativeRejectedClient(FakeClient):
+        def request(self, method, params=None):
+            if method == "thread/queue/add":
+                waits.record_wake_route_turn(wait["id"], THREAD, "turn-1")
+            if method == "thread/turns/list":
+                return {"data": [{"id": "turn-1", "status": "failed", "items": []}]}
+            return super().request(method, params)
+
+    assert waits.deliver(wait, NativeRejectedClient) == "undeliverable"
+    current = waits.find(wait["id"])[0]
+    assert current["delivery"]["state"] == "failed"
+    assert current["delivery"]["turn_id"] == "turn-1"
+
+
+def test_resolve_verifies_queued_admission_before_daemon_scan(monkeypatch):
+    wait = waits.register(THREAD, 'external', {'dashboard_request': 'request-1'},
+                          fired_payload='hello')
+    client = FakeClient(goal=None)
+    client.message_client_id = 'exact-message'
+    client.turn_texts = [waits.wake_text(wait)]
+    waits.update(wait['id'], lambda w: w['delivery'].update(
+        state='queued', client_message_id='exact-message'))
+    monkeypatch.setattr(wait_cli, '_client', lambda: client)
+    result = CliRunner().invoke(app, ['wait', 'resolve', wait['id'], '--action', 'complete'])
+    assert result.exit_code == 0, result.output
+    recorded = waits.lookup(wait['id'])
+    assert recorded['delivery']['state'] == 'delivered'
+    assert recorded['delivery']['turn_id'] == 'turn-1'
+    assert recorded['recipient_read']['thread'] == THREAD
+    assert recorded['disposition']['action'] == 'complete'
+
+
+def test_resolve_rejects_wrong_message_and_wrong_thread(monkeypatch):
+    wait = waits.register(THREAD, 'external', {}, fired_payload='hello')
+    client = FakeClient(goal=None)
+    client.message_client_id = 'different-message'
+    client.turn_texts = [waits.wake_text(wait)]
+    waits.update(wait['id'], lambda w: w['delivery'].update(
+        state='queued', client_message_id='expected-message'))
+    monkeypatch.setattr(wait_cli, '_client', lambda: client)
+    result = CliRunner().invoke(app, ['wait', 'resolve', wait['id'], '--action', 'complete'])
+    assert result.exit_code != 0
+    assert waits.lookup(wait['id'])['recipient_read'] is None
+    monkeypatch.setenv('CODEX_THREAD_ID', 'wrong-thread')
+    result = CliRunner().invoke(app, ['wait', 'resolve', wait['id'], '--action', 'complete'])
+    assert result.exit_code != 0
+    assert waits.lookup(wait['id'])['recipient_read'] is None
+
+
+def test_resolve_does_not_override_retirement_during_admission_scan(monkeypatch):
+    wait = waits.register(THREAD, 'external', {}, fired_payload='hello')
+    waits.update(wait['id'], lambda w: w['delivery'].update(
+        state='unknown', client_message_id='exact-message'))
+    def scan(client, snapshot, cursor):
+        def retire(current):
+            current['state'] = 'cancelled'
+            current['delivery']['state'] = 'retired'
+        waits.update(wait['id'], retire)
+        return 'turn-1'
+    monkeypatch.setattr(waits, '_scan_wake_history', scan)
+    monkeypatch.setattr(wait_cli, '_client', lambda: FakeClient(goal=None))
+    result = CliRunner().invoke(app, ['wait', 'resolve', wait['id'], '--action', 'complete'])
+    assert result.exit_code != 0
+    recorded = waits.lookup(wait['id'])
+    assert recorded['state'] == 'cancelled'
+    assert recorded['recipient_read'] is None
+
+
+def test_active_turn_stages_then_daemon_verifies_and_records(monkeypatch):
+    wait = waits.register(THREAD, 'external', {}, fired_payload='hello')
+    class DelayedHistory(FakeClient):
+        visible = False
+        def request(self, method, params=None):
+            if method == 'thread/turns/list' and not self.visible:
+                return {'data': [], 'nextCursor': None}
+            return super().request(method, params)
+    client = DelayedHistory(goal=None)
+    client.message_client_id = 'exact-message'
+    client.turn_texts = [waits.wake_text(wait)]
+    waits.update(wait['id'], lambda w: w['delivery'].update(
+        state='queued', client_message_id='exact-message', hook_turn_id='turn-1'))
+    def no_history_while_active():
+        pytest.fail('resolve must not wait on active turn history')
+    monkeypatch.setattr(wait_cli, '_client', no_history_while_active)
+    result = CliRunner().invoke(app, ['wait', 'resolve', wait['id'], '--action', 'complete'])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)['state'] == 'pending_admission'
+    pending = waits.lookup(wait['id'])
+    assert pending['recipient_read'] is None and pending['disposition'] is None
+    assert pending['pending_recipient']['turn_id'] == 'turn-1'
+    waits.tick(lambda: client, now=2000000000)
+    assert waits.lookup(wait['id'])['recipient_read'] is None
+    client.visible = True
+    waits.tick(lambda: client, now=2000000061)
+    recorded = waits.lookup(wait['id'])
+    assert recorded['delivery']['state'] == 'delivered'
+    assert recorded['recipient_read']['thread'] == THREAD
+    assert recorded['disposition']['action'] == 'complete'
+    assert recorded.get('pending_recipient') is None
+
+
+def test_pending_receipt_never_promoted_for_mismatched_turn():
+    wait = waits.register(THREAD, 'external', {}, fired_payload='hello')
+    waits.update(wait['id'], lambda w: w['delivery'].update(
+        state='queued', client_message_id='exact', hook_turn_id='turn-1'))
+    waits.stage_recipient(wait['id'], THREAD, action='complete')
+    def other_turn(w):
+        w['state'] = 'delivered'
+        w['delivery'].update(state='delivered', turn_id='turn-2')
+    waits.update(wait['id'], other_turn)
+    waits.finalize_pending_recipient(wait['id'])
+    current = waits.lookup(wait['id'])
+    assert current['recipient_read'] is None and current['disposition'] is None
+    assert current['pending_recipient_error']
+
+
+def test_pending_receipt_rejects_wrong_owner_and_conflicting_replay():
+    wait = waits.register(THREAD, 'external', {}, fired_payload='hello')
+    waits.update(wait['id'], lambda w: w['delivery'].update(
+        state='unknown', client_message_id='exact', hook_turn_id='turn-1'))
+    with pytest.raises(waits.WaitError, match='target'):
+        waits.stage_recipient(wait['id'], 'other', action='complete')
+    waits.stage_recipient(wait['id'], THREAD, action='complete')
+    waits.stage_recipient(wait['id'], THREAD, action='complete')
+    with pytest.raises(waits.WaitError, match='pending disposition'):
+        waits.stage_recipient(wait['id'], THREAD, action='blocked')
+    assert waits.lookup(wait['id'])['recipient_read'] is None
+
+
+def test_unverified_hook_rejection_does_not_promote_pending_receipt():
+    wait = waits.register(THREAD, 'external', {}, fired_payload='hello')
+    waits.update(wait['id'], lambda w: w['delivery'].update(
+        state='unknown', client_message_id='exact', hook_turn_id='turn-1'))
+    waits.stage_recipient(wait['id'], THREAD, action='complete')
+    waits.record_wake_route_block(wait['id'], THREAD, 'turn-1', 'route denied')
+    waits.finalize_pending_recipient(wait['id'])
+    current = waits.lookup(wait['id'])
+    assert current['state'] == 'undeliverable'
+    assert current['recipient_read'] is None and current['disposition'] is None
+
+
+def test_pending_receipt_cannot_be_replaced_after_admission():
+    wait = waits.register(THREAD, 'external', {}, fired_payload='hello')
+    waits.update(wait['id'], lambda w: w['delivery'].update(
+        state='queued', client_message_id='exact', hook_turn_id='turn-1'))
+    waits.stage_recipient(wait['id'], THREAD, action='complete', reason='done')
+    def admit(w):
+        w['state'] = 'delivered'
+        w['delivery'].update(state='delivered', turn_id='turn-1')
+    waits.update(wait['id'], admit)
+    with pytest.raises(waits.WaitError, match='pending disposition'):
+        waits.record_recipient(wait['id'], THREAD, action='blocked')
+    waits.finalize_pending_recipient(wait['id'])
+    assert waits.lookup(wait['id'])['disposition']['action'] == 'complete'
+
+
+def test_pending_receipt_recovers_after_daemon_restart():
+    wait = waits.register(THREAD, 'external', {}, fired_payload='hello')
+    waits.update(wait['id'], lambda w: w['delivery'].update(
+        state='queued', client_message_id='exact', hook_turn_id='turn-1'))
+    waits.stage_recipient(wait['id'], THREAD, action='complete')
+    def admitted(w):
+        w['state'] = 'delivered'
+        w['delivery'].update(state='delivered', turn_id='turn-1')
+    waits.update(wait['id'], admitted)
+    assert waits.lookup(wait['id'])['recipient_read'] is None
+    waits.tick(lambda: FakeClient(goal=None))
+    result = waits.lookup(wait['id'])
+    assert result['recipient_read']['thread'] == THREAD
+    assert result['disposition']['action'] == 'complete'
+
+
+def test_errored_pending_receipt_retains_evidence_but_can_be_archived():
+    wait = waits.register(THREAD, 'external', {}, fired_payload='hello')
+    waits.update(wait['id'], lambda w: w['delivery'].update(
+        state='queued', client_message_id='exact', hook_turn_id='turn-1'))
+    waits.stage_recipient(wait['id'], THREAD, action='complete')
+    def admit_other(w):
+        w['state'] = 'delivered'
+        w['delivery'].update(state='delivered', turn_id='different')
+    waits.update(wait['id'], admit_other)
+    waits.finalize_pending_recipient(wait['id'])
+    current = waits.lookup(wait['id'])
+    assert current['pending_recipient_error']
+    assert waits.archivable(current, waits.last_activity(current) + 60, 60)

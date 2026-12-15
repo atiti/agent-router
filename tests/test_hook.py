@@ -108,6 +108,27 @@ def invoke(
     return json.loads(sink.getvalue())
 
 
+def test_direct_selection_keeps_requested_model_when_retried_after_audit_lock(tmp_path):
+    config = default_config()
+    config.enabled = True
+    config.policy.max_tier = "yolo"
+    store = AuditStore(tmp_path / "audit.db", timeout=0.02)
+    with store.connection() as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        blocked = invoke(config, store, "@yolo check status")
+        assert blocked["continue"] is False
+        assert "Retry the same selection" in blocked["stopReason"], blocked
+        assert "reserving the audit writer" in blocked["systemMessage"]
+        assert "hookSpecificOutput" not in blocked
+
+    assert store.history("same-thread") == []
+    resumed = invoke(config, store, "@yolo check status")
+    assert resumed["continue"] is True, resumed
+    row, = store.history("same-thread")
+    assert row["selected_tier"] == "yolo"
+    assert resumed["hookSpecificOutput"]["model"] == row["model"]
+
+
 @pytest.mark.parametrize("prompt,expected_continue", [("@auto respond briefly", True),
                                                     ("@gpt respond briefly", False)])
 @pytest.mark.parametrize("classifier_enabled", [False, True])
@@ -1308,6 +1329,7 @@ def test_named_profile_overrides_prior_provider_after_interrupt_or_resume(
     specific = output.get("hookSpecificOutput")
     assert specific is not None, output
     assert specific["modelProvider"] == "agentroute-claude"
+    assert specific["requireAppliedRoute"] is True
     assert specific["model"] == "claude-sonnet-5-5@agentroute-profile-second"
     assert specific["stripPromptPrefixBytes"] == len(f"{selector} ".encode())
     assert "BACKEND_OVERRIDE" in store.latest_route("same-thread")["reason_codes"]
@@ -1463,6 +1485,21 @@ def test_manual_claude_profile_routes_and_strips_the_profile_handle(tmp_path, mo
     assert completed["answer_model"] == "claude-fable-5-2"
     assert completed["reported_answer_model"] == "claude-fable-5-2"
     assert completed["answer_model_mismatch"] == 0
+
+
+    from agentroute import waits
+
+    wait = {
+        "id": "w-aabb0012", "thread_id": "same-thread", "kind": "external",
+        "delivery": {"state": "queued"},
+    }
+    monkeypatch.setattr(waits, "find", lambda _: [wait])
+    wake = invoke(
+        config, store, waits.wake_text(wait), model="claude-fable-5-2",
+        model_provider="agentroute-claude", turn_id="wake",
+    )
+    assert wake["continue"] is True
+    assert wake["hookSpecificOutput"]["model"] == "claude-fable-5-2@agentroute-profile-second"
 
 
 @pytest.mark.parametrize(
@@ -2553,7 +2590,7 @@ def test_routing_skips_spend_history_when_capacity_is_disabled(tmp_path):
     config.capacity.enabled = False
     store = AuditStore(tmp_path / "audit.sqlite")
 
-    with patch.object(store, "rows_since", side_effect=AssertionError("unneeded audit scan")):
+    with patch.object(store, "spend_rows", side_effect=AssertionError("unneeded audit scan")):
         output = invoke(config, store, "@normal check status")
 
     assert output["continue"] is True
@@ -2734,3 +2771,36 @@ def test_retry_after_a_plain_interrupt_stays_on_the_same_provider(tmp_path, monk
     invoke(config, store, "check status", turn_id="turn-2")
 
     assert store.latest_route("same-thread")["backend"] == "azure"
+
+
+def test_explicit_provider_config_failure_does_not_run_previous_model(monkeypatch, tmp_path):
+    def fail_config():
+        raise ValueError("bad config")
+
+    monkeypatch.setattr("agentroute.hook.load_config", fail_config)
+    sink = io.StringIO()
+    payload = {"session_id": "same-thread", "prompt": "@claude:second @smart continue"}
+    codex_user_prompt_submit(io.StringIO(json.dumps(payload)), sink)
+    assert json.loads(sink.getvalue())["continue"] is False
+
+
+def test_explicit_provider_without_transcript_does_not_run_previous_model(tmp_path):
+    config = default_config()
+    config.enabled = True
+    sink = io.StringIO()
+    payload = {"session_id": "same-thread", "prompt": "@claude:second @smart continue"}
+    codex_user_prompt_submit(io.StringIO(json.dumps(payload)), sink, config=config)
+    assert json.loads(sink.getvalue())["continue"] is False
+
+
+def test_custom_backend_without_transcript_does_not_run_previous_model(tmp_path):
+    config = default_config()
+    config.enabled = True
+    config.backends["ollama"] = ExecutionBackendConfig(
+        enabled=True, codex_provider="agentroute-ollama", base_url="http://127.0.0.1:11434",
+        display_name="Ollama", tiers={},
+    )
+    sink = io.StringIO()
+    payload = {"session_id": "same-thread", "prompt": "@ollama continue"}
+    codex_user_prompt_submit(io.StringIO(json.dumps(payload)), sink, config=config)
+    assert json.loads(sink.getvalue())["continue"] is False

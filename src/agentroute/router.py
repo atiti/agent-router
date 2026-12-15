@@ -27,6 +27,7 @@ from .models import (
     Tier,
 )
 from .profiles import TurnProfileSelection
+from .provider_selection import candidate_capacity as selection_candidate_capacity
 from .provider_selection import failed_capacity, inferred_task_type, select_provider
 from .providers import backend_readiness
 from .signals import (
@@ -195,7 +196,9 @@ class Router:
         raw_score = sum(item.weight for item in contributions)
         inherited = False
         task_context_used = False
-        manual = override not in (None, "auto") or requested_model is not None
+        manual = override not in (None, "auto") or (
+            requested_model is not None and not context.inherited_yolo_model
+        )
         classification_source = "heuristic"
         classifier_confidence: float | None = None
         classifier_task_type: str | None = None
@@ -927,6 +930,19 @@ class Router:
                     admitted = {row["backend"] for row in provider_selection["candidates"]
                                 if row.get("eligible")}
                     fallback_candidates = [name for name in fallback_candidates if name in admitted]
+                    alternatives = [
+                        row for row in provider_selection["candidates"]
+                        if row.get("eligible") and row["backend"] != backend_name
+                        and row["backend"] not in fallback_candidates
+                    ]
+                    alternatives.sort(
+                        key=lambda row: (
+                            self.config.routing.provider_selection.prefer_subscriptions
+                            and row.get("billing_class") == "subscription",
+                            row.get("score", 0),
+                        ), reverse=True,
+                    )
+                    fallback_candidates.extend(row["backend"] for row in alternatives)
                 for candidate in fallback_candidates:
                     candidate_backend = self.config.backends.get(candidate)
                     ready = bool(
@@ -937,14 +953,16 @@ class Router:
                     if not ready:
                         fallback_details.append(f"{candidate}: unavailable")
                         continue
-                    candidate_capacity = backend_state(
-                        self.config,
-                        candidate,
-                        rate_limits=context.rate_limits,
-                        account_id=context.account_id,
-                        daily_spend=context.backend_daily_spend.get(candidate, 0.0),
-                        monthly_spend=context.backend_monthly_spend.get(candidate, 0.0),
+                    candidate_capacity = selection_candidate_capacity(
+                        self.config, context, candidate
                     )
+                    if (candidate == "gpt" and self.gpt_profile_selector is not None
+                            and self.config.capacity.profiles):
+                        candidate_profile = self.gpt_profile_selector(proposed)
+                        if candidate_profile is None or candidate_profile.selected is None:
+                            fallback_details.append("gpt: no compatible account")
+                            continue
+                        candidate_capacity = candidate_profile.selected.capacity
                     if not candidate_capacity.available:
                         fallback_details.append(f"{candidate}: {candidate_capacity.detail}")
                         continue
@@ -1054,14 +1072,15 @@ class Router:
             if classifier_reasoning_effort or inherited_effort
             else target.reasoning_effort
         )
-        # A YOLO continuation carries only an explicit user effort, and only on the
-        # same backend; otherwise the backend's YOLO preset applies. The classifier
-        # never lowers YOLO effort.
+        # Carry explicit persistent effort across backends so unsupported fallbacks
+        # fail validation instead of silently abandoning persistent execution. Other
+        # explicit efforts carry only on the same backend.
         yolo_carried_effort = (
             context.previous_yolo_effort
             if proposed is Tier.YOLO
             and yolo_opt_in in {"continuation", "interrupted_turn"}
-            and context.previous_yolo_backend == backend_name
+            and (context.previous_yolo_backend == backend_name
+                 or context.previous_yolo_effort == "persistent")
             else None
         )
         yolo_explicit_effort = reasoning_effort_override or yolo_carried_effort
@@ -1108,7 +1127,7 @@ class Router:
                 if (inherited or interrupted_turn_affinity) and context.previous_reasoning_effort
                 else "tier_default"
             )
-        if proposed is Tier.YOLO and model_target is None and not capacity_blocked:
+        if proposed is Tier.YOLO and not capacity_blocked:
             # Validate the final applied pair; never send an effort the provider
             # does not accept (for example `@grok @yolo @ultra`).
             effort_problem = yolo_effort_problem(
@@ -1340,7 +1359,12 @@ class Router:
             receipt["yolo"] = {
                 "requested": proposed is Tier.YOLO,
                 # A blocked attempt records no opt-in, so it cannot be continued.
-                "opt_in_source": None if capacity_blocked else yolo_opt_in,
+                "opt_in_source": (
+                    (yolo_opt_in if not capacity_blocked else "continuation")
+                    if not capacity_blocked or (context.previous_yolo_opt_in is not None
+                        and context.previous_yolo_effort == "persistent")
+                    else None
+                ),
                 "attempted_opt_in": yolo_opt_in,
                 "admitted": max_tier >= Tier.YOLO,
                 "status": (
@@ -1351,12 +1375,16 @@ class Router:
                     else "clamped_to_max"
                 ),
                 "blocked_reason": capacity_detail if capacity_blocked else None,
-                "backend": backend_name,
+                "backend": (context.previous_yolo_backend if capacity_blocked
+                            and context.previous_yolo_effort == "persistent" else backend_name),
                 "model": target.model,
                 "preset_reasoning_effort": target.reasoning_effort,
                 "requested_reasoning_effort": reasoning_effort_override,
                 # Explicit user effort, carried by continuations on the same backend.
-                "explicit_reasoning_effort": yolo_explicit_effort,
+                "explicit_reasoning_effort": (
+                    "persistent" if capacity_blocked
+                    and context.previous_yolo_effort == "persistent" else yolo_explicit_effort
+                ),
                 "applied_reasoning_effort": selected_reasoning_effort,
             }
         if economics:

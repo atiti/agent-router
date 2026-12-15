@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from .config import codex_home
@@ -23,6 +25,8 @@ CHATGPT_BASE_URL = "https://chatgpt.com/backend-api/codex"
 CHATGPT_BACKEND = "gpt"
 ORIGINATOR = "codex_cli_rs"
 REFRESH_MARGIN_SECONDS = 600
+_refresh_locks: dict[Path, Lock] = {}
+_refresh_locks_guard = Lock()
 # The subscription endpoint rejects sampling and bookkeeping fields that general
 # Responses clients send by default.
 UNSUPPORTED_FIELDS = (
@@ -45,46 +49,57 @@ class ChatGptLogin:
     account_id: str
 
 
-def _auth_path() -> Path:
-    return codex_home() / "auth.json"
-
-
-def _read_login() -> tuple[ChatGptLogin, float] | None:
+def _read_login(home: Path) -> tuple[ChatGptLogin, float] | None:
     try:
-        payload = json.loads(_auth_path().read_text(encoding="utf-8"))
+        payload = json.loads((home / "auth.json").read_text(encoding="utf-8"))
         tokens = payload["tokens"]
         token, account_id = tokens["access_token"], tokens["account_id"]
+        if not isinstance(token, str) or not isinstance(account_id, str) or not account_id:
+            return None
         claims = token.split(".")[1]
         padding = "=" * (-len(claims) % 4)
         expires_at = float(json.loads(base64.urlsafe_b64decode(claims + padding))["exp"])
-    except (OSError, KeyError, IndexError, TypeError, ValueError):
+    except (OSError, KeyError, IndexError, OverflowError, TypeError, ValueError):
         return None
-    if payload.get("auth_mode") != "chatgpt":
+    if payload.get("auth_mode") != "chatgpt" or not math.isfinite(expires_at):
         return None
     return ChatGptLogin(token, account_id), expires_at
 
 
-def login_available() -> bool:
-    return _read_login() is not None
+def login_available(home: Path | None = None) -> bool:
+    return _read_login(home if home is not None else codex_home()) is not None
 
 
-def current_login() -> ChatGptLogin:
+def current_login(home: Path | None = None) -> ChatGptLogin:
     """The live access token, refreshed through Codex when it is about to expire."""
-    found = _read_login()
+    home = home if home is not None else codex_home()
+    missing_login = "No ChatGPT login found; sign in with `codex login`"
+    found = _read_login(home)
     if found is None:
-        raise ChatGptLoginError("No ChatGPT login found; sign in with `codex login`")
+        raise ChatGptLoginError(missing_login)
     login, expires_at = found
     if expires_at - time.time() > REFRESH_MARGIN_SECONDS:
         return login
-    try:
-        with _CodexAppServer(routed_codex_binary()) as client:
-            client.request("model/list", {"limit": 1})
-    except (OSError, RuntimeError) as exc:
-        raise ChatGptLoginError(f"Codex could not refresh the ChatGPT login: {exc}") from exc
-    refreshed = _read_login()
-    if refreshed is None or refreshed[1] - time.time() <= 0:
-        raise ChatGptLoginError("The ChatGPT login expired; sign in again with `codex login`")
-    return refreshed[0]
+    with _refresh_locks_guard:
+        lock = _refresh_locks.setdefault(home, Lock())
+    with lock:
+        # A concurrent request may have already rotated this home's refresh token.
+        found = _read_login(home)
+        if found is None:
+            raise ChatGptLoginError(missing_login)
+        if found[1] - time.time() > REFRESH_MARGIN_SECONDS:
+            return found[0]
+        try:
+            with _CodexAppServer(
+                routed_codex_binary(), codex_home=home, model_provider="openai"
+            ) as client:
+                client.request("model/list", {"limit": 1})
+        except (OSError, RuntimeError) as exc:
+            raise ChatGptLoginError("Codex could not refresh the ChatGPT login") from exc
+        refreshed = _read_login(home)
+        if refreshed is None or refreshed[1] - time.time() <= 0:
+            raise ChatGptLoginError("The ChatGPT login expired; sign in again with `codex login`")
+        return refreshed[0]
 
 
 def request_headers(login: ChatGptLogin) -> dict[str, str]:

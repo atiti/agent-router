@@ -33,6 +33,8 @@ INITIAL_TAIL_BYTES = 1_500_000
 RECENT_EVENTS = 80
 STALLED_AFTER = 15 * 60
 SNAPSHOT_TTL = 1.5
+PACKET_CACHE_MAX_FILES = 512
+PACKET_CACHE_MAX_SOURCE_BYTES = 16 * 1024 * 1024
 HERDR_TTL = 5.0
 OWNER_TTL = 4.0
 HERDR_SESSION = "agentroute"  # The session `ar` attaches to; HERDR_SESSION overrides it.
@@ -420,15 +422,51 @@ def item_hold(item: dict[str, Any], names: list[str]) -> dict[str, Any] | None:
     return None
 
 
-def load_packets(cutoff: float, names: list[str] | None = None) -> list[dict[str, Any]]:
+PacketFileSignature = tuple[int, int, int, int, int]
+ParsedPacketCache = dict[Path, tuple[PacketFileSignature, dict[str, Any]]]
+
+
+def _packet_file_signature(stat: os.stat_result) -> PacketFileSignature:
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def load_packets(
+    cutoff: float,
+    names: list[str] | None = None,
+    *,
+    cache: ParsedPacketCache | None = None,
+) -> list[dict[str, Any]]:
     """Packets with unfinished outcomes, or any change inside the window."""
     names = names or []
     packets = []
+    refreshed: ParsedPacketCache = {}
+    cached_source_bytes = 0
     for path in sorted((packets_root() / "tasks" / "packets").glob("*/*.json")):
         try:
-            packet = json.loads(path.read_text())
+            stat = path.stat()
+            signature = _packet_file_signature(stat)
+            cached = cache.get(path) if cache is not None else None
+            if cached is not None and cached[0] == signature:
+                packet = cached[1]
+                stable = True
+            else:
+                # Bind parsed JSON to the file we opened in case the tracker
+                # replaced it between listing and opening the path.
+                with path.open() as handle:
+                    stat = os.fstat(handle.fileno())
+                    signature = _packet_file_signature(stat)
+                    packet = json.load(handle)
+                    stable = cache is not None and _packet_file_signature(
+                        os.fstat(handle.fileno())
+                    ) == signature
         except (OSError, ValueError):
             continue
+        # Admit in the same path order on each refresh so a full scan can
+        # still reuse cached files once the budget fills.
+        if (stable and len(refreshed) < PACKET_CACHE_MAX_FILES
+                and cached_source_bytes + stat.st_size <= PACKET_CACHE_MAX_SOURCE_BYTES):
+            refreshed[path] = (signature, packet)
+            cached_source_bytes += stat.st_size
         items = []
         for item in packet.get("items") or []:
             criteria = item.get("criteria") or []
@@ -460,7 +498,7 @@ def load_packets(cutoff: float, names: list[str] | None = None) -> list[dict[str
                 "gates": {name: (gate or {}).get("status") for name, gate in gates.items()
                           if isinstance(gate, dict) or gate is None},
             })
-        updated_at = _epoch(packet.get("updated_at")) or path.stat().st_mtime
+        updated_at = _epoch(packet.get("updated_at")) or stat.st_mtime
         unfinished = any(item["status"] not in {"done", "cancelled"} for item in items)
         if unfinished or updated_at >= cutoff:
             packets.append({
@@ -470,6 +508,9 @@ def load_packets(cutoff: float, names: list[str] | None = None) -> list[dict[str
                 "updated_at": updated_at,
                 "items": items,
             })
+    if cache is not None:
+        cache.clear()
+        cache.update(refreshed)
     return sorted(packets, key=lambda packet: packet["updated_at"], reverse=True)
 
 
@@ -863,6 +904,7 @@ class Collector:
         self.names = default_names() if names is None else names
         self._lock = threading.Lock()
         self._tails: dict[str, RolloutTail] = {}
+        self._packet_cache: ParsedPacketCache = {}
         self._snapshots: dict[int, tuple[float, dict[str, Any]]] = {}
         self._herdr: tuple[float, dict[str, dict[str, Any]]] = (0.0, {})
         self._owner: tuple[float, dict[str, str] | None] = (0.0, None)
@@ -919,7 +961,7 @@ class Collector:
         usage, per_thread = summarize_routes(routes, cutoff, window)
         panes = self._panes(now)
         live = self._live(now)
-        packets = load_packets(cutoff, self.names)
+        packets = load_packets(cutoff, self.names, cache=self._packet_cache)
         assigned: dict[str, list[dict[str, Any]]] = {}
         for packet in packets:
             for item in packet["items"]:

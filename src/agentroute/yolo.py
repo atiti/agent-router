@@ -60,6 +60,8 @@ def supported_efforts(config: AppConfig, backend_name: str, model: str) -> froze
         if model_capabilities(config, backend_name, model).reasoning is False:
             return frozenset()
     if family in {"openai", "azure"}:
+        if family == "openai" and model == "gpt-6.3-astra":
+            return OPENAI_EFFORTS | {"persistent"}
         return OPENAI_EFFORTS
     if family == "claude":
         return CLAUDE_EFFORTS if model in EFFORT_MODELS else frozenset()
@@ -94,6 +96,8 @@ def effort_problem(
 ) -> str | None:
     """Return why a provider/model cannot run this effort, or None if it can."""
     efforts = supported_efforts(config, backend_name, model)
+    if effort == "persistent" and efforts is None:
+        return f"unsupported_effort:{model}/{effort}"
     if efforts is not None and effort is not None and effort not in efforts:
         return f"unsupported_effort:{model}/{effort}"
     return None

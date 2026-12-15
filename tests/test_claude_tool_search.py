@@ -296,6 +296,7 @@ def test_web_search_results_and_citations_survive_tool_continuation(tmp_path, mo
                 "index": index, "delta": {"type": "citations_delta", "citation": citation},
             }))
         list(stream.feed("content_block_stop", {"index": index}))
+    list(stream.feed("message_stop", {}))
     assert [item["type"] for item in stream.items] == [
         "message", "reasoning", "reasoning", "message", "reasoning",
     ]
@@ -350,3 +351,135 @@ def test_message_with_only_a_lost_search_call_stays_valid():
         ]
     )
     assert normalized[1]["content"] == [{"type": "text", "text": "(earlier search omitted)"}]
+
+
+def test_consecutive_text_blocks_keep_start_citations_for_replay(tmp_path, monkeypatch):
+    from agentroute.claude_bridge import ResponsesStream
+
+    monkeypatch.setenv("AGENTROUTE_HOME", str(tmp_path))
+    citation = {
+        "type": "web_search_result_location", "title": "Python", "url": "https://www.python.org/",
+        "encrypted_index": "signed-index", "cited_text": "Welcome",
+    }
+    body = {"tools": [{"type": "web_search", "external_web_access": True}], "input": [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Search"}]},
+    ]}
+    stream = ResponsesStream("resp_cited", "claude-sonnet-5-5", request_body=body)
+    stream.feed(
+        "content_block_start", {"index": 0, "content_block": {"type": "text", "text": "See "}}
+    )
+    stream.feed("content_block_stop", {"index": 0})
+    stream.feed("content_block_start", {
+        "index": 1, "content_block": {"type": "text", "text": "Python", "citations": [citation]},
+    })
+    stream.feed("content_block_stop", {"index": 1})
+    stream.feed("message_delta", {"delta": {"stop_reason": "end_turn"}})
+    stream.feed("message_stop", {})
+    assert stream.items[0]["phase"] == "final_answer"
+    assert "[1](<https://www.python.org/>)" in stream.items[0]["content"][0]["text"]
+    replayed = copy.deepcopy(stream.items)
+    replayed[0].pop("id")
+    payload, _, _ = translate_request({**body, "input": [
+        *body["input"],
+        *replayed,
+        {"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "Continue"},
+        ]},
+    ]})
+    assert payload["messages"][1]["content"] == [
+        {"type": "text", "text": "See "},
+        {"type": "text", "text": "Python", "citations": [citation]},
+    ]
+
+
+def test_cited_text_followed_by_plain_text_is_one_final_answer(tmp_path, monkeypatch):
+    from agentroute.claude_bridge import ResponsesStream
+
+    monkeypatch.setenv("AGENTROUTE_HOME", str(tmp_path))
+    citation = {
+        "type": "web_search_result_location", "title": "Python", "url": "https://www.python.org/",
+        "encrypted_index": "signed-index", "cited_text": "Welcome",
+    }
+    body = {"tools": [{"type": "web_search", "external_web_access": True}], "input": [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Search"}]},
+    ]}
+    stream = ResponsesStream("resp_cited_tail", "claude-sonnet-5-5", request_body=body)
+    stream.feed("content_block_start", {
+        "index": 0, "content_block": {"type": "text", "text": "Answer.", "citations": [citation]},
+    })
+    stream.feed("content_block_stop", {"index": 0})
+    stream.feed("content_block_start", {
+        "index": 1, "content_block": {"type": "text", "text": " Supporting detail."},
+    })
+    stream.feed("content_block_stop", {"index": 1})
+    stream.feed("message_delta", {"delta": {"stop_reason": "end_turn"}})
+    stream.feed("message_stop", {})
+    assert stream.items[0]["phase"] == "final_answer"
+    assert stream.items[0]["content"][0]["text"].startswith("Answer. Supporting detail.")
+    replayed = copy.deepcopy(stream.items)
+    replayed[0].pop("id")
+    payload, _, _ = translate_request({**body, "input": [
+        *body["input"], *replayed,
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Next"}]},
+    ]})
+    assert payload["messages"][1]["content"] == [
+        {"type": "text", "text": "Answer.", "citations": [citation]},
+        {"type": "text", "text": " Supporting detail."},
+    ]
+
+
+def test_null_start_citations_accept_deltas_and_replay(tmp_path, monkeypatch):
+    from agentroute.claude_bridge import ResponsesStream
+
+    monkeypatch.setenv("AGENTROUTE_HOME", str(tmp_path))
+    citation = {
+        "type": "web_search_result_location", "title": "Python", "url": "https://www.python.org/",
+        "encrypted_index": "signed-index", "cited_text": "Welcome",
+    }
+    body = {"tools": [{"type": "web_search", "external_web_access": True}], "input": [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Search"}]},
+    ]}
+    stream = ResponsesStream("resp_null_citations", "claude-sonnet-5-5", request_body=body)
+    stream.feed("content_block_start", {
+        "index": 0, "content_block": {"type": "text", "text": "Python", "citations": None},
+    })
+    stream.feed("content_block_delta", {
+        "index": 0, "delta": {"type": "citations_delta", "citation": citation},
+    })
+    stream.feed("content_block_stop", {"index": 0})
+    stream.feed("message_delta", {"delta": {"stop_reason": "end_turn"}})
+    stream.feed("message_stop", {})
+    replayed = copy.deepcopy(stream.items)
+    replayed[0].pop("id")
+    payload, _, _ = translate_request({**body, "input": [
+        *body["input"], *replayed,
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Next"}]},
+    ]})
+    assert payload["messages"][1]["content"][0]["citations"] == [citation]
+
+
+@pytest.mark.parametrize("next_event", ["message_stop", "content_block_start"])
+def test_citation_storage_failure_is_terminal(tmp_path, monkeypatch, next_event):
+    from agentroute.claude_bridge import ResponsesStream
+
+    monkeypatch.setenv("AGENTROUTE_HOME", str(tmp_path))
+    def fail_store(_data):
+        raise ThinkingReplayError("store unavailable")
+
+    monkeypatch.setattr("agentroute.claude_bridge.store_thinking", fail_store)
+    citation = {
+        "type": "web_search_result_location", "title": "Python", "url": "https://www.python.org/",
+        "encrypted_index": "signed-index", "cited_text": "Welcome",
+    }
+    stream = ResponsesStream("resp_fail_citation", "claude-sonnet-5-5")
+    stream.feed("content_block_start", {
+        "index": 0, "content_block": {"type": "text", "text": "Answer", "citations": [citation]},
+    })
+    stream.feed("content_block_stop", {"index": 0})
+    event = {"index": 1, "content_block": {"type": "tool_use", "name": "exec", "id": "x"}}
+    emitted = stream.feed(next_event, event if next_event == "content_block_start" else {})
+    kinds = [json.loads(chunk.decode().split("data: ", 1)[1])["type"] for chunk in emitted]
+    assert "response.failed" in kinds
+    assert "response.completed" not in kinds
+    assert "response.output_item.done" not in kinds
+    assert stream.feed("message_stop", {}) == []

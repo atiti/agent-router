@@ -13,7 +13,6 @@ from agentroute.claude_bridge import (
     CredentialError,
     ProfileIdentityChangedError,
     ResponsesStream,
-    _reasoning_prefix_digests,
     translate_request,
 )
 from agentroute.claude_profile_pool import ClaudeProfilePool
@@ -212,7 +211,13 @@ def test_legacy_reasoning_is_replayed_for_its_selected_profile(profile_name, leg
     }
     envelope = {
         "profile": hashlib.sha256(legacy_scope.encode()).hexdigest()[:16],
-        "prefix": _reasoning_prefix_digests(body, body["input"])[-1],
+        "prefix": hashlib.sha256(
+            json.dumps(
+                {key: body[key] for key in ("input", "instructions", "tools")},
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest(),
         "block": {"type": "thinking", "thinking": "legacy context", "signature": "old"},
     }
     body["input"].append(

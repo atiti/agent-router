@@ -1,6 +1,12 @@
 import json
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from threading import Event
 
-from agentroute.audit import AuditStore
+import pytest
+
+from agentroute.audit import AuditDatabaseBusy, AuditStore
 from agentroute.config import default_config
 from agentroute.models import RouteContext, Tier
 from agentroute.router import Router
@@ -278,7 +284,7 @@ def test_completion_refuses_application_receipt_for_different_request(tmp_path):
     )
 
 
-def test_existing_stale_stop_receipt_is_normalized_on_open(tmp_path):
+def test_existing_stale_stop_receipt_is_normalized_during_upgrade(tmp_path):
     path = tmp_path / "audit.db"
     store = AuditStore(path)
     decision = Router(default_config()).route(
@@ -287,12 +293,20 @@ def test_existing_stale_stop_receipt_is_normalized_on_open(tmp_path):
     decision.backend = "deepseek"
     decision.model = "deepseek-flash"
     identifier = store.record(decision, Tier.NORMAL)
+    observed = decision.model_copy(update={"session_id": "observed-session"})
+    observed_id = store.record(observed, Tier.NORMAL)
     with store.connection() as connection:
+        connection.execute(
+            "UPDATE routing_decisions SET answer_model = ?, actual_model = ?, "
+            "actual_model_provider = 'openai', usage_recorded_at = created_at WHERE id = ?",
+            ("gpt-5.6-terra", "gpt-5.6-terra", observed_id),
+        )
         connection.execute(
             "UPDATE routing_decisions SET answer_model = ?, answer_total_tokens = ?, "
             "usage_recorded_at = created_at WHERE id = ?",
             ("gpt-5.6-terra", 110, identifier),
         )
+        connection.execute("PRAGMA user_version = 0")
 
     reopened = AuditStore(path)
     row = reopened.latest("session-1")
@@ -302,3 +316,176 @@ def test_existing_stale_stop_receipt_is_normalized_on_open(tmp_path):
     assert row["answer_model_mismatch"] == 1
     assert row["turn_completed_at"] == row["usage_recorded_at"]
     assert row["turn_duration_ms"] == 0
+    observed_row = reopened.latest("observed-session")
+    assert observed_row["answer_model"] == "gpt-5.6-terra"
+    assert observed_row["reported_answer_model"] is None
+
+
+def test_upgraded_store_opens_during_another_write_transaction(tmp_path):
+    store = AuditStore(tmp_path / "audit.db")
+    with store.connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+
+        reopened = AuditStore(store.path, timeout=0)
+        assert reopened.rows_since() == []
+
+
+@pytest.mark.parametrize(
+    ("message", "code", "contention"),
+    [
+        ("database is locked", None, True),
+        ("database table is locked: routing_decisions", None, True),
+        ("database schema is locked: main", None, True),
+        ("attempt to write a readonly database", None, False),
+        ("no such table: database is locked", None, False),
+        ("database is locked", 8, False),
+        ("database is locked", 5 | (2 << 8), True),
+    ],
+)
+def test_audit_wraps_only_lock_contention(tmp_path, message, code, contention):
+    store = AuditStore(tmp_path / "audit.db")
+    original = sqlite3.OperationalError(message)
+    if code is not None:
+        original.sqlite_errorcode = code
+
+    with pytest.raises(sqlite3.OperationalError) as caught, store.connection():
+        raise original
+
+    if contention:
+        assert isinstance(caught.value, AuditDatabaseBusy)
+        assert caught.value.__cause__ is original
+    else:
+        assert caught.value is original
+
+
+def test_route_commit_waits_for_reader_and_saves_metadata_atomically(tmp_path, monkeypatch):
+    store = AuditStore(tmp_path / "audit.db", timeout=1.0)
+    decision = Router(default_config()).route(
+        RouteContext(session_id="session-1", turn_id="turn-1", latest_prompt="@yolo show status")
+    )
+    commit_attempted = Event()
+    connect = sqlite3.connect
+
+    def track_commit(statement):
+        if statement == "COMMIT":
+            commit_attempted.set()
+
+    def connect_writer(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        connection.set_trace_callback(track_commit)
+        return connection
+
+    with ThreadPoolExecutor(max_workers=1) as pool, closing(connect(store.path)) as reader:
+        assert reader.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+        reader.execute("BEGIN")
+        reader.execute("SELECT id FROM routing_decisions").fetchall()
+        monkeypatch.setattr("agentroute.audit.sqlite3.connect", connect_writer)
+        write = pool.submit(
+            store.record, decision, Tier.NORMAL,
+            task_summary="show   status", goal_route=("goal-1", "hash-1"),
+        )
+        try:
+            assert commit_attempted.wait(timeout=2)
+            assert not write.done()
+        finally:
+            reader.rollback()
+        assert write.result(timeout=2) == store.latest("session-1")["id"]
+
+    row = store.latest("session-1")
+    assert row["selected_tier"] == "yolo" and row["task_summary"] == "show status"
+    assert store.goal_route_is_current("session-1", "root", None, "goal-1", "hash-1")
+
+
+def test_route_commit_timeout_rolls_back_override_and_goal_state(tmp_path):
+    store = AuditStore(tmp_path / "audit.db", timeout=0.02)
+    router = Router(default_config())
+    context = RouteContext(session_id="session-1", turn_id="first", latest_prompt="show status")
+    store.record(router.route(context), Tier.NORMAL)
+    decision = router.route(context.model_copy(
+        update={"turn_id": "retry", "latest_prompt": "@yolo show status"}
+    ))
+    with closing(sqlite3.connect(store.path)) as reader:
+        reader.execute("BEGIN")
+        reader.execute("SELECT id FROM routing_decisions").fetchall()
+        with pytest.raises(AuditDatabaseBusy, match="committing the audit transaction"):
+            store.record(decision, Tier.NORMAL, goal_route=("goal-1", "hash-1"))
+
+    assert len(store.history("session-1")) == 1
+    before_retry = store.latest("session-1")
+    assert before_retry["turn_outcome"] == "pending"
+    assert before_retry["next_manual_override_tier"] is None
+    assert not store.goal_route_is_current("session-1", "root", None, "goal-1", "hash-1")
+    store.record(decision, Tier.NORMAL, goal_route=("goal-1", "hash-1"))
+    assert [row["turn_id"] for row in store.history("session-1")] == ["retry", "first"]
+
+
+def test_concurrent_upgrades_and_records_leave_only_last_turn_pending(tmp_path):
+    path = tmp_path / "audit.db"
+    router = Router(default_config())
+    decisions = [
+        router.route(RouteContext(
+            session_id="shared-session", turn_id=f"turn-{index}", latest_prompt="@normal status"
+        ))
+        for index in range(8)
+    ]
+
+    def record(decision):
+        return AuditStore(path).record(decision, Tier.NORMAL)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(record, decisions))
+
+    rows = AuditStore(path).history(limit=8)
+    assert len(rows) == 8
+    assert [row["turn_outcome"] for row in rows] == ["pending", *(["superseded"] * 7)]
+
+
+def test_legacy_insert_supersedes_turn_recorded_after_its_predecessor_read(tmp_path):
+    store = AuditStore(tmp_path / "audit.db")
+    router = Router(default_config())
+    original = router.route(RouteContext(
+        session_id="shared-session", turn_id="first", latest_prompt="check status"
+    ))
+    original_id = store.record(original, Tier.NORMAL)
+    unrelated = original.model_copy(update={"route_scope": "subagent", "agent_id": "child"})
+    unrelated_id = store.record(unrelated, Tier.NORMAL)
+
+    with store.connection() as old_connection:
+        # An old runtime reads the predecessor outside the insert transaction.
+        previous_id = old_connection.execute(
+            "SELECT id FROM routing_decisions WHERE session_id = ? AND route_scope = 'root' "
+            "ORDER BY id DESC LIMIT 1",
+            (original.session_id,),
+        ).fetchone()["id"]
+        assert previous_id == original_id
+        intervening = original.model_copy(update={"turn_id": "intervening"})
+        intervening_id = store.record(intervening, Tier.NORMAL)
+
+        # The old runtime only changes the stale predecessor it had read.
+        old_connection.execute(
+            "UPDATE routing_decisions SET turn_outcome = 'superseded', "
+            "completion_source = 'next_prompt', usage_status = 'missing' WHERE id = ?",
+            (previous_id,),
+        )
+        old_id = old_connection.execute(
+            """
+            INSERT INTO routing_decisions (
+                created_at, session_id, turn_id, provider, current_tier, selected_tier, model,
+                confidence, raw_score, reason_codes, contributions, prompt_hash, manual_override,
+                inherited, switched
+            )
+            SELECT created_at, session_id, 'legacy', provider, current_tier, selected_tier, model,
+                   confidence, raw_score, reason_codes, contributions, prompt_hash, manual_override,
+                   inherited, switched
+            FROM routing_decisions WHERE id = ?
+            """,
+            (previous_id,),
+        ).lastrowid
+
+    rows = {row["id"]: row for row in store.history(limit=4)}
+    assert rows[old_id]["turn_outcome"] == "pending"
+    assert rows[unrelated_id]["turn_outcome"] == "pending"
+    assert rows[intervening_id]["turn_outcome"] == "superseded"
+    assert rows[intervening_id]["completion_source"] == "next_prompt"
+    assert rows[intervening_id]["usage_status"] == "missing"
+    assert rows[intervening_id]["turn_completed_at"] is None

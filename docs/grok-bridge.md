@@ -156,7 +156,7 @@ requests cross a context threshold in aggregate. Server-side tool fees are not
 included. Ephemeral Codex runs do not persist the transcript needed for standard
 per-turn auditing.
 
-The bridge defaults `max_output_tokens` to 16,384 when the caller does not specify a limit. An explicit caller limit takes precedence. This bounds runaway generations; an incomplete response is still reported as an error by Codex and may require retrying in a fresh or shorter context.
+The bridge defaults `max_output_tokens` to 16,384 when the caller does not specify a limit. For tool-free Codex subscription requests marked as context compaction, the default is 32,768. An explicit caller limit takes precedence. Codex reports incomplete responses as errors.
 
 For local summary compaction on `@grok`, the bundled Codex runtime retries an
 output-limit failure once with the original history and a concise checkpoint
@@ -176,6 +176,27 @@ For foreground operation:
 ```sh
 agentroute grok serve --grok-binary /absolute/path/to/grok
 ```
+
+For a gateway-managed subscription bridge, set `backends.grok.api_key_env` to
+`AGENTROUTE_GROK_SUBSCRIPTION_BRIDGE_KEY` in the gateway's AgentRoute config
+and use `authorization` for `backends.grok.api_key_header`. Point
+`backends.grok.base_url` at the loopback bridge's `/v1` URL. Import a
+dedicated random bearer from a private environment variable, then start the
+bridge with the same protected backend credential store as the gateway:
+
+```sh
+agentroute backend import-credential grok GROK_SUBSCRIPTION_CLIENT_KEY
+unset GROK_SUBSCRIPTION_CLIENT_KEY
+agentroute grok serve --require-gateway-client-key
+```
+
+Use the flag in the command that supervises the protected bridge. The regular
+`grok install` command configures the default local service with no bearer
+requirement. Restart the protected bridge after rotating the bearer. With the
+flag, `POST /v1/responses`, `GET /usage`, and `GET /v1/models` require
+`Authorization: Bearer <key>`, and `GET /healthz` remains available for health
+checks. The current capacity probe sends no bearer to `/usage`, so it cannot
+refresh subscription allowance through a protected bridge.
 
 The installed service uses the absolute CLI path discovered during installation.
 It carries explicit `GROK_HOME`, `GROK_AUTH_PATH`, and `AGENTROUTE_HOME` overrides

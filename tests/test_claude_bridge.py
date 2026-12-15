@@ -18,6 +18,7 @@ from agentroute.claude_bridge import (
     API_KEY_BETAS,
     CLAUDE_CODE_BETAS,
     CLAUDE_CODE_USER_AGENT,
+    CLAUDE_PROGRESS_GUIDANCE,
     CREDENTIAL_EXPIRY_SKEW_MS,
     DEFAULT_MODEL,
     LONG_CONTEXT_BETA,
@@ -31,6 +32,7 @@ from agentroute.claude_bridge import (
     CredentialError,
     ResponsesStream,
     UpstreamRateLimitError,
+    _reasoning_prefix_digests,
     anthropic_headers,
     anthropic_stream,
     anthropic_tool_name,
@@ -56,6 +58,31 @@ from agentroute.config import (
     ModelTarget,
     default_config,
 )
+
+
+@pytest.mark.parametrize("omit_assistant_ids", [False, True])
+def test_selected_reasoning_prefixes_match_legacy_digests(omit_assistant_ids):
+    history = [
+        {"type": "message", "role": "user", "id": "keep", "content": "Olá"},
+        {"type": "message", "role": "assistant", "id": "omit", "content": "Hello"},
+        {"type": "reasoning", "encrypted_content": "replayed"},
+        {"type": "function_call_output", "call_id": "tool-1", "output": "result"},
+    ]
+    body = {"instructions": "Follow the task.", "tools": [{"name": "lookup", "type": "function"}]}
+    selected = {0, 2, len(history)}
+    legacy_history = copy.deepcopy(history)
+    if omit_assistant_ids:
+        del legacy_history[1]["id"]
+    expected = {}
+    for index in selected:
+        canonical = json.dumps(
+            {**body, "input": legacy_history[:index]}, sort_keys=True, separators=(",", ":")
+        )
+        expected[index] = hashlib.sha256(canonical.encode()).hexdigest()
+
+    assert _reasoning_prefix_digests(
+        body, history, selected, omit_assistant_ids=omit_assistant_ids
+    ) == expected
 
 
 def test_messages_and_instructions_translate_for_api_key_mode():
@@ -1074,7 +1101,10 @@ def test_stream_emits_text_deltas_then_completed():
     events += stream.feed(
         "content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": "llo"}}
     )
-    events += stream.feed("message_delta", {"usage": {"output_tokens": 2}})
+    events += stream.feed("content_block_stop", {"index": 0})
+    events += stream.feed(
+        "message_delta", {"delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}}
+    )
     events += stream.feed("message_stop", {})
 
     kinds = [json.loads(chunk.decode().split("data: ", 1)[1])["type"] for chunk in events]
@@ -1106,6 +1136,7 @@ def test_stream_emits_text_deltas_then_completed():
     assert completed["response"]["output"][0]["content"] == [
         {"type": "output_text", "text": "Hello"}
     ]
+    assert completed["response"]["output"][0]["phase"] == "final_answer"
 
 
 def test_stream_skips_empty_text_blocks():
@@ -1242,6 +1273,7 @@ def test_stream_completes_text_item_before_the_following_tool_call():
     ]
     done = payloads[3]
     assert done["item"]["type"] == "message"
+    assert done["item"]["phase"] == "commentary"
     assert done["item"]["content"] == [{"type": "output_text", "text": "Checking the repo."}]
     # The message item is emitted once, ahead of the tool call, with its own index.
     assert [payload["output_index"] for payload in payloads if "output_index" in payload] == [
@@ -1264,6 +1296,8 @@ def test_stream_item_ids_are_unique_across_requests():
             "content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": "hi"}}
         )
         stream.feed("content_block_stop", {"index": 0})
+        stream.feed("message_delta", {"delta": {"stop_reason": "end_turn"}})
+        stream.feed("message_stop", {})
 
     assert first.items[0]["id"] != second.items[0]["id"]
 
@@ -1607,6 +1641,74 @@ def test_http_bridge_streams_responses_events(bridge_server):
         {"type": "text", "text": "Be terse.", "cache_control": {"type": "ephemeral", "ttl": "5m"}}
     ]
     assert captured["credentials"].mode == "api-key"
+
+
+def test_http_bridge_maps_codex_approval_reviewer_to_claude_reviewer(bridge_server):
+    from agentroute.providers import CLAUDE_BRIDGE_TIERS
+
+    server, captured = bridge_server
+    host, port = server.server_address[:2]
+    body = json.dumps(
+        {
+            "model": "codex-auto-review",
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "review this"}],
+                }
+            ],
+            "tools": [],
+        }
+    ).encode()
+    request = urllib.request.Request(
+        f"http://{host}:{port}/v1/responses",
+        data=body,
+        headers={"content-type": "application/json"},
+        method="POST",
+    )
+
+    with urllib.request.urlopen(request, timeout=30) as response:
+        response.read()
+
+    assert response.status == 200
+    assert captured["payload"]["model"] == CLAUDE_BRIDGE_TIERS["fast"]
+
+
+def test_http_bridge_uses_configured_reviewer_and_keeps_account_selector(
+    bridge_server, monkeypatch,
+):
+    from agentroute.config import default_config
+    from agentroute.providers import ensure_claude_bridge_backend
+
+    server, captured = bridge_server
+    config = default_config()
+    ensure_claude_bridge_backend(config, 8090)
+    config.backends["claude"].review_model = "claude-sonnet-5"
+    monkeypatch.setattr("agentroute.claude_bridge.agentroute_config.load_config", lambda: config)
+    selected = {}
+
+    class Credentials:
+        def select(self, body, headers):
+            selected["model"] = body["model"]
+            return _FakeCredential()
+
+    BridgeHandler.credentials = Credentials()
+    host, port = server.server_address[:2]
+    body = json.dumps({
+        "model": "codex-auto-review@agentroute-profile-second",
+        "input": [{"role": "user", "content": "review this"}],
+        "tools": [],
+    }).encode()
+    request = urllib.request.Request(
+        f"http://{host}:{port}/v1/responses", data=body,
+        headers={"content-type": "application/json"}, method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        response.read()
+    assert response.status == 200
+    assert selected["model"] == "codex-auto-review@agentroute-profile-second"
+    assert captured["payload"]["model"] == "claude-sonnet-5"
 
 
 def test_http_bridge_forwards_upstream_pings_as_sse_heartbeats(bridge_server):
@@ -2423,6 +2525,7 @@ def test_effort_catalog_and_opt_in_fable():
     assert ("claude-fable-5-2", 1000000) in models
     assert "claude-fable-5-1" not in dict(models)
     descriptors = {entry["slug"]: entry for entry in model_catalog(models)["models"]}
+    assert all(entry["node_repl_auto_review_required"] for entry in descriptors.values())
     assert descriptors["claude-fable-5-2"]["default_reasoning_level"] == "high"
     for name in ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-fable-5-2"]:
         assert descriptors[name]["supports_reasoning_effort_updates"] is True
@@ -2510,3 +2613,84 @@ def test_history_only_identity_never_renames_a_declared_tool():
     with_history = collect_tool_catalog(tools, history)
     assert with_history.tools == without.tools
     assert with_history.names[(None, "alpha__run")] != "alpha__run"
+
+
+def test_text_blocks_share_final_message_and_keep_streaming():
+    stream = ResponsesStream("resp_multitext", "claude-sonnet-5")
+    events = []
+    for index, text in enumerate(("First ", "second")):
+        events += stream.feed(
+            "content_block_start", {"index": index, "content_block": {"type": "text"}}
+        )
+        events += stream.feed(
+            "content_block_delta", {"index": index, "delta": {"type": "text_delta", "text": text}}
+        )
+        events += stream.feed("content_block_stop", {"index": index})
+    events += stream.feed("message_delta", {"delta": {"stop_reason": "end_turn"}})
+    events += stream.feed("message_stop", {})
+    payloads = [json.loads(chunk.decode().split("data: ", 1)[1]) for chunk in events]
+    messages = [p["item"] for p in payloads if p["type"] == "response.output_item.done"]
+    assert len(messages) == 1
+    assert messages[0]["phase"] == "final_answer"
+    assert messages[0]["content"][0]["text"] == "First second"
+    assert [p["delta"] for p in payloads if p["type"] == "response.output_text.delta"] == [
+        "First ",
+        "second",
+    ]
+
+
+def test_incomplete_text_is_not_marked_final():
+    stream = ResponsesStream("resp_incomplete", "claude-sonnet-5")
+    stream.feed(
+        "content_block_start", {"index": 0, "content_block": {"type": "text", "text": "partial"}}
+    )
+    stream.feed("content_block_stop", {"index": 0})
+    stream.feed("message_delta", {"delta": {"stop_reason": "max_tokens"}})
+    events = stream.feed("message_stop", {})
+    done = [
+        json.loads(chunk.decode().split("data: ", 1)[1])
+        for chunk in events
+        if b"response.output_item.done" in chunk
+    ]
+    assert done[0]["item"]["phase"] == "commentary"
+    assert done[1]["item"]["phase"] == "commentary"
+
+
+def test_progress_guidance_applies_to_tool_capable_requests_only():
+    body = {
+        "model": DEFAULT_MODEL,
+        "instructions": "Be useful.",
+        "input": [],
+        "tools": [
+            {
+                "type": "function",
+                "name": "check",
+                "parameters": {"type": "object", "properties": {}},
+            }
+        ],
+    }
+    with_tools, _, _ = translate_request(body)
+    without_tools, _, _ = translate_request({**body, "tools": []})
+    assert CLAUDE_PROGRESS_GUIDANCE in with_tools["system"][0]["text"]
+    assert CLAUDE_PROGRESS_GUIDANCE not in without_tools["system"][0]["text"]
+
+
+def test_missing_text_block_stop_preserves_final_output():
+    stream = ResponsesStream("resp_missing_stop", "claude-sonnet-5")
+    events = stream.feed("content_block_start", {"index": 0, "content_block": {"type": "text"}})
+    events += stream.feed(
+        "content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": "first "}}
+    )
+    events += stream.feed("content_block_start", {"index": 1, "content_block": {"type": "text"}})
+    events += stream.feed(
+        "content_block_delta", {"index": 1, "delta": {"type": "text_delta", "text": "second"}}
+    )
+    events += stream.feed("content_block_stop", {"index": 1})
+    events += stream.feed("message_delta", {"delta": {"stop_reason": "end_turn"}})
+    events += stream.feed("message_stop", {})
+    payloads = [json.loads(chunk.decode().split("data: ", 1)[1]) for chunk in events]
+    added = [p for p in payloads if p["type"] == "response.output_item.added"]
+    done = [p for p in payloads if p["type"] == "response.output_item.done"]
+    assert len(added) == len(done) == 1
+    assert done[0]["item"]["phase"] == "final_answer"
+    assert done[0]["item"]["content"][0]["text"] == "first second"

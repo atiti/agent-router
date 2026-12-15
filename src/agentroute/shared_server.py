@@ -31,6 +31,14 @@ class SharedServerError(RuntimeError):
     pass
 
 
+class SharedServerRpcError(SharedServerError):
+    """The app server replied with a JSON-RPC error."""
+
+    def __init__(self, method: str, error: dict[str, Any]):
+        self.code = error.get("code")
+        super().__init__(f"{method}: {error['message']}")
+
+
 def state_dir() -> Path:
     # Different CODEX_HOME values must never attach to each other's accounts/history.
     identity = hashlib.sha256(str(codex_home().resolve()).encode()).hexdigest()[:12]
@@ -79,7 +87,7 @@ class RpcClient:
             message = json.loads(self.connection.recv(timeout=remaining))
             if message.get("id") == request_id and ("result" in message or "error" in message):
                 if "error" in message:
-                    raise SharedServerError(f"{method}: {message['error']['message']}")
+                    raise SharedServerRpcError(method, message["error"])
                 return message["result"]
             self.events.append(message)
 

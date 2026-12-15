@@ -319,6 +319,8 @@ def _public(wait: dict[str, Any]) -> dict[str, Any]:
         "delivery": wait["delivery"],
         "observations": wait.get("observations", {}),
         "recipient_read": wait.get("recipient_read"),
+        "pending_recipient": wait.get("pending_recipient"),
+        "pending_recipient_error": wait.get("pending_recipient_error"),
         "disposition": wait.get("disposition"),
         "goal_paused_by_wait": wait["goal"].get("paused_by_wait", False),
         "automatic_resume_guarded": bool(wait["goal"].get("mutation_guard")),
@@ -561,8 +563,20 @@ def wait_resolve(
 ) -> None:
     """Record the recipient's next action; does not complete a work packet or grant approval."""
     try:
+        thread = os.environ.get("CODEX_THREAD_ID", "")
+        current = waits.lookup(wait_id)
+        if (current and current["state"] == "fired"
+                and current["delivery"].get("state") in {"queued", "unknown"}
+                and current["delivery"].get("hook_turn_id")):
+            wait = waits.stage_recipient(wait_id, thread, action=action, reason=reason,
+                                         triage_revision=triage_revision)
+            if wait.get("pending_recipient"):
+                waits.ensure_daemon()
+                typer.echo(json.dumps({"state": "pending_admission", "wait_id": wait_id}))
+                return
+        waits.reconcile_for_recipient(wait_id, thread, _client)
         wait = waits.record_recipient(
-            wait_id, os.environ.get("CODEX_THREAD_ID", ""), action=action, reason=reason,
+            wait_id, thread, action=action, reason=reason,
             triage_revision=triage_revision,
         )
     except waits.WaitError as error:
