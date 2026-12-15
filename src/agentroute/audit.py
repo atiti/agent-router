@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from calendar import monthrange
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -18,7 +19,9 @@ def _bounded_string(value: object, limit: int) -> str | None:
     return normalized[:limit] or None
 
 
-SCHEMA = """
+AUDIT_SCHEMA_VERSION = 1
+SCHEMA = (
+    """
 CREATE TABLE IF NOT EXISTS routing_decisions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     created_at TEXT NOT NULL,
@@ -98,7 +101,9 @@ CREATE TABLE IF NOT EXISTS routing_decisions (
     ,capacity_requested_backend TEXT
     ,capacity_account_id TEXT
     ,capacity_blocked INTEGER NOT NULL DEFAULT 0
-);
+)
+""",
+    """
 CREATE TABLE IF NOT EXISTS goal_routing_state (
     session_id TEXT NOT NULL,
     route_scope TEXT NOT NULL,
@@ -106,12 +111,11 @@ CREATE TABLE IF NOT EXISTS goal_routing_state (
     goal_id TEXT NOT NULL,
     objective_hash TEXT NOT NULL,
     PRIMARY KEY (session_id, route_scope, agent_id)
-);
-CREATE INDEX IF NOT EXISTS idx_routing_session
-ON routing_decisions(session_id, id DESC);
-CREATE INDEX IF NOT EXISTS idx_routing_created_at
-ON routing_decisions(created_at, id ASC);
-"""
+)
+""",
+    "CREATE INDEX IF NOT EXISTS idx_routing_session ON routing_decisions(session_id, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_routing_created_at ON routing_decisions(created_at, id ASC)",
+)
 
 MIGRATIONS = {
     "task_summary": "TEXT",
@@ -187,7 +191,14 @@ class AuditStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         try:
             with self.connection() as connection:
-                connection.executescript(SCHEMA)
+                if connection.execute("PRAGMA user_version").fetchone()[0] >= AUDIT_SCHEMA_VERSION:
+                    return
+                # Serialize upgrades and recheck after acquiring the write lock.
+                connection.execute("BEGIN IMMEDIATE")
+                if connection.execute("PRAGMA user_version").fetchone()[0] >= AUDIT_SCHEMA_VERSION:
+                    return
+                for statement in SCHEMA:
+                    connection.execute(statement)
                 columns = {
                     row["name"]
                     for row in connection.execute("PRAGMA table_info(routing_decisions)").fetchall()
@@ -201,18 +212,16 @@ class AuditStore:
                     "CREATE INDEX IF NOT EXISTS idx_routing_turn "
                     "ON routing_decisions(session_id, turn_id)"
                 )
-                connection.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_routing_created_at "
-                    "ON routing_decisions(created_at, id ASC)"
-                )
                 # Runtime releases before v23 sent the frozen session-start model to Stop hooks.
                 # Preserve that observed value for diagnostics, but attribute usage to the routed
-                # model that actually produced the step. This repair is idempotent.
+                # model that actually produced the step. Authenticated application receipts
+                # already identify the actual model and provider.
                 connection.execute(
                     "UPDATE routing_decisions SET reported_answer_model = answer_model, "
                     "answer_model_mismatch = 1, answer_model = model "
                     "WHERE usage_recorded_at IS NOT NULL AND answer_model IS NOT NULL "
-                    "AND answer_model != model AND reported_answer_model IS NULL"
+                    "AND answer_model != model AND reported_answer_model IS NULL "
+                    "AND (actual_model IS NULL OR actual_model_provider IS NULL)"
                 )
                 connection.execute(
                     "UPDATE routing_decisions SET turn_completed_at = usage_recorded_at, "
@@ -267,6 +276,31 @@ class AuditStore:
                     "AND (newer.agent_id = old.agent_id OR "
                     "(newer.agent_id IS NULL AND old.agent_id IS NULL)))"
                 )
+                # Older hooks can still insert after the upgrade. Supersede within the insert
+                # transaction even if those hooks read their predecessor before another writer.
+                connection.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_routing_pending_route
+                    ON routing_decisions (session_id, route_scope, agent_id, id)
+                    WHERE turn_outcome = 'pending' AND turn_completed_at IS NULL
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS supersede_pending_routing_decisions
+                    AFTER INSERT ON routing_decisions
+                    BEGIN
+                        UPDATE routing_decisions
+                        SET turn_outcome = 'superseded',
+                            completion_source = COALESCE(completion_source, 'next_prompt'),
+                            usage_status = 'missing'
+                        WHERE session_id = NEW.session_id AND route_scope = NEW.route_scope
+                            AND agent_id IS NEW.agent_id AND id < NEW.id
+                            AND turn_outcome = 'pending' AND turn_completed_at IS NULL;
+                    END
+                    """
+                )
+                connection.execute(f"PRAGMA user_version = {AUDIT_SCHEMA_VERSION}")
         except sqlite3.OperationalError as error:
             # A sandboxed or read-only caller can still query an existing store.
             if "readonly" not in str(error).lower():
@@ -290,31 +324,25 @@ class AuditStore:
         application_state: str = "pending",
     ) -> int:
         with self.connection() as connection:
-            route_predicate = "agent_id IS NULL" if decision.agent_id is None else "agent_id = ?"
-            route_params: tuple[object, ...] = (decision.session_id, decision.route_scope)
-            if decision.agent_id is not None:
-                route_params += (decision.agent_id,)
-            previous = connection.execute(
-                "SELECT * FROM routing_decisions WHERE session_id = ? AND route_scope = ? "
-                f"AND {route_predicate} ORDER BY id DESC LIMIT 1",
-                route_params,
-            ).fetchone()
-            if (
-                decision.manual_override
-                and previous is not None
-                and not previous["manual_override"]
-            ):
-                connection.execute(
-                    "UPDATE routing_decisions SET next_manual_override_tier = ?, "
-                    "next_manual_override_at = ? WHERE id = ?",
-                    (str(decision.tier), datetime.now(timezone.utc).isoformat(), previous["id"]),
-                )
-            if previous is not None and previous["turn_outcome"] == "pending":
-                connection.execute(
-                    "UPDATE routing_decisions SET turn_outcome = 'superseded', "
-                    "completion_source = 'next_prompt', usage_status = 'missing' WHERE id = ?",
-                    (previous["id"],),
-                )
+            if decision.manual_override:
+                # Reserve the write lock before reading the predecessor for override evidence.
+                connection.execute("BEGIN IMMEDIATE")
+                previous = connection.execute(
+                    "SELECT id, manual_override FROM routing_decisions "
+                    "WHERE session_id = ? AND route_scope = ? AND agent_id IS ? "
+                    "ORDER BY id DESC LIMIT 1",
+                    (decision.session_id, decision.route_scope, decision.agent_id),
+                ).fetchone()
+                if previous is not None and not previous["manual_override"]:
+                    connection.execute(
+                        "UPDATE routing_decisions SET next_manual_override_tier = ?, "
+                        "next_manual_override_at = ? WHERE id = ?",
+                        (
+                            str(decision.tier),
+                            datetime.now(timezone.utc).isoformat(),
+                            previous["id"],
+                        ),
+                    )
             cursor = connection.execute(
                 """
                 INSERT INTO routing_decisions (
@@ -751,6 +779,26 @@ class AuditStore:
         query += " ORDER BY created_at ASC, id ASC"
         with self.connection() as connection:
             return list(connection.execute(query, tuple(params)).fetchall())
+
+    def spend_rows(self, now: datetime) -> list[sqlite3.Row]:
+        """Read pricing inputs for decisions near the current UTC month."""
+        month = now.astimezone(timezone.utc).date().replace(day=1)
+        next_month = month + timedelta(days=monthrange(month.year, month.month)[1])
+        # Include adjacent local dates for legacy timestamps with an offset.
+        # The spend calculation applies the exact UTC boundary.
+        bounds = (month - timedelta(days=1), next_month + timedelta(days=1))
+        with self.connection() as connection:
+            return connection.execute(
+                """
+                SELECT created_at, backend, model, answer_model, usage_recorded_at,
+                       answer_input_tokens, answer_cached_input_tokens,
+                       answer_cache_write_input_tokens, answer_output_tokens, execution_receipt
+                FROM routing_decisions
+                WHERE created_at >= ? AND created_at < ? AND usage_recorded_at IS NOT NULL
+                ORDER BY created_at ASC, id ASC
+                """,
+                tuple(day.isoformat() for day in bounds),
+            ).fetchall()
 
     def _latest_for_route(
         self, session_id: str, route_scope: str = "root", agent_id: str | None = None

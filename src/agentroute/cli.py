@@ -773,8 +773,8 @@ def capacity_status_command(
 ) -> None:
     """Show GPT and Claude subscription profiles, quota, API budgets, and fallbacks."""
     config = load_config()
-    rows = AuditStore().rows_since()
-    daily, monthly = backend_spend(rows, config)
+    now = datetime.now(timezone.utc)
+    daily, monthly = backend_spend(AuditStore().spend_rows(now), config, now=now)
     # Status reports quota even when capacity-based switching is disabled. Only
     # this diagnostic copy enables interpretation of the subscription snapshot.
     probe_config = config.model_copy(

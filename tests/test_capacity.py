@@ -1,6 +1,6 @@
 import os
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 
 import pytest
 
@@ -158,3 +158,44 @@ def test_chatgpt_limit_families_still_enforce_exhaustion(limit_id):
 
     assert state.status == "exhausted"
     assert state.used_percent == 100
+
+
+
+def test_month_spend_query_preserves_utc_boundaries_and_late_usage(tmp_path):
+    from agentroute.audit import AuditStore
+    from agentroute.capacity import backend_spend
+    from agentroute.models import RouteContext, Tier
+    from agentroute.router import Router
+
+    now = datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
+    config = default_config()
+    store = AuditStore(tmp_path / "audit.db")
+    decision = Router(config).route(
+        RouteContext(session_id="spend", latest_prompt="@normal check status")
+    )
+    cases = [
+        ("2026-10-25T00:00:00+00:00", now.isoformat()),
+        ("2026-11-30T23:30:00-01:00", now.isoformat()),
+        ("2026-12-01T00:30:00+01:00", now.isoformat()),
+        ("2026-12-01T00:00:00+00:00", None),
+        ("2026-12-31T23:30:00+00:00", now.isoformat()),
+        ("2027-01-01T00:30:00+01:00", now.isoformat()),
+        ("2027-01-04T00:00:00+00:00", now.isoformat()),
+    ]
+    for created_at, usage_recorded_at in cases:
+        row_id = store.record(decision, Tier.NORMAL)
+        with store.connection() as connection:
+            connection.execute(
+                "UPDATE routing_decisions SET created_at = ?, usage_recorded_at = ?, "
+                "answer_model = 'claude-haiku-5-5', answer_input_tokens = 1000000, "
+                "answer_cached_input_tokens = 0, answer_cache_write_input_tokens = 0, "
+                "answer_output_tokens = 0 WHERE id = ?",
+                (created_at, usage_recorded_at, row_id),
+            )
+
+    rows = store.spend_rows(now)
+    assert [row["created_at"] for row in rows] == [cases[i][0] for i in (1, 2, 4, 5)]
+    expected = backend_spend(store.rows_since(), config, now=now)
+    assert backend_spend(rows, config, now=now) == expected
+    daily, monthly = expected
+    assert 0 < daily[decision.backend] < monthly[decision.backend]

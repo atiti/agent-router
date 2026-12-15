@@ -2569,7 +2569,7 @@ def test_routing_skips_spend_history_when_capacity_is_disabled(tmp_path):
     config.capacity.enabled = False
     store = AuditStore(tmp_path / "audit.sqlite")
 
-    with patch.object(store, "rows_since", side_effect=AssertionError("unneeded audit scan")):
+    with patch.object(store, "spend_rows", side_effect=AssertionError("unneeded audit scan")):
         output = invoke(config, store, "@normal check status")
 
     assert output["continue"] is True
