@@ -32,6 +32,7 @@ from agentroute.claude_bridge import (
     CredentialError,
     ResponsesStream,
     UpstreamRateLimitError,
+    _reasoning_prefix_digests,
     anthropic_headers,
     anthropic_stream,
     anthropic_tool_name,
@@ -57,6 +58,31 @@ from agentroute.config import (
     ModelTarget,
     default_config,
 )
+
+
+@pytest.mark.parametrize("omit_assistant_ids", [False, True])
+def test_selected_reasoning_prefixes_match_legacy_digests(omit_assistant_ids):
+    history = [
+        {"type": "message", "role": "user", "id": "keep", "content": "Olá"},
+        {"type": "message", "role": "assistant", "id": "omit", "content": "Hello"},
+        {"type": "reasoning", "encrypted_content": "replayed"},
+        {"type": "function_call_output", "call_id": "tool-1", "output": "result"},
+    ]
+    body = {"instructions": "Follow the task.", "tools": [{"name": "lookup", "type": "function"}]}
+    selected = {0, 2, len(history)}
+    legacy_history = copy.deepcopy(history)
+    if omit_assistant_ids:
+        del legacy_history[1]["id"]
+    expected = {}
+    for index in selected:
+        canonical = json.dumps(
+            {**body, "input": legacy_history[:index]}, sort_keys=True, separators=(",", ":")
+        )
+        expected[index] = hashlib.sha256(canonical.encode()).hexdigest()
+
+    assert _reasoning_prefix_digests(
+        body, history, selected, omit_assistant_ids=omit_assistant_ids
+    ) == expected
 
 
 def test_messages_and_instructions_translate_for_api_key_mode():
