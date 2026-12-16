@@ -14,6 +14,8 @@ Confidence is the router’s score for a decision.
 
 ## Run the demo
 
+![Both presets debug a checkout race on Smart. For a refund check, Developer stays on Smart and Business moves to Fast.](../../assets/terminal-demo.svg)
+
 From the repository root with [uv](https://docs.astral.sh/uv/) installed, run
 
 ```sh

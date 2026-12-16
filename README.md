@@ -8,16 +8,16 @@ different provider to trace a double charge, then test the fix in the same threa
 AgentRoute chooses a model and reasoning effort for each turn. You can override either
 with a prompt tag.
 
-[**agentroute.tech**](https://agentroute.tech/) · [Playground](https://agentroute.tech/#playground) · [Install](#install) · [Presets](examples/presets/README.md) · [Tags](#prompt-tags) · [YOLO](#yolo-tier) · [Models](#execution-backends) · [Guides](#find-your-next-step)
+[**agentroute.tech**](https://agentroute.tech/) · [Playground](https://agentroute.tech/#playground) · [Install](#install) · [Demo](examples/presets/README.md#run-the-demo) · [Tags](#prompt-tags) · [YOLO](#yolo-tier) · [Models](#execution-backends) · [Guides](#find-your-next-step)
 
-[![Local demo. Both presets debug a checkout race on Smart. For a refund check, Developer stays on Smart and Business moves to Fast.](assets/terminal-demo.svg)](examples/presets/README.md)
+[![Five example tiers in order. Fast uses Terra, Normal uses DeepSeek Flash, Smart uses Grok, Max uses Claude Opus and opt-in YOLO uses Astra at ultra effort.](assets/routing-tiers.svg)](docs/routing.md#recreate-the-checkout-example)
 
-**Try the demo from a clone of this repo.** Compare the [Developer and Business presets](examples/presets/README.md)
-on the same two prompts. No provider login or config changes required.
+The bars show the **routing tier**. Automatic routing can choose Fast through Max.
+[YOLO](#yolo-tier) requires explicit opt-in. The [example configuration](docs/routing.md#recreate-the-checkout-example)
+above maps each tier to a model for that task. Two tiers can share a model.
 
-```sh
-uv run --locked examples/presets/preview.py
-```
+[**Run the terminal demo**](examples/presets/README.md#run-the-demo) to compare the
+Developer and Business presets locally. No provider login or config changes required.
 
 For real work, start with your Codex login. AgentRoute runs locally with a patched build
 of open-source Codex. The provider you select receives the prompt and relevant context,

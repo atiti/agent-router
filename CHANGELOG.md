@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-- Try the [Developer and Business presets](examples/presets/README.md) on a
-  checkout incident with a [local demo](README.md). Compare
+- See [all five tiers](README.md) on one checkout incident. Run the
+  [Developer and Business demo](examples/presets/README.md#run-the-demo). Compare
   [custom and bundled models](docs/routing.md#provider-models), interpret
   [local cost estimates](docs/usage.md#read-the-cost-comparison) and
   find [command names for v0.5.96](docs/providers.md#command-names-in-v0596).

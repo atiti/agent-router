@@ -72,16 +72,14 @@ your resource. A backend listed by `agentroute models` may be disabled.
 
 ### Recreate the checkout example
 
-To try four providers on one bug, map GPT Fast to Terra at medium effort
-and Normal to Terra at xhigh. In this example, Claude Max
-uses Opus 5.5. Grok and DeepSeek use their ordinary Smart and Normal mappings.
-This example needs the [provider connections](providers.md) and access to
-these models. Adding names to a file does not grant that access.
+Follow a checkout bug from a button rename to a race condition. Each prompt
+pins a provider and a tier, so you can see exactly which mapping applies.
+You need [four configured providers](providers.md) with access to the models
+below. Grok and DeepSeek use their bundled mappings.
 
-To use these assignments, first back up your active configuration. Merge
-the following entries into the existing `backends` in `~/.agentroute/config.yaml`.
-Keep the other tiers, provider settings and credentials as they are.
-If a GPT account has its own mappings, check that profile as well.
+Back up your active configuration. Merge these entries into the existing
+`backends` section of `~/.agentroute/config.yaml`, keeping the other tiers,
+provider settings and credentials. Check for GPT account overrides too.
 
 ```yaml
 backends:
@@ -89,26 +87,43 @@ backends:
     tiers:
       fast:   {model: gpt-6.1-terra, reasoning_effort: medium}
       normal: {model: gpt-6.1-terra, reasoning_effort: xhigh}
+      yolo:   {model: gpt-6.3-astra, reasoning_effort: ultra}
   claude:
     tiers:
       max: {model: claude-opus-5-5, reasoning_effort: high}
 ```
 
+**YOLO is optional.** By default, GPT's YOLO preset reuses the Astra model
+from GPT MAX (`gpt-6.2-astra` on a fresh install) at `ultra`. The custom
+entry above selects `gpt-6.3-astra` for YOLO alone. To allow the fifth route,
+[opt in separately](../README.md#yolo-tier) by setting `max_tier: yolo`
+under the existing top-level `policy` key. With the default cap of `max`,
+the fifth request is blocked. You can still try the first four.
+
 Run `agentroute backend sync` (`agentroute backend-sync` on v0.5.96),
-restart the routed session and check the result with `agentroute models`.
-With GPT as your default, local rules and these providers enabled, preview
-the four routes in a terminal.
+restart the routed session and check the mappings with `agentroute models`.
+Preview the routes in a terminal.
 
 ```sh
-agentroute test "Rename the Pay button to Pay now."
-agentroute test "@claude @max Review retries for duplicate charges."
-agentroute test "@grok @smart Write edge case tests for retries."
-agentroute test "@deepseek Group test failures by cause."
+agentroute test "@gpt @fast Rename the Pay button."
+agentroute test "@deepseek @normal Group failed tests."
+agentroute test "@grok @smart Trace a double charge."
+agentroute test "@claude @max Design safe retries."
+agentroute test "@gpt @yolo Find a race the fix missed."
 ```
 
-If a preview differs, look at the backend, tier and model separately.
-Adaptive routing, capacity checks and the classifier can change a decision.
-To undo the example, restore the previous entries and sync again.
+| Tier | Provider | Expected model | Configured effort |
+| --- | --- | --- | --- |
+| FAST | GPT | `gpt-6.1-terra` | `medium` |
+| NORMAL | DeepSeek | `deepseek-flash` | `medium` |
+| SMART | Grok | `grok-4.7` | `high` |
+| MAX | Claude | `claude-opus-5-5` | `high` |
+| YOLO | GPT | `gpt-6.3-astra` | `ultra` |
+
+Each preview simulates one decision. If it differs, check the selected
+account, tier mapping and provider readiness. Use `agentroute doctor` to
+check YOLO admission. To undo the example, restore the previous mappings
+and policy cap, then sync again.
 
 ## Change models in the same thread
 
