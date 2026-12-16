@@ -1,58 +1,63 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="928" height="384" viewBox="0 0 928 384"
-     role="img" aria-labelledby="title desc">
-  <title id="title">Four AgentRoute previews with a sample configuration</title>
-  <desc id="desc">The router chooses GPT Terra for a button rename. Explicit tags select
-    Claude Opus for a charge retry review and Grok for edge case tests. The last prompt
-    pins DeepSeek and lets the router choose the tier for grouping test failures.</desc>
-
-  <rect x="1" y="1" width="926" height="382" rx="14" fill="#fffbef" stroke="#26231c" stroke-width="2"/>
-  <path d="M22 96H906M22 192H906M22 288H906" stroke="#9e9989" stroke-dasharray="4 5"/>
-
-  <!-- Pencil, payment review, test flask and grouped failures. -->
-  <g stroke="#211f19" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none">
-    <g transform="translate(48 48)">
-      <circle r="26" fill="#ffdf8c"/>
-      <path d="M-13 13l2-8L6-12q2-2 4 0l2 2q2 2 0 4L-5 11Z" fill="#fffdf7"/>
-      <path d="M-11 5L3-9l6 6-14 14Z" fill="#f87940"/>
-      <path d="M-13 13l1-4 3 3Z" fill="#211f19"/>
-      <path d="M1 13H14"/>
-    </g>
-    <g transform="translate(48 144)">
-      <circle r="26" fill="#ffb99b"/>
-      <rect x="-15" y="-11" width="24" height="17" rx="3" fill="#fffdf7"/>
-      <path d="M-15-6H9v3h-24Z" fill="#211f19"/>
-      <path d="M-10 1h4"/>
-      <circle cx="7" cy="4" r="7" fill="#ffdf8c"/>
-      <path d="M12 9l5 5" stroke-width="4"/>
-      <path d="M4.5 4l1.8 1.8 3.5-4"/>
-    </g>
-    <g transform="translate(48 240)">
-      <circle r="26" fill="#ace4ce"/>
-      <path d="M-5-14v10L-13 9q-2 5 4 5H9q6 0 4-5L5-4v-10Z" fill="#fffdf7"/>
-      <path d="M-8 1q4-2 8 0t8 0l5 8q2 5-4 5H-9q-6 0-4-5Z" fill="#ff995f"/>
-      <path d="M-7-14H7M-5-9h3M-5-5h2"/>
-      <path d="M-5 8h.1M2 5h.1M6 10h.1" stroke-width="3"/>
-      <circle cx="11" cy="-9" r="2" fill="#fffdf7"/>
-    </g>
-    <g transform="translate(48 336)">
-      <circle r="26" fill="#ccd6ff"/>
-      <path d="M-10-6V9H4M-10-9H4"/>
-      <rect x="-14" y="-13" width="8" height="8" rx="2" fill="#fffdf7"/>
-      <rect x="1" y="-14" width="13" height="10" rx="2" fill="#ff995f"/>
-      <rect x="1" y="4" width="13" height="10" rx="2" fill="#ace4ce"/>
-      <path d="M6-11l4 4m0-4-4 4M6 9h4"/>
-    </g>
+<svg xmlns="http://www.w3.org/2000/svg" width="864" height="432" viewBox="0 0 640 320"
+     role="img" aria-labelledby="title description">
+  <title id="title">AgentRoute checkout demo, run locally with two presets</title>
+  <desc id="description">Both presets choose Smart to debug a checkout race.
+    On a refund status check, Developer stays on Smart and Business switches to Fast.</desc>
+  <style>
+    /* The complete output is the default for static viewers and reduced motion. */
+    @keyframes type {
+      from { transform: translateX(0) }
+      to { transform: translateX(559px) }
+    }
+    @keyframes show {
+      from { opacity: 0; transform: translateY(3px) }
+      to { opacity: 1; transform: translateY(0) }
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      .cover { visibility: visible; animation: type 1.7s steps(43) both }
+      .line { animation: show .22s ease-out backwards }
+      .first { animation-delay: 1.8s }
+      .second { animation-delay: 2.1s }
+      .columns { animation-delay: 2.5s }
+      .developer { animation-delay: 2.85s }
+      .business { animation-delay: 3.35s }
+    }
+  </style>
+  <rect x="1" y="1" width="638" height="318" rx="14" fill="#fffbef" stroke="#171611" stroke-width="2"/>
+  <path d="M2 50V15Q2 2 15 2H625Q638 2 638 15V50Z" fill="#95e5cf"/>
+  <path d="M1 50H639" stroke="#171611" stroke-width="2"/>
+  <g stroke="#171611" stroke-width="1.8">
+    <circle cx="26" cy="26" r="7" fill="#ff7145"/>
+    <circle cx="49" cy="26" r="7" fill="#ffda69"/>
+    <circle cx="72" cy="26" r="7" fill="#fffbef"/>
   </g>
-
-  <!-- First output line from each simulation. -->
-  <g font-family="Menlo, Consolas, 'Liberation Mono', monospace" font-size="17" fill="#211f19">
-    <text x="96" y="39"><tspan fill="#b13d0e" font-weight="bold">agentroute test</tspan> "Rename the Pay button to Pay now."</text>
-    <text x="96" y="69"><tspan font-weight="bold">FAST</tspan> <tspan fill="#c34a18">→</tspan> gpt-6.1-terra via gpt/openai <tspan fill="#615b4e">(90% rule confidence)</tspan></text>
-    <text x="96" y="135"><tspan fill="#b13d0e" font-weight="bold">agentroute test</tspan> "<tspan fill="#175f65" font-weight="bold">@claude @max</tspan> Review retries for duplicate charges."</text>
-    <text x="96" y="165"><tspan font-weight="bold">MAX</tspan> <tspan fill="#c34a18">→</tspan> claude-opus-5-5 via claude/agentroute-claude <tspan fill="#615b4e">(100% rule confidence)</tspan></text>
-    <text x="96" y="231"><tspan fill="#b13d0e" font-weight="bold">agentroute test</tspan> "<tspan fill="#175f65" font-weight="bold">@grok @smart</tspan> Write edge case tests for retries."</text>
-    <text x="96" y="261"><tspan font-weight="bold">SMART</tspan> <tspan fill="#c34a18">→</tspan> grok-4.7 via grok/agentroute-grok <tspan fill="#615b4e">(100% rule confidence)</tspan></text>
-    <text x="96" y="327"><tspan fill="#b13d0e" font-weight="bold">agentroute test</tspan> "<tspan fill="#175f65" font-weight="bold">@deepseek</tspan> Group test failures by cause."</text>
-    <text x="96" y="357"><tspan font-weight="bold">NORMAL</tspan> <tspan fill="#c34a18">→</tspan> deepseek-flash via deepseek/agentroute-deepseek <tspan fill="#615b4e">(55% rule confidence)</tspan></text>
+  <text x="320" y="33" text-anchor="middle" font-family="Arial, Helvetica, sans-serif"
+        font-weight="bold" font-size="21" fill="#171611">AgentRoute · Local preview</text>
+  <defs>
+    <clipPath id="command"><rect x="50" y="63" width="559" height="33"/></clipPath>
+  </defs>
+  <g font-family="Menlo, Consolas, 'Liberation Mono', monospace" font-size="21.5" fill="#171611">
+    <text x="23" y="87" fill="#a6370d" font-weight="bold">$</text>
+    <text x="50" y="87" textLength="559" lengthAdjust="spacingAndGlyphs">uv run --locked examples/presets/preview.py</text>
+    <g clip-path="url(#command)">
+      <g class="cover" visibility="hidden">
+        <rect x="50" y="63" width="560" height="33" fill="#fffbef"/>
+        <rect x="50" y="68" width="11" height="22" fill="#a6370d"/>
+      </g>
+    </g>
+    <text class="line first" x="23" y="129">1. Debug the checkout race condition.</text>
+    <text class="line second" x="23" y="161">2. Check the refund status. Draft a reply.</text>
+    <g class="line columns" fill="#525041">
+      <path d="M23 185H617" stroke="#928f7e" stroke-dasharray="4 5"/>
+      <text x="23" y="219" xml:space="preserve">Preset        Debug         Status update</text>
+    </g>
+    <g class="line developer">
+      <rect x="375" y="231" width="88" height="32" rx="6" fill="#ffdf91"/>
+      <text x="23" y="255" xml:space="preserve">Developer     SMART         <tspan font-weight="bold">SMART</tspan></text>
+    </g>
+    <g class="line business">
+      <rect x="375" y="269" width="88" height="32" rx="6" fill="#95e5cf"/>
+      <text x="23" y="293" xml:space="preserve">Business      SMART         <tspan font-weight="bold">FAST</tspan></text>
+    </g>
   </g>
 </svg>

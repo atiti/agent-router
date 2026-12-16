@@ -72,8 +72,8 @@ your resource. A backend listed by `agentroute models` may be disabled.
 
 ### Recreate the checkout example
 
-The [README illustration](../README.md) shows one possible setup. In it,
-Fast uses Terra at medium effort and Normal uses Terra at xhigh. Claude Max
+To try four providers on one bug, map GPT Fast to Terra at medium effort
+and Normal to Terra at xhigh. In this example, Claude Max
 uses Opus 5.5. Grok and DeepSeek use their ordinary Smart and Normal mappings.
 This example needs the [provider connections](providers.md) and access to
 these models. Adding names to a file does not grant that access.
@@ -96,8 +96,8 @@ backends:
 
 Run `agentroute backend sync` (`agentroute backend-sync` on v0.5.96),
 restart the routed session and check the result with `agentroute models`.
-With GPT as your default, local rules and these providers enabled, try the
-same preview commands as the illustration.
+With GPT as your default, local rules and these providers enabled, preview
+the four routes in a terminal.
 
 ```sh
 agentroute test "Rename the Pay button to Pay now."
@@ -262,7 +262,9 @@ cache. The switch penalty scales by `1 + input_tokens / switch_context_scale_tok
 (default scale 50,000, zero keeps it flat). Separately, once the previous input
 reaches 40,000 tokens, an automatic downgrade normally needs two consecutive
 lower proposals. Look for `TASK_STICKINESS`. Adjust `hold_context_tokens` and
-`downgrade_confirmations` under `routing.switching`.
+`downgrade_confirmations` under `routing.switching`. [Compare the Developer and
+Business presets](../examples/presets/README.md) to see how quickly the same
+thread can move from debugging to a routine status check.
 
 ## Add an optional classifier
 

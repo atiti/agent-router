@@ -1,0 +1,6 @@
+# Merge these keys into routing.switching in a complete configuration.
+# Let a clear task change move down a tier, even in a long thread.
+routing:
+  switching:
+    downgrade_confidence: 0.90
+    downgrade_confirmations: 1

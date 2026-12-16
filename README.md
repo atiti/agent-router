@@ -8,14 +8,20 @@ different provider to trace a double charge, then test the fix in the same threa
 AgentRoute chooses a model and reasoning effort for each turn. You can override either
 with a prompt tag.
 
-[**agentroute.tech**](https://agentroute.tech/) · [Playground](https://agentroute.tech/#playground) · [Install](#install) · [Tags](#prompt-tags) · [YOLO](#yolo-tier) · [Models](#execution-backends) · [Guides](#find-your-next-step)
+[**agentroute.tech**](https://agentroute.tech/) · [Playground](https://agentroute.tech/#playground) · [Install](#install) · [Presets](examples/presets/README.md) · [Tags](#prompt-tags) · [YOLO](#yolo-tier) · [Models](#execution-backends) · [Guides](#find-your-next-step)
 
-[![Example routes for a checkout fix using GPT-6.1 Terra, Claude Opus 5.5, Grok 4.7 and DeepSeek Flash](assets/terminal-demo.svg)](https://agentroute.tech/#playground)
+[![Local demo. Both presets debug a checkout race on Smart. For a refund check, Developer stays on Smart and Business moves to Fast.](assets/terminal-demo.svg)](examples/presets/README.md)
 
-The [four simulations above](docs/routing.md#recreate-the-checkout-example) use a custom
-configuration. You can start with just your Codex login. AgentRoute runs locally with a
-patched build of open-source Codex. The provider you select receives the prompt and relevant
-context, which can include earlier code and tool output.
+**Try the demo from a clone of this repo.** Compare the [Developer and Business presets](examples/presets/README.md)
+on the same two prompts. No provider login or config changes required.
+
+```sh
+uv run --locked examples/presets/preview.py
+```
+
+For real work, start with your Codex login. AgentRoute runs locally with a patched build
+of open-source Codex. The provider you select receives the prompt and relevant context,
+which can include earlier code and tool output.
 
 - **Working on one bug?** [Try two routes](#try-it) and [check which one Codex applied](#check-your-usage).
 - **Hitting usage limits?** [Inspect limits and configure fallbacks](#manage-provider-limits).
@@ -180,6 +186,7 @@ before trying these examples.
 | [Grok](docs/grok-bridge.md) | Grok 4.7, 4.7 Build Fast, 4.6 | `@grok @smart Find a missing test.` |
 | [DeepSeek](docs/providers.md#deepseek) | DeepSeek Flash, V4 Pro | `@deepseek @fast Group the failures.` |
 
+[Try a checkout example with Terra, Opus, Grok and DeepSeek](docs/routing.md#recreate-the-checkout-example).
 You can also connect a [local Responses endpoint](docs/providers.md#local-models-and-private-gateways).
 The [Gemini bridge](docs/gemini-bridge.md) is experimental.
 
