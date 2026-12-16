@@ -357,6 +357,11 @@ errors fall back to local rules.
 - `agentroute classifier refresh` refreshes a stale catalog.
   `agentroute classifier disable` turns off the primary classifier. Check
   `agentroute classifier status` for any separately enabled shadow service.
+- `agentroute classifier shadow report` compares recent JEV shadow results with
+  the live classifier. `agentroute classifier shadow disable` stops those extra
+  requests and retains the audit observations. This is separate from
+  [provider selection in shadow mode](#try-adaptive-provider-selection).
+  See [v0.5.96 equivalents](providers.md#command-names-in-v0596).
 
 ## Tune routing from real decisions
 

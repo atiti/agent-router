@@ -68,8 +68,23 @@ stops if the destination cannot honor it.
 ## Selection and account behavior
 
 To opt in, set `max_tier: yolo` under `policy` in `~/.agentroute/config.yaml`.
-Run `agentroute doctor` to check the available targets. Try only examples
-for backends you have configured. For ordinary tiers, see [routing](routing.md).
+Check admission before using a real prompt. In a terminal, run the following
+with a configured GPT backend.
+
+```sh
+agentroute doctor
+agentroute test "@gpt @yolo Review the retry plan for a double charge."
+```
+
+Read the details of the `yolo` check. `not admitted` can be a passing check
+because the default policy intentionally blocks YOLO. A preview can still name
+an Astra target when its reason list includes `YOLO_BLOCKED`. The block takes
+precedence. If the check says `admitted`, look for a ready model and effort.
+A simulation cannot verify live account access.
+
+The examples below are **real prompts in routed Codex**. Only use backends you
+have configured. Check `agentroute why` after a turn. Use `@auto continue` to
+return to automatic routing. For ordinary tiers, see [routing](routing.md).
 
 ```text
 @yolo solve this difficult problem

@@ -213,6 +213,7 @@ Run `agentroute --help` to see which spelling your installation advertises.
 | `classifier verify`, `classifier refresh`, `classifier disable` | `classifier-verify`, `classifier-refresh`, `classifier-disable` |
 | `classifier use subscription` | `classifier-subscription-enable` |
 | `classifier use jev`, `classifier use llm` | `classifier-jev-enable`, `classifier-llm-enable` |
+| `classifier shadow report`, `classifier shadow disable` | `classifier-jev-shadow-report`, `classifier-jev-shadow-disable` |
 | `claude …` | `bridge …` |
 | `account list --provider claude` | `bridge profile status` |
 | `account use NAME --provider claude` | `bridge profile use NAME` (same pattern for `add`, `login` and `remove`) |
