@@ -110,16 +110,47 @@ if another backend is selected. Grok subscription checks can refresh the
 billing snapshot after 60 seconds. See [Claude usage limits](claude-bridge.md#subscription-usage-limits)
 and [Grok monitoring](grok-bridge.md#subscription-capacity-monitoring).
 
-Suppose you normally use ChatGPT and want Azure available when the subscription
-runs low. First [configure and test Azure](providers.md#azure-openai). Only choose a destination allowed to
-receive the prompt, conversation and tool history. The following example changes
-your settings and can send future turns to a paid API.
+**Check the full chain before enabling automatic fallback.** The bundled
+settings link GPT → Azure → DeepSeek → GPT. Each backend is tried at most
+once per turn. If Azure is unavailable or over budget, an enabled, ready
+DeepSeek backend can receive the prompt, conversation and tool history.
+Only allow destinations you trust with that data. API charges may apply.
+
+```sh
+agentroute provider-selection
+agentroute capacity status --no-probe
+```
+
+### Use Azure as the only fallback for GPT
+
+This example covers ordinary, unpinned GPT turns with `static` provider
+selection and capacity management initially off. [Adaptive selection](routing.md#try-adaptive-provider-selection)
+and [YOLO](yolo-tier.md#selection-and-account-behavior) can use other candidates.
+
+[Configure and test Azure](providers.md#azure-openai). Back up your active
+configuration before changing budgets or routes. The command with just
+`azure` clears Azure’s next destination. The next command sets GPT’s first
+fallback to Azure.
 
 ```sh
 agentroute capacity budget azure --daily 20 --monthly 300
+agentroute capacity fallback azure
 agentroute capacity fallback gpt azure
+agentroute capacity status --no-probe
+```
+
+In the **Fallback** column, check that GPT lists only `azure` and Azure
+shows `—`. If another provider appears, stop and check the backend settings
+and `capacity.default_fallback_backend`. A global fallback can still apply
+after you clear a backend’s own destination.
+
+Once the chain is correct, enable capacity management. This affects all
+backends and resets the thresholds to the defaults below unless you supply
+your own values.
+
+```sh
 agentroute capacity enable
-agentroute capacity status
+agentroute capacity status --no-probe
 ```
 
 - **Subscription thresholds.** The defaults warn at 85% used and treat a
@@ -132,10 +163,11 @@ agentroute capacity status
   machines can leave spending out of the calculation. For priced models with
   incomplete request detail, the guard can use a conservative upper bound.
   Keep provider-side spending controls in place.
-- **Fallback order.** To extend the example, use `agentroute capacity budget deepseek --daily 10`
-  and `agentroute capacity fallback azure deepseek` after configuring DeepSeek.
-  Adding `agentroute capacity fallback deepseek gpt` closes the loop. Each
-  backend is considered at most once per turn.
+
+To undo this example, restore the configuration you backed up and check
+`agentroute capacity status --no-probe` again. Running `agentroute capacity disable`
+alone turns off enforcement across all backends but keeps the new routes,
+budgets and thresholds.
 
 ### If a turn is blocked
 
@@ -159,16 +191,6 @@ automatic retry avoid the failed backend. The local file
 status and optional error code. Naming a provider explicitly requests it again,
 subject to capacity checks. Grok can enter cooldown after HTTP 402, HTTP 429 or
 a quota or credit error.
-
-To remove the GPT → Azure rule and the example Azure budgets, run the first two
-commands below. The third disables capacity enforcement across all backends
-while keeping other saved rules.
-
-```sh
-agentroute capacity fallback gpt
-agentroute capacity budget azure --clear-daily --clear-monthly
-agentroute capacity disable
-```
 
 ## Use more than one ChatGPT account
 

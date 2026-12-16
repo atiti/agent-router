@@ -116,16 +116,25 @@ unnecessary tools. API function support does not imply support for Codex tool se
 
 ## Subscription capacity monitoring
 
+Start with `agentroute capacity status --no-probe`. With capacity management
+off, you can configure GPT as Grok’s first fallback and set an optional local
+cost ceiling independent of the subscription allowance.
+
+```sh
+agentroute capacity fallback grok gpt
+agentroute capacity budget grok --daily 10
+agentroute capacity status --no-probe
+```
+
+Check the [full fallback chain](usage.md#set-a-quota-policy-and-a-fallback).
+Conversation history can reach providers beyond GPT, and API charges may apply.
+Once you approve all destinations, enable capacity management for all backends.
+The command below uses the default thresholds.
+
 ```sh
 agentroute capacity enable
 agentroute capacity status
 agentroute capacity status --json
-agentroute capacity status --no-probe
-
-# Permit automatic routes to leave Grok at the configured capacity threshold:
-agentroute capacity fallback grok gpt
-# Optional local cost-estimate ceiling, independent of the subscription allowance:
-agentroute capacity budget grok --daily 10
 ```
 
 The subscription mode appears in the standard backend capacity table and JSON with used/remaining

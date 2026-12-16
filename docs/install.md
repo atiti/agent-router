@@ -54,8 +54,11 @@ the generated PATH line assumes the default, so adjust it for a custom root.
 Save your work. Run `agentroute update`, restart routed sessions and run
 `agentroute doctor`. The updater follows published releases. A newer version in
 [the source changelog](../CHANGELOG.md) may still be awaiting distribution.
+
 For a source installation, review your chosen revision and rerun its source
-installer to stay on that revision.
+installer. **By default, the installer runs `agentroute setup` and turns model
+switching back on**, even if you previously chose observation mode. If you only
+want to record decisions, run `agentroute observe` again before resuming work.
 
 If you use the official macOS app, fully quit and reopen it with
 `agentroute desktop open`. A rebuilt copy has its own embedded runtime.

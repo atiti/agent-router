@@ -263,12 +263,9 @@ healthy account read can recover a stale session lock. Check `agentroute capacit
 for the destination account's current capacity.
 
 Use the Azure example only after [setting up Azure](providers.md#azure-openai).
-`@auto continue` clears the manual route and follows your current settings. To allow
-automatic GPT routes to fall back to Azure when capacity checks are enabled, run
-
-```sh
-agentroute capacity fallback gpt azure
-```
+`@auto continue` clears the manual route and follows your current settings.
+For automatic GPT routes, [check the full fallback chain](usage.md#use-azure-as-the-only-fallback-for-gpt)
+before enabling capacity management. The bundled chain can continue past Azure to DeepSeek.
 
 An explicit provider remains selected until another provider tag or `@auto` clears it. A tier
 such as `@max` chooses the model within that provider; it does not select a different provider.

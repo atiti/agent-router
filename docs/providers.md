@@ -35,10 +35,14 @@ agentroute backend list
 agentroute test "@gpt @smart explain why this retry can charge a card twice"
 ```
 
-Look for the expected model and backend after `via`. The list checks local configuration
-and credential presence. The simulation tests routing without running the answer model.
-Neither proves that a provider will accept a request. Use a harmless example for the first
-live turn.
+Read the first line as `TIER → MODEL via BACKEND/PROVIDER`. The model comes
+before `via`. For example, `via gpt/openai` identifies the GPT backend and
+its Codex provider.
+
+The list checks local configuration and credential presence. The simulation
+doesn’t run the answer model, but it can call an enabled classifier. Neither
+check proves the provider will accept a request. Use a harmless example for
+the first live turn.
 
 After setting up a provider, open a fresh routed `codex` session. For example, with DeepSeek
 enabled, enter these prompts one at a time **inside Codex**. These are live requests.

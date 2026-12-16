@@ -124,9 +124,13 @@ failure that survived ordinary review. **YOLO changes the model and reasoning
 settings only.** Sandbox restrictions, tool approvals, budgets and account limits
 still apply. Automatic routing never starts YOLO on its own.
 
-On a fresh GPT setup, `@max` and `@yolo` both select GPT-6.2 Astra. MAX uses
-`xhigh` effort and YOLO uses `ultra`. Grok’s two presets are identical. Claude
-defaults to Fable 5.2 for YOLO. DeepSeek has no bundled YOLO route.
+**New installs block `@yolo`.** The default policy caps requests at `max`.
+After you opt in, GPT’s bundled mapping uses GPT-6.2 Astra for both tiers,
+with `xhigh` effort for MAX and `ultra` for YOLO. The [checkout example](docs/routing.md#recreate-the-checkout-example)
+uses a custom GPT-6.3 Astra mapping for YOLO.
+
+Grok’s two presets are identical. Claude defaults to Fable 5.2 for YOLO.
+DeepSeek has no bundled YOLO route.
 [Check provider mappings and limits](docs/yolo-tier.md#model-and-effort-choices).
 
 **To opt in**, change `max_tier` in the existing `policy` section of
@@ -208,8 +212,9 @@ tokens against a fixed model. Use your provider’s invoice for actual charges.
 Run `agentroute capacity status --no-probe` to inspect saved limits without a live
 quota request. Capacity management is off by default. If you want GPT work to move
 to Azure when a subscription runs low, first [connect your Azure deployment](docs/providers.md#azure-openai)
-and [set a budget and fallback](docs/usage.md#set-a-quota-policy-and-a-fallback).
-The fallback can send conversation history to another provider and incur API charges.
+and [check the entire fallback chain](docs/usage.md#set-a-quota-policy-and-a-fallback).
+The bundled chain continues from Azure to DeepSeek if it is enabled and ready.
+A fallback can send conversation history to another provider and incur API charges.
 
 ## Manage running sessions
 
