@@ -1,34 +1,58 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="675" viewBox="0 0 1200 675" role="img" aria-labelledby="title desc">
-  <title id="title">AgentRoute routing Codex tasks to different models and providers</title>
-  <desc id="desc">A terminal showing a fast rename routed to GPT, an architecture review routed to Azure, and a subagent research task routed to DeepSeek.</desc>
-  <defs>
-    <linearGradient id="shell" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#111827"/>
-      <stop offset="1" stop-color="#071018"/>
-    </linearGradient>
-    <filter id="shadow" x="-10%" y="-10%" width="120%" height="130%">
-      <feDropShadow dx="0" dy="18" stdDeviation="22" flood-color="#020617" flood-opacity="0.45"/>
-    </filter>
-  </defs>
-  <rect width="1200" height="675" fill="#f6f8fa"/>
-  <rect x="45" y="42" width="1110" height="590" rx="18" fill="url(#shell)" filter="url(#shadow)"/>
-  <path d="M45 76V60a18 18 0 0 1 18-18h1074a18 18 0 0 1 18 18v16z" fill="#1f2937"/>
-  <circle cx="76" cy="68" r="7" fill="#ff5f57"/>
-  <circle cx="99" cy="68" r="7" fill="#febc2e"/>
-  <circle cx="122" cy="68" r="7" fill="#28c840"/>
-  <text x="600" y="73" text-anchor="middle" fill="#9ca3af" font-family="Menlo, Monaco, monospace" font-size="15">AgentRoute · Codex</text>
-  <g font-family="Menlo, Monaco, monospace" font-size="18">
-    <text x="76" y="136" fill="#60a5fa">~</text><text x="94" y="136" fill="#94a3b8">›</text><text x="118" y="136" fill="#f8fafc">@fast rename the customer_id field</text>
-    <text x="76" y="174" fill="#34d399">◆ MODEL ROUTE</text><text x="238" y="174" fill="#cbd5e1">· FAST → dev-gpt-5.6-luna · low · backend</text><text x="743" y="174" fill="#93c5fd">gpt</text>
-    <text x="76" y="203" fill="#64748b">  deterministic rule · same thread · tools preserved</text>
-    <text x="76" y="263" fill="#60a5fa">~</text><text x="94" y="263" fill="#94a3b8">›</text><text x="118" y="263" fill="#f8fafc">@azure @smart review the auth migration</text>
-    <text x="76" y="301" fill="#fbbf24">◆ MODEL ROUTE</text><text x="238" y="301" fill="#cbd5e1">· SMART → dev-gpt-5.6-sol · high · backend</text><text x="773" y="301" fill="#c4b5fd">azure</text>
-    <text x="76" y="330" fill="#64748b">  manual backend override · encrypted state boundary enforced</text>
-    <text x="76" y="390" fill="#60a5fa">~</text><text x="94" y="390" fill="#94a3b8">›</text><text x="118" y="390" fill="#f8fafc">delegate competitor research to a subagent</text>
-    <text x="76" y="428" fill="#22d3ee">◆ MODEL ROUTE</text><text x="238" y="428" fill="#cbd5e1">· NORMAL → deepseek-flash · medium · backend</text><text x="802" y="428" fill="#67e8f9">deepseek</text>
-    <text x="76" y="457" fill="#64748b">  scope subagent · isolated affinity · usage recorded</text>
-    <text x="76" y="524" fill="#60a5fa">~</text><text x="94" y="524" fill="#94a3b8">›</text><text x="118" y="524" fill="#f8fafc">agentroute why</text>
-    <text x="76" y="562" fill="#a7f3d0">Selected NORMAL because the task is bounded research.</text>
-    <text x="76" y="591" fill="#94a3b8">Decision, provider, latency, tokens, and cost saved locally.</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="928" height="384" viewBox="0 0 928 384"
+     role="img" aria-labelledby="title desc">
+  <title id="title">Four AgentRoute previews with a sample configuration</title>
+  <desc id="desc">The router chooses GPT Terra for a button rename. Explicit tags select
+    Claude Opus for a charge retry review and Grok for edge case tests. The last prompt
+    pins DeepSeek and lets the router choose the tier for grouping test failures.</desc>
+
+  <rect x="1" y="1" width="926" height="382" rx="14" fill="#fffbef" stroke="#26231c" stroke-width="2"/>
+  <path d="M22 96H906M22 192H906M22 288H906" stroke="#9e9989" stroke-dasharray="4 5"/>
+
+  <!-- Pencil, payment review, test flask and grouped failures. -->
+  <g stroke="#211f19" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <g transform="translate(48 48)">
+      <circle r="26" fill="#ffdf8c"/>
+      <path d="M-13 13l2-8L6-12q2-2 4 0l2 2q2 2 0 4L-5 11Z" fill="#fffdf7"/>
+      <path d="M-11 5L3-9l6 6-14 14Z" fill="#f87940"/>
+      <path d="M-13 13l1-4 3 3Z" fill="#211f19"/>
+      <path d="M1 13H14"/>
+    </g>
+    <g transform="translate(48 144)">
+      <circle r="26" fill="#ffb99b"/>
+      <rect x="-15" y="-11" width="24" height="17" rx="3" fill="#fffdf7"/>
+      <path d="M-15-6H9v3h-24Z" fill="#211f19"/>
+      <path d="M-10 1h4"/>
+      <circle cx="7" cy="4" r="7" fill="#ffdf8c"/>
+      <path d="M12 9l5 5" stroke-width="4"/>
+      <path d="M4.5 4l1.8 1.8 3.5-4"/>
+    </g>
+    <g transform="translate(48 240)">
+      <circle r="26" fill="#ace4ce"/>
+      <path d="M-5-14v10L-13 9q-2 5 4 5H9q6 0 4-5L5-4v-10Z" fill="#fffdf7"/>
+      <path d="M-8 1q4-2 8 0t8 0l5 8q2 5-4 5H-9q-6 0-4-5Z" fill="#ff995f"/>
+      <path d="M-7-14H7M-5-9h3M-5-5h2"/>
+      <path d="M-5 8h.1M2 5h.1M6 10h.1" stroke-width="3"/>
+      <circle cx="11" cy="-9" r="2" fill="#fffdf7"/>
+    </g>
+    <g transform="translate(48 336)">
+      <circle r="26" fill="#ccd6ff"/>
+      <path d="M-10-6V9H4M-10-9H4"/>
+      <rect x="-14" y="-13" width="8" height="8" rx="2" fill="#fffdf7"/>
+      <rect x="1" y="-14" width="13" height="10" rx="2" fill="#ff995f"/>
+      <rect x="1" y="4" width="13" height="10" rx="2" fill="#ace4ce"/>
+      <path d="M6-11l4 4m0-4-4 4M6 9h4"/>
+    </g>
+  </g>
+
+  <!-- First output line from each simulation. -->
+  <g font-family="Menlo, Consolas, 'Liberation Mono', monospace" font-size="17" fill="#211f19">
+    <text x="96" y="39"><tspan fill="#b13d0e" font-weight="bold">agentroute test</tspan> "Rename the Pay button to Pay now."</text>
+    <text x="96" y="69"><tspan font-weight="bold">FAST</tspan> <tspan fill="#c34a18">→</tspan> gpt-6.1-terra via gpt/openai <tspan fill="#615b4e">(90% rule confidence)</tspan></text>
+    <text x="96" y="135"><tspan fill="#b13d0e" font-weight="bold">agentroute test</tspan> "<tspan fill="#175f65" font-weight="bold">@claude @max</tspan> Review retries for duplicate charges."</text>
+    <text x="96" y="165"><tspan font-weight="bold">MAX</tspan> <tspan fill="#c34a18">→</tspan> claude-opus-5-5 via claude/agentroute-claude <tspan fill="#615b4e">(100% rule confidence)</tspan></text>
+    <text x="96" y="231"><tspan fill="#b13d0e" font-weight="bold">agentroute test</tspan> "<tspan fill="#175f65" font-weight="bold">@grok @smart</tspan> Write edge case tests for retries."</text>
+    <text x="96" y="261"><tspan font-weight="bold">SMART</tspan> <tspan fill="#c34a18">→</tspan> grok-4.7 via grok/agentroute-grok <tspan fill="#615b4e">(100% rule confidence)</tspan></text>
+    <text x="96" y="327"><tspan fill="#b13d0e" font-weight="bold">agentroute test</tspan> "<tspan fill="#175f65" font-weight="bold">@deepseek</tspan> Group test failures by cause."</text>
+    <text x="96" y="357"><tspan font-weight="bold">NORMAL</tspan> <tspan fill="#c34a18">→</tspan> deepseek-flash via deepseek/agentroute-deepseek <tspan fill="#615b4e">(55% rule confidence)</tspan></text>
   </g>
 </svg>

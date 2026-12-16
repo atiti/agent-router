@@ -1,5 +1,8 @@
 # Final Codex 0.167 runtime source
 
+> Historical build record for Codex 0.167. For the current runtime, see
+> [the source installer](../scripts/install.sh) and [the fork history](codex-fork.md).
+
 The source installer pins `b5c5c2741fce4f94665afaad1b7f54dbdc4e5265`, the normal merge of atiti/codex PR42 into `agentroute-release-0.167.0`. Its Git tree is `a7759982cbce89954ad3d112eba66a9cf69c335e`. Codex `main` remains an upstream mirror. The runtime build ID is `b5c5c2741fce4f94665afaad1b7f54dbdc4e5265-provider-routing-v68`.
 
 PR42 consolidates the provider-routing, routed compaction, visible review responses and supervisor continuation changes. The individual PR32-41 merge sequence is superseded. Its final Fork CI built CLI, app-server and Code Mode companion and ran focused tests on macOS ARM and Linux x86. This does not claim full upstream test-suite coverage.

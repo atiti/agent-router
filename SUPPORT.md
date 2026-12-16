@@ -1,16 +1,22 @@
 # Support
 
-AgentRoute is alpha software that patches a pinned open-source Codex release. Before asking for
-help, update to the latest AgentRoute release and run:
+AgentRoute is alpha software that patches a pinned open-source Codex release.
+Start with [the setup checks](docs/install.md#check-the-installation).
+Record your router and Codex versions before changing the installation.
 
 ```sh
-agentroute doctor
-agentroute desktop status
+agentroute version
 codex --version
+agentroute doctor
 ```
 
-Search existing issues before opening a new one. For a reproducible bug, use the bug-report form
-and include sanitized diagnostics, platform, installation method, and exact reproduction steps.
+For a [Desktop problem](docs/desktop.md), add `agentroute desktop status` and say
+whether you opened the official app or a rebuilt copy. For CLI command differences,
+check the [v0.5.96 reference](docs/providers.md#command-names-in-v0596).
+
+[Search existing issues](https://github.com/atiti/agent-router/issues) first.
+For a reproducible bug, use the [bug report form](https://github.com/atiti/agent-router/issues/new?template=bug_report.yml).
+Include sanitized diagnostics, platform, installation method and exact reproduction steps.
 
 Do not post API keys, account identifiers, private prompts, transcripts, customer data, or complete
 configuration files. Report security vulnerabilities privately through GitHub Security Advisories.

@@ -1,30 +1,57 @@
 # Running Claude models through the bridge
 
-Claude models are not served over the OpenAI Responses API, so AgentRoute ships a small local
-bridge. It accepts Responses requests from Codex, calls the Anthropic Messages API, and streams
-the answer back in the shape Codex expects. Codex keeps its sandbox, approvals, and tool
-authority; the bridge only translates.
+The local bridge translates Codex Responses requests into Anthropic Messages and streams the
+answer back to Codex. Anthropic receives your prompt and context. Codex retains the sandbox,
+approvals and tool authority.
 
-This guide is the whole setup path. Everything below is local to your machine.
+On **v0.5.96**, use `agentroute bridge` wherever this guide says `agentroute claude`.
+See [command names by version](providers.md#command-names-in-v0596) for backend and account commands.
 
-## Quick start
+## Choosing a credential
+
+Choose a credential **before** installing. A plain `install` selects the Claude Code
+subscription even if you have an API key in your shell.
+
+### Anthropic Console API key
+
+For per-token billing, make `ANTHROPIC_API_KEY` available privately to the **background
+service** through your service manager. An export in an interactive shell alone may leave
+launchd or the systemd user service without the key. The generated bridge backend has no
+`api_key_env` setting and cannot use `backend import-credential claude` for this.
 
 ```sh
-agentroute claude install     # register the backend, install the service, wait until healthy
-agentroute claude check       # one live round trip through the credential
-codex
+agentroute claude install --credential api-key
+agentroute claude status
 ```
 
-Then prefix a prompt with `@claude`:
+Pass `--credential api-key` again when reinstalling, updating mappings or changing ports.
+If you only want to test API access from your shell, make the key available to that shell
+and run `agentroute claude check --credential api-key`. This sends a billable test prompt
+directly to Anthropic. It does not check the background service.
 
-```
-@claude explain how the retry logic in this file works
+### Claude Code subscription
+
+AgentRoute warns that Anthropic does not cover third-party subscription clients. Use
+the Console API path for supported API access. The subscription mode uses Claude Code's
+rotating macOS Keychain credential, writes refreshed tokens back and uses your plan limits.
+If you choose this mode, sign in with Claude Code first, then run
+
+```sh
+agentroute claude install --credential claude-code
+agentroute claude status
 ```
 
-`agentroute claude install` does four things: registers a `claude` backend with the standard
-tiers, writes it into Codex's provider block, installs a per-user background service, and waits
-until the bridge answers on loopback. It is safe to re-run, and an existing `claude` backend
-keeps its own tier choices.
+### Send a first turn
+
+Either install registers `claude` and `fable`, syncs the Codex provider block and starts
+a per-user service on loopback. Existing model choices and automatic tier routes stay in
+place. Open a new routed `codex` session and send a harmless live prompt.
+
+```text
+@claude Explain the difference between a retry and a timeout.
+```
+
+Use `@gpt` to switch back or `@auto` to clear the manual provider preference.
 
 ## Prompt caching
 
@@ -59,27 +86,13 @@ leave model requests unaffected.
 Cached tokens still occupy the context window. Cache read percentages measure provider-reported
 reuse; they do not establish an exact reduction in subscription quota usage.
 
-## Choosing a credential
+## Large tool catalogs
 
-| Credential | Flag | Billing |
-|---|---|---|
-| Claude Code subscription | `--credential claude-code` (default) | Your Claude plan's usage limits |
-| Anthropic Console API key | `--credential api-key` | Per-token API billing |
-
-The subscription path reads the same rotating token Claude Code stores in the macOS Keychain and
-writes refreshed tokens back, so Claude Code keeps working. The bridge also replays Claude Code's
-identity block, which Anthropic requires before it serves a subscription credential.
-
-Bridging a subscription sits outside Anthropic's terms of service for third-party clients. The
-Console API key is the path those terms cover, and it is what to use for a supported setup:
-
-```sh
-export ANTHROPIC_API_KEY=sk-ant-...
-agentroute claude install --credential api-key
-```
-
-To store the key once instead of exporting it in every shell, use
-`agentroute backend import-credential claude ANTHROPIC_API_KEY`.
+On main, the bridge uses Anthropic's native tool search for large catalogs on supported
+models. It loads definitions on demand and saves search results in the private replay
+store for tool continuations and resumed tasks. After upgrading, reinstall with your
+chosen credential mode and restart Codex Desktop or your CLI session to reload the
+model catalog and context limits. Existing tasks can be resumed.
 
 ## Web search
 
@@ -94,10 +107,13 @@ so a follow-up can reuse the sources.
 
 ```sh
 agentroute claude status      # installed, loaded by the supervisor, and answering?
-agentroute claude check       # one live Claude round trip
-agentroute claude usage       # current subscription limits, if you use a subscription
+agentroute claude usage --offline  # last recorded subscription sample
 agentroute doctor             # includes a `bridge` row
 ```
+
+For a live credential test, run `agentroute claude check --credential api-key` or
+`agentroute claude check --credential claude-code` in the shell with that credential.
+The `check` and `serve` commands default to `auto`, which prefers an API key when present.
 
 `agentroute doctor` reports the bridge alongside the rest of the install. The row PASSes when the
 service is installed and answering on loopback, and FAILs with the exact next command otherwise.
@@ -106,7 +122,7 @@ collect a permanent warning.
 
 ## Subscription usage limits
 
-`agentroute claude usage` prints the live 5-hour session, the weekly limit across all models, and
+`agentroute claude usage --credential claude-code` prints the live 5-hour session, the weekly limit across all models, and
 any model-scoped weekly cap, read from Anthropic's OAuth usage endpoint:
 
 ```
@@ -126,7 +142,7 @@ renders them as 5h and Weekly rows while a Claude turn is active.
 The `◆ MODEL ROUTE` notice also shows the recorded 5h and weekly percentages for a bridge
 installed with `--credential claude-code`, including when the sample was recorded. It replaces
 the API-equivalent dollar estimate on that route. It does not fetch the account endpoint during
-every prompt; run `agentroute claude usage` when you need the current account value. An API-key
+every prompt. Run `agentroute claude usage --credential claude-code` for a fresh reading. An API-key
 bridge keeps its ordinary budget notice.
 
 The bridge renews an expired subscription token through Claude Code's own refresh flow. If the
@@ -160,7 +176,7 @@ tokens. Profile status verifies the account identity from Claude Code's local me
 each account's subscription usage without refreshing OAuth credentials; unverified profiles cannot
 route.
 
-`profile use` selects the account for new conversations; existing ones retain their last
+`account use` selects the account for new conversations; existing ones retain their last
 accepted account across restarts unless explicitly switched or automatically failed over.
 The bridge persists hashed thread IDs and account identities after Claude accepts the first request.
 Failed first requests do not occupy an affinity slot. It keeps up to 7,000 thread assignments; when
@@ -168,7 +184,7 @@ full, it preserves recorded routes and rejects unrecorded thread assignments ins
 changing an old thread's account. Reasoning items from earlier AgentRoute versions continue on the
 matching profile; if a profile named `claude-code` makes a legacy scope ambiguous, start a new
 conversation.
-An identity change requires a new conversation and `agentroute account login <name>`. --provider claude
+An identity change requires a new conversation and `agentroute account login NAME --provider claude`.
 
 Conversations use automatic account selection by default. After `agentroute account list --provider claude`
 records current readings, AgentRoute routes requests away from a profile with a fresh 100% quota
@@ -202,35 +218,35 @@ Token and context limits return a partial answer with a notice in response metad
 ## Managing the service
 
 ```sh
-agentroute claude install            # idempotent; re-run after changing the port
-agentroute claude install --port 8091
+# Example for API billing. Choose claude-code instead for subscription mode.
+agentroute claude install --credential api-key --port 8091
 agentroute claude status
-agentroute claude uninstall
 ```
 
 The service is a LaunchAgent at `~/Library/LaunchAgents/com.agentroute.claude-bridge.plist` on
 macOS, or a `systemd --user` unit at `~/.config/systemd/user/agentroute-claude-bridge.service` on
 Linux. It restarts automatically and logs to `~/.agentroute/bridge.log`.
 
-To debug, run the same bridge in the foreground instead:
+Run `agentroute claude uninstall` to stop and remove the service. For foreground
+debugging with a key in your shell, use a free port matching the registered backend.
 
 ```sh
-agentroute claude serve --port 8090
+agentroute claude serve --credential api-key --port 8091
 ```
 
 ## Routing Claude for some or all turns
 
-Installing the bridge registers Claude but does not change your defaults. Choose what you want:
+A prompt such as `@claude @smart explain this retry` selects the Claude backend
+and, with the default SMART mapping, Sonnet 5.5 at high effort. Claude stays selected
+for follow-ups until you switch provider or clear the preference.
 
-```sh
-@claude ...                            # one turn
-agentroute backend route normal claude # one tier
-agentroute backend default claude      # every tier, for example when a plan is exhausted
-agentroute backend route normal gpt    # back to the subscription
-```
+To change future defaults, choose one command in a terminal.
 
-Tier overrides compose, so `@claude @smart ...` runs that turn on `claude-sonnet-5-5` at high effort, and the next
-prompt can switch back to `@gpt`.
+| Goal | Command |
+| --- | --- |
+| Route NORMAL work to Claude | `agentroute backend route normal claude` |
+| Route all four standard tiers to Claude | `agentroute backend default claude` |
+| Return NORMAL work to GPT | `agentroute backend route normal gpt` |
 
 ### Switching after a Claude usage limit
 
@@ -238,7 +254,7 @@ When Claude reaches its 5-hour or weekly limit, use a different backend in the s
 
 ```text
 @gpt continue
-@azure-direct @max continue
+@azure @max continue
 ```
 
 Claude's recorded limit belongs to Claude and does not count against your ChatGPT quota.
@@ -246,12 +262,12 @@ AgentRoute keeps a genuine ChatGPT account lock and API budget limits in force, 
 healthy account read can recover a stale session lock. Check `agentroute capacity status`
 for the destination account's current capacity.
 
-`@auto continue` clears your manual route and returns to configured routing. It can use another
-backend only when a fallback is configured; it does not search every enabled provider. To permit
-GPT routes to fall back to your existing Azure Direct backend, configure:
+Use the Azure example only after [setting up Azure](providers.md#azure-openai).
+`@auto continue` clears the manual route and follows your current settings. To allow
+automatic GPT routes to fall back to Azure when capacity checks are enabled, run
 
 ```sh
-agentroute capacity fallback gpt azure-direct
+agentroute capacity fallback gpt azure
 ```
 
 An explicit provider remains selected until another provider tag or `@auto` clears it. A tier
@@ -268,7 +284,6 @@ The bridge serves the tiers of the `claude` backend and advertises them through
 | NORMAL (medium effort) | `claude-sonnet-5-5` | $2 | $0.20 | $2.50 | $10 |
 | SMART (high effort) | `claude-sonnet-5-5` | $2 | $0.20 | $2.50 | $10 |
 | MAX (high effort) | `claude-fable-5-2` | $8 | $0.20 | $10.00 | $40 |
-
 | Explicit `@fable` (high effort, every tier) | `claude-fable-5-2` | $8 | $0.20 | $10.00 | $40 |
 
 Fable 5.2 has a 1M-token context window at standard pricing (no long-context
@@ -286,15 +301,16 @@ New installs use these tiers. Existing custom mappings survive a plain reinstall
 these defaults on both the `claude` and `fable` backends and restart the bridge:
 
 ```sh
-agentroute claude install --update-models
+# Use your installed credential mode here.
+agentroute claude install --credential api-key --update-models
 ```
 
 Fable is also registered as a separate `@fable` backend that pins every tier to Fable 5.2, so a
 tier tag never moves a Fable session onto another family. That backend is never added to
 automatic tier mappings or fallback chains. Automatic Claude routing reaches Fable 5.2 only
 through MAX (classifier, risk floor or `@max`); FAST/NORMAL/SMART stay on Haiku and Sonnet.
-Both routes use the same bridge and subscription credential. Your plan must include Fable
-access; its weekly scoped quota is distinct from the overall weekly limit. Use:
+Both routes use the same bridge and credential. Your account needs Fable access.
+On subscription plans its weekly scoped quota is distinct from the overall weekly limit.
 
 ```text
 @claude @normal continue               # Sonnet 5.5, medium effort
@@ -351,7 +367,7 @@ to prompts at or below / above 100,000 input tokens, including cache reads and w
 AgentRoute applies the long-context multiplier to the whole request.
 
 All rates are USD per million tokens, taken from Anthropic's published pricing page. They ship
-with AgentRoute, so `agentroute usage` and `agentroute analytics` report Claude cost alongside
+with AgentRoute, so `agentroute stats` and `agentroute analytics` report Claude cost alongside
 every other backend instead of treating those turns as free. The 1-hour cache TTL tier costs more
 than the 5-minute rate shown above.
 
@@ -376,15 +392,15 @@ no such block.
 
 | Symptom | Cause and fix |
 |---|---|
-| `agentroute doctor` fails `bridge` | run `agentroute claude install`; read `~/.agentroute/bridge.log` |
-| `agentroute claude check` reports an auth error | run `claude` once, then `agentroute claude refresh` |
-| Codex says "Unknown model claude-..." | the backend is missing `model_catalog_url`; re-run `agentroute claude install` |
-| Turns fail with a connection error | the service is not running: `agentroute claude status` |
-| Port already in use | `agentroute claude install --port <free port>` and re-run `backend route` if needed |
-| Image error mentions the 2000 px maximum for many-image requests | the bridge automatically resizes the outbound images; install the latest bridge version and restart it with `agentroute claude install`, then retry the turn |
-| Anthropic says a `tool_use` lacks a `tool_result` immediately after | upgrade AgentRoute to 0.5.59 or later and restart the bridge with `agentroute claude install`; the bridge repairs interrupted calls and moves results before text in replayed history |
-| Anthropic returns 429 | the bridge reports the Claude limit and reset when Anthropic supplies them; check `agentroute claude usage` for the current window |
-| Anthropic returns 403 | check the Claude Code login with `claude`; subscription credentials are outside Anthropic's terms for third-party clients |
+| `agentroute doctor` fails `bridge` | Read `~/.agentroute/bridge.log`, then reinstall with the [chosen credential](#choosing-a-credential) |
+| `agentroute claude check` reports an auth error | Verify the shell's API key for API mode. For subscription mode, sign in with `claude` and run `agentroute claude refresh` |
+| Codex says "Unknown model claude-..." | Reinstall with the same credential mode and restart Codex |
+| Turns fail with a connection error | Run `agentroute claude status`. For API mode check the service's key separately from the shell's key |
+| Port already in use | Reinstall with the same credential mode and add `--port PORT` with a free port |
+| Image error mentions the 2000 px maximum | Upgrade the bridge and reinstall with the same credential mode to enable automatic image resizing |
+| Anthropic says a `tool_use` lacks a `tool_result` immediately after | Upgrade to 0.5.59 or later and reinstall with the same credential mode for interrupted call repair |
+| Anthropic returns 429 | Check the reported reset time. For subscription mode, run `agentroute claude usage --credential claude-code` |
+| Anthropic returns 403 | Check the account's model access and credential mode. Review the [subscription caveat](#claude-code-subscription) |
 
 ## Tool identity across provider switches
 

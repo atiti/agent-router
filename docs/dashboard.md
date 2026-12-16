@@ -1,12 +1,12 @@
 # Live dashboard
 
-`agentroute dashboard` serves a page that shows what every agent on this machine is doing right
-now: which ones are working, parked on a wait, blocked or finished, what each one is touching,
-and what it costs.
+Run `agentroute dashboard` to see which local Codex sessions are working, waiting or
+blocked, what they’re touching and how many tokens they’ve used. For estimated costs,
+run [`agentroute analytics`](efficiency-and-context.md#execution-analytics).
 
 ```sh
 agentroute dashboard                 # opens http://127.0.0.1:8719/
-agentroute dashboard --no-open       # print the address only
+agentroute dashboard --no-open       # print the links without opening a browser
 agentroute dashboard --port 0        # any free port
 ```
 
@@ -34,7 +34,9 @@ It then runs `agentroute wait resolve WAIT_ID --action ACTION --triage-revision 
 Focus shows a pending handoff under the responsible agent or coordinator. The supervisor
 verifies pickup before recording acceptance. The explanatory reply stays in the receipt.
 
-Use `agentroute dashboard --me NAME` to match a different name recorded in the tracker.
+If you don’t use work packets, start with **Board** for sessions or **Usage** for token counts.
+For packet owners, the default name is the first word of Git’s `user.name`. Use
+`agentroute dashboard --me NAME` to match another name, repeating `--me` for aliases.
 
 ## What it shows
 
@@ -44,7 +46,7 @@ that is past its deadline.
 
 | State | Meaning |
 | --- | --- |
-| Needs you | Herdr reports the pane is waiting for input or approval. |
+| Asking you | Herdr reports the pane is waiting for input or approval. |
 | Working | A turn is in progress. |
 | Waiting | No turn is running and the thread is parked on `agentroute wait`, or its task is waiting. |
 | Stalled | A turn is open but nothing has happened for 15 minutes. |
@@ -52,7 +54,7 @@ that is past its deadline.
 | Idle | Nothing running and nothing pending. |
 | Done | The goal or task is complete, or a one-shot run finished. |
 
-The tabs give five views of the same data:
+Alongside **Focus**, five tabs show the underlying activity.
 
 - **Board** lists agents in a column per state. Each card shows the directory and branch, the
   routed model, the current tool call, the goal, tokens used in the period and in total, and
@@ -72,7 +74,7 @@ history. The filter box narrows every view by title, directory, model or tool, a
 selector changes the window from one hour to seven days.
 
 Supervisor workers appear as their own cards under the name the supervisor gave them.
-Progress and approval reviewers are counted in one tile, since there are hundreds a day.
+The dashboard groups review and approval sessions in one tile.
 
 ## Reply to a work packet
 
@@ -128,7 +130,7 @@ its decision maker, and what answer will let the work resume. Use **Reply** for 
 and **Review decisions** for a scoped approval. The packet owner records the answer and next
 step. Ordinary conversations outside an enrolled team still need operator follow-up.
 
-**Wake maintenance** in Focus opens the latest scheduled report in Waits. It shows
+On builds after v0.5.96, **Wake maintenance** in Focus opens the latest scheduled report in Waits. It shows
 unconfirmed and failed wakes first, with their target conversation, any recorded packet
 owner, and the next check to make. Recent exact-receipt recoveries and obsolete-wake
 retirements carry separate evidence. Open the target session to verify its state before
@@ -144,7 +146,7 @@ registry. Packet state is updated by its owner through the tracker:
 | `$CODEX_HOME/state_5.sqlite` | Threads, titles, task status and summaries |
 | `$CODEX_HOME/goals_1.sqlite` | Goals and completion reviews |
 | Each thread's rollout file | Open turn, tool calls, targets, last message, context use |
-| `$AGENTROUTE_HOME/audit.db` | Routed model, tier and tokens per turn |
+| `$AGENTROUTE_HOME/audit.db` | Routed model, tier and tokens per turn (`AGENTROUTE_DATA_DIR` overrides the directory) |
 | `agentroute wait` registry | Pending and recent waits |
 | `herdr agent list` | Pane, workspace and "waiting for you" status |
 | `~/workspace/tasks/packets` | Work packets (`WORK_PACKETS_ROOT` overrides the root) |

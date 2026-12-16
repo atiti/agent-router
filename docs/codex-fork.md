@@ -1,6 +1,11 @@
 # Maintaining the Codex fork
 
-The downstream fork is `atiti/codex`; upstream is `openai/codex`.
+The downstream fork is [atiti/codex](https://github.com/atiti/codex).
+It tracks [openai/codex](https://github.com/openai/codex). To see the revision
+built by this checkout, check `AGENTROUTE_CODEX_COMMIT` and
+`AGENTROUTE_CODEX_UPSTREAM` in [the source installer](../scripts/install.sh).
+The port notes below record history. For an installed runtime, check
+[doctor](doctor.md) and [how a turn is applied](runtime.md).
 
 ## Native change policy
 

@@ -45,4 +45,4 @@ Switching defaults off. Explicit CLI model selection disables the generated allo
 
 With a Codex runtime containing the review-receipt feature, every independent progress review is delivered to the working agent. At the next safe boundary, the agent records what it accepts, what it disputes and why, and its next action. The response appears in the session and is retained in the conversation record. Later reviews can compare the stated next action with observed work; a receipt alone is not proof that the action occurred.
 
-This behavior requires the 0.167 receipt port to be merged and included in the installed runtime. Until then, a visible review does not guarantee an acknowledgement.
+[AgentRoute 0.5.84](../CHANGELOG.md#0584--2026-11-11) shipped review responses with the 0.167 runtime port. If you see a review without a response, check the installed runtime with [`agentroute doctor`](doctor.md) and start a fresh session after updating. A review alone does not confirm that the agent acknowledged it.

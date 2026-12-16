@@ -22,8 +22,10 @@ authentication and context correctness.
 
 ## Execution analytics
 
-`agentroute analytics` (or `--json`) includes execution receipts gathered by the
-Stop hook: response count, cache fraction, observed tool completions/failures,
+Run `agentroute analytics` to compare local usage over the last 30 days (UTC).
+Use `agentroute analytics --days 7 --json` for a week of machine-readable results
+or `agentroute analytics --all` for all local history. The Stop hook records
+response count, cache fraction, observed tool completions/failures,
 tool work, and observed compactions. Reads are bounded to an 8 MiB rollout tail
 and matched to the exact turn. Old or missing receipts are unmeasured, not proof
 of zero work. Tool durations may overlap; they are not subtracted from turn time
@@ -46,11 +48,11 @@ not invoices or measured savings against an actual alternative workload.
 
 ```sh
 agentroute context economics shadow
-agentroute context economics off
 ```
 
 Shadow mode records next-request estimates in the selection receipt without
-changing the route. `retain` additionally permits retaining the active API model
+changing the route. Run `agentroute context economics off` to stop recording
+estimates. `agentroute context economics retain` permits retaining the active API model
 instead of an automatic downgrade when its cached-input estimate is cheaper.
 It requires a completed response less than five minutes old from the exact current
 model/provider, at least 80% cached input and at least 10% estimated savings.
@@ -65,33 +67,35 @@ routes are not changed by this optimization. Capacity and policy limits still ap
 ## Related-session context (default: off)
 
 ```sh
-agentroute context search 'Azure compaction' --cwd /path/to/project
-agentroute context mode shadow
-agentroute context mode references
-agentroute context mode off
+agentroute context search 'checkout retries'
 ```
 
-Search previews existing `$CODEX_HOME/memories/rollout_summaries/*.md` artifacts.
-If Codex has not produced those files, no references are available. This is bounded
-keyword retrieval, not embeddings, a memory graph, or automatic session merging.
+Run the search from your project directory or pass `--cwd /path/to/project`.
+It previews existing `$CODEX_HOME/memories/rollout_summaries/*.md` artifacts even
+with automatic retrieval off. If Codex has not produced those files, no references
+are available.
 
 Only the same working directory is searched unless `context.related_cwds` explicitly
-allows other projects. The current thread and artifacts older than 30 days are
-excluded. Reads are limited by directory entries, file count, bytes, and a 150 ms
-scan budget. At most three source references (2,400 characters by default) are
-offered to the model; historical summary text is not injected. The references are
-labeled untrusted historical evidence that requires current-state verification.
+allows other projects. Automatic retrieval excludes the current thread. For a CLI
+preview, pass `--session THREAD_ID` to exclude that thread. By default, retrieval
+skips artifacts older than 30 days and offers up to three references within
+a 2,400-character budget. Adjust `context.max_age_days`, `context.max_references` and
+`context.max_chars` to change those limits. Reads are bounded by directory entries,
+file count, bytes and a 150 ms scan budget.
 
-Shadow mode audits hashes/counts/timing only. Reference mode includes local source
-paths and titles in model context, so enable it only for providers allowed to see
-that project information. A credential-pattern check is a best-effort additional
-filter, not a guarantee of secret detection. Disable immediately with `mode off`.
+Choose a saved mode for the next routed turn.
+
+- `agentroute context mode shadow` records audit metadata without adding references to prompts.
+- `agentroute context mode references` shares paths, titles, thread IDs and timestamps
+  with the model as untrusted history. Enable this only for providers allowed to see
+  those details. Credential filtering can miss sensitive information.
+- `agentroute context mode off` disables automatic retrieval.
 
 Retrieval uses a small built-in conversational stop-word list and weighted lexical
 evidence: title matches count three points, section-heading matches count two, and
-incidental body matches count one. Candidates need at least two distinct overlapping
-terms and a weighted score of four (a single term repeated in both the title and
-body also qualifies). This precision guard is not semantic search; inspect
+incidental body matches count one. Candidates need a score of at least four and
+two distinct matching terms. For a one-term query, a match in the title and
+body also qualifies. This precision guard is not semantic search; inspect
 `agentroute context search` previews and treat misses as possible. The preview reports
 matched terms and fields to make ranking explainable. The routing audit stores only
 counts, timings, and reference hashes; AgentRoute does not currently observe whether

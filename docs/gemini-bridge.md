@@ -1,10 +1,9 @@
 # Gemini backend (direct Google API)
 
-> **Parked.** This backend is kept but is not installed, routed, or recommended.
-> Google requires an OAuth client of your own for the `generative-language`
-> scope, and the Antigravity subscription cannot be reached from a third-party
-> client. Everything below still describes the implementation for whoever
-> creates that client; nothing here is active by default.
+> **Parked.** AgentRoute leaves Gemini uninstalled and unrouted by default.
+> The experimental bridge uses a Google API project. An Antigravity subscription
+> cannot supply this route. Proceed only if you intend to use a billable Google
+> API and understand the setup below.
 
 Routes Codex through the Gemini API with Google OAuth. The bridge calls
 `generativelanguage.googleapis.com` (or Vertex AI) itself, translates Responses
@@ -12,15 +11,19 @@ requests into `generateContent` calls, and returns Gemini's native
 `functionCall` parts as Codex tool calls. Nothing shells out to `agy`,
 Antigravity, or any other CLI.
 
+Choose [your own Desktop OAuth client](#one-time-oauth-client) for the Gemini API or
+[Vertex AI](#transports) with an existing `cloud-platform` credential. With a Desktop
+client configured, sign in, then send a live test only if you accept the API charges.
+
 ```sh
 agentroute gemini login
 agentroute gemini check
-agentroute gemini install
 ```
 
 `check` refreshes the token, lists the models the credential may use, and sends
-one live prompt. `install` discovers real model IDs, registers the backend and
-starts a launchd agent (or systemd user unit) on `127.0.0.1:8817`.
+one live prompt. Once it succeeds, run `agentroute gemini install` to discover model IDs,
+register the backend and start a per-user service on `127.0.0.1:8817`. Installation alone
+can register unverified model IDs if credentials are unavailable.
 
 ## Why a separate OAuth client
 
@@ -169,18 +172,17 @@ several `function_call` items in order.
 
 ## Using the backend
 
-Installation preserves automatic tier routes. To opt in:
+Installation preserves automatic tier routes. In a new routed Codex session, try
+`@gemini explain this test failure` for a live request. Use `@auto` to return to
+automatic selection. Check `agentroute gemini models --refresh` for current model IDs.
 
-```sh
-agentroute backend route normal gemini
-agentroute backend default gemini
-```
+To change future defaults, choose one terminal command. See
+[v0.5.96 command names](providers.md#command-names-in-v0596) for the older CLI.
 
-Or address it per run:
-
-```sh
-codex -c model_provider=agentroute-gemini -m gemini-2.5-pro
-```
+| Goal | Command |
+| --- | --- |
+| Route NORMAL work to Gemini | `agentroute backend route normal gemini` |
+| Route all four standard tiers to Gemini | `agentroute backend default gemini` |
 
 ## Troubleshooting
 
