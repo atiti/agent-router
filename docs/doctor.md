@@ -3,6 +3,10 @@
 `agentroute doctor` checks configuration, hooks, providers, and the routed runtime. It also
 checks where the installation came from and whether it changed after installation.
 
+Run `agentroute doctor` for a summary or `agentroute doctor --json` for scripts.
+Both exit with status 1 if any check fails. Warnings alone leave the exit status at 0.
+Use `--fingerprint` and `--compare` for diagnostics. They can succeed even when a check fails.
+
 ## Why provenance checks exist
 
 Two users with the same usage pattern, such as long multi-provider threads and terminal
@@ -25,7 +29,7 @@ in time. A check can warn but never fails, so these checks never change doctor's
 | Check | What it verifies |
 | --- | --- |
 | `install-provenance` | How the `agentroute` package was installed: from a release wheel, a package index, an editable checkout, a local directory, or a VCS URL. This comes from the package's `direct_url.json`. Editable, directory, and VCS installs warn. It also warns when code is imported from somewhere other than the installed package, for example through `PYTHONPATH`, or when the installed version differs from the version recorded at install time. |
-| `install-integrity` | Checks every file listed in the installed package's `RECORD` against its sha256. Modified and missing files are listed by package-relative name. This finds modules that were edited by hand. |
+| `install-integrity` | Verifies files that have a SHA-256 digest in the installed package’s `RECORD`. Modified and missing files are listed by package-relative name. This finds modules that were edited by hand. |
 | `runtime-integrity` | Checks the installed runtime files (`bin/codex-bin`, `bin/codex-code-mode-host`, and the `bin/codex` launcher) against `~/.agentroute/install-manifest.json`. A mismatch warns "binary changed since install". If the manifest is missing, which is normal for installs made before this feature, it warns that provenance is unknown. The existing `runtime` row still checks the build revision. |
 | `running-runtimes` | Counts running processes of the installed runtime. It also lists other `codex`-like binaries (by executable path) and AgentRoute Python services such as the bridge and daemons. It warns when processes started before the current install, when a private or development runtime is running (a copy of `codex-bin` outside an app bundle, or a cargo `target/` build), or when `codex` on `PATH` is not the AgentRoute launcher. |
 | `shared-server` | If a shared server is running, compares the fingerprint it recorded with the fingerprint the current installation would produce. Nothing is started and no diagnostics are pruned. On a mismatch, it lists safe steps: close attached clients, run `agentroute server stop`, then start the server again and relaunch clients. |
@@ -73,10 +77,11 @@ The fingerprint is a redacted JSON snapshot. It contains:
 - shared-server status and whether its fingerprint matches (not the fingerprint value)
 - the configuration shape: backend names, enabled flags, provider ids, tier-to-model mappings,
   and classifier engine
-- the number of account profiles, plus duplicate, missing, and stale counts
+- the number of account profiles, whether any are duplicates, and counts of missing and stale logins
 - the computer-use wiring: signature kind, Team ID match, and redacted paths
 - the status of every doctor check
 
-It never contains API keys or their environment values, base URLs, account identifiers,
-emails, profile names, prompts, or hostnames. The home directory appears as `~` and other
-user directories as `/<home>`. Review the file before sharing it anyway.
+The snapshot omits provider credentials, base URLs, account records and prompts. It
+shortens your home directory to `~` and masks common identifiers. Review the file before
+sharing it, especially custom backend names, model names and paths that could identify
+a private project.

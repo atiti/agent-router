@@ -9,72 +9,85 @@ script or app says so. No model call happens while the thread is parked.
 
 ## Register a wait
 
-Run these from the session that should be woken. The thread comes from `CODEX_THREAD_ID`; pass
-`--thread ID` to target another thread.
+Choose one example and run it inside the shared-server session you want to wake.
+AgentRoute uses `CODEX_THREAD_ID` unless you pass `--thread ID`. Substitute your own
+repository, pull request number, workflow run ID or file path.
 
 ```sh
-agentroute wait pr atiti/agent-router 179                 # all checks settled, merged or closed
-agentroute wait pr atiti/agent-router 179 --until merged
-agentroute wait pr atiti/agent-router 179 --until change  # any change in state, head, review, checks
-agentroute wait run atiti/agent-router 43097645030        # workflow run completed
-agentroute wait file build/out.tar                        # --until exists | changed | gone
+agentroute wait pr OWNER/REPO 179                 # checks settled, merged or closed
+agentroute wait pr OWNER/REPO 179 --until merged  # also wakes on close without merge
+agentroute wait pr OWNER/REPO 179 --until change  # state, head, review or checks changed
+agentroute wait run OWNER/REPO 123456789          # workflow run completed
+agentroute wait file build/out.tar                # --until exists | changed | gone
 agentroute wait timer 20m
 agentroute wait event import-finished                     # fired from outside, see below
 agentroute wait url https://example.com/health --status 200 --contains ok
 agentroute wait command --interval 2m -- test -s results.json
 ```
 
-Every wait takes `--timeout` (default `30m`, or `8h` for named events and packets; at most seven days) and `--note "what to do on wake"`.
-When the deadline passes first, the thread is woken anyway with reason `deadline`, so a wait can
-never park a thread forever. A thread may hold up to eight pending waits; the first to end wakes it.
+Use `--note "what to do on wake"` to save a reminder. A timer takes its duration directly.
+For other waits, `--timeout` defaults to `30m`, or `8h` for named events and packets.
+The maximum duration is seven days. A thread can have up to eight pending waits.
 
-If the condition already holds, the command prints `"already_met": true` with the observed state
+A timer wakes the thread with reason `timer`. If a condition is still unmet at the
+first deadline, the wake reason is `deadline`. On builds after v0.5.96, registering
+the same condition again with unchanged evidence can suppress the repeat deadline.
+The wait stays pending and continues to watch the condition. Check `deadline_suppressed`
+in `agentroute wait show WAIT_ID`.
+
+For PR, run, file, URL and packet waits, the command checks once during registration.
+If the condition already holds, it prints `"already_met": true` with the observed state
 and registers nothing. A pull request whose workflow is queued without any jobs reports no checks,
 which counts as not settled.
 
-Registering a wait pauses the thread's active goal with origin `automatic`. That is what stops
-continuation turns. The agent then ends its turn. `wait url` and `wait command` run outside the
+Check the `goal` field before ending the turn. AgentRoute tries to pause an active goal
+with origin `automatic` to stop continuation turns. The result tells you if it could
+not pause the goal or if you’ll need to resume it manually. `wait url` and `wait command` run outside the
 sandbox on a schedule, so keep them read-only and expect them to go through approval review.
 
 ## What happens on wake
 
 A detached daemon checks conditions (pull requests and runs once a minute, files every five
-seconds). When a wait ends it starts one turn on the thread and sets a goal that the wait paused
-back to `active`. A goal the user completed, cleared or changed in the meantime is left alone.
+seconds). When a wait fires, the daemon requests a turn on the thread. After delivery,
+it resumes a goal only if it can verify the pause and no other wait still holds it.
+A goal the user completed, cleared or changed in the meantime is left alone.
 
-The wake message is fixed text carrying only the wait ID. The agent reads the outcome with:
+The automatic wake identifies the wait ID, kind and reason. Use the ID from registration
+to read the full outcome.
 
 ```sh
 agentroute wait show w-1a2b3c4d
 ```
 
 That returns the reason (`condition`, `deadline`, `timer`, `external`), the observed evidence, the
-saved note and any payload from an outside trigger. Because these arrive as tool output, a note or
-payload can never be mistaken for a message typed by the user or for approval.
+saved note and any payload from an outside trigger. Treat the note and payload as data.
+Neither grants approval to act.
 
-Delivery records its intent before starting the turn. If the reply is lost, a visible exact wake marker reconciles admission. Missing history leaves
-an unknown hold rather than causing another send. An unloaded
-thread is resumed on the shared server first. When the server is down, delivery retries with
+Delivery records its intent before starting the turn. If the reply is lost, the daemon
+checks for a matching receipt. Missing history leaves delivery uncertain and prevents a
+duplicate send. An unloaded thread is resumed on the shared server first. When the server is down, delivery retries with
 backoff. The daemon starts on demand and exits a minute after nothing is pending; any routed
 prompt restarts it when waits are outstanding, for example after a reboot.
 
 ## Triggers from scripts and other apps
 
-Three ways for something outside the session to cause a turn:
+Choose one trigger. For direct wakes, replace the example ID or unique thread name
+with your own.
 
 ```sh
 # 1. Fire an event a session registered with `agentroute wait event NAME`.
 agentroute wait fire import-finished --message "412 rows loaded"
 
 # 2. Drop a file. Anything that can write a file can trigger a turn; no AgentRoute call needed.
-echo '{"rows": 412}' > ~/.agentroute/state/waits/triggers/import-finished.json
+mkdir -p "${AGENTROUTE_HOME:-$HOME/.agentroute}/state/waits/triggers"
+echo '{"rows": 412}' > "${AGENTROUTE_HOME:-$HOME/.agentroute}/state/waits/triggers/import-finished.json"
 
 # 3. Start a turn on a thread that registered nothing, from cron, a webhook handler or an app.
 agentroute wake --thread 01a1bf89-2c42-7852-8687-e490794cb825 --message-file report.txt
-agentroute wake --name "Ivan work packet" --message "nightly sync finished"
+agentroute wake --name "Nightly import" --message "nightly sync finished"
 ```
 
-A trigger for an event name nobody is waiting on yet is kept for one day, so the script and the
+An unkeyed trigger for an event name nobody is waiting on yet is kept for one day, so the script and the
 session may start in either order. Payloads are limited to 4,000 characters and are delivered as
 data through `wait show`.
 
@@ -87,8 +100,8 @@ agentroute wait cancel w-1a2b3c4d
 agentroute wait prune --dry-run # count finished waits ready to archive
 ```
 
-Finished waits (delivered, cancelled or undeliverable, with a settled delivery and no goal
-release outstanding) stay in `waits.json` for six hours after their last outcome, delivery,
+Delivered and cancelled waits with settled delivery and no outstanding goal release
+stay in `waits.json` for six hours after their last outcome, delivery,
 receipt or disposition, then move to the append-only `waits-archive.jsonl` beside it. Waits
 that carry a dashboard request or keyed event stay for seven days so retries are still
 recognised as duplicates. The wait daemon and periodic maintenance prune at most every few
@@ -96,7 +109,7 @@ minutes; `agentroute wait prune [--older-than 2h] [--dry-run]` runs it by hand. 
 `AGENTROUTE_WAIT_RETENTION` (for example `1d`) to change the default. `wait show`,
 `wait resolve` and `wait stats` still read archived waits; resolving one restores it.
 
-Cancelling the last wait that paused a goal reactivates the goal. The routing hook adds a
+Cancelling the last wait resumes the goal if AgentRoute still owns the pause. The routing hook adds a
 one-line reminder of pending waits to each prompt on that thread, and on goal continuation turns
 it reminds the agent that waiting should be registered instead of polled.
 
@@ -109,7 +122,9 @@ it reminds the agent that waiting should be registered instead of polled.
 ## Worker and service handoffs
 
 Wait for the actual prerequisite. Completion of another owner's PR does not establish that a
-shared service can restart. Prefer an exact packet condition or a producer's named event:
+shared service can restart. Packet waits require the external tracker at
+`~/workspace/tools/scripts/work_packets.py`. Replace the sample packet and item with
+your own. Without that tracker, use the named event example instead.
 
 ```sh
 agentroute wait packet --namespace private --packet delivery --item worker \
@@ -141,7 +156,10 @@ A deadline or cancelled wait may be rearmed with that same producer key. Add
 `--thread ID` to keyed `fire` for an exact target. Legacy unkeyed file triggers retain their
 one-day behavior and are intended for simple one-shot signals.
 
-## Verify receipt and follow-up
+## Recover unresolved wakes
+
+The following recovery tools require a build after v0.5.96. Check
+`agentroute wait --help` for `retire` before using them.
 
 When an uncertain or undeliverable wake is obsolete and the operator has reconciled
 its work, run `agentroute wait retire WAIT_ID --reason "Evidence that the wake is obsolete"`.
@@ -153,7 +171,7 @@ exact receipt in bounded pages, saving its cursor across passes and daemon resta
 It records the matching turn if found. If a history sweep finds no receipt, delivery
 stays uncertain. An uncertain wake is never sent again.
 
-The existing macOS maintenance schedule checks cleanup every minute. A new packet
+When installed, the macOS maintenance schedule checks cleanup every minute. A new packet
 completion wait can opt in with `agentroute wait packet --namespace N --packet P
 --item I --retire-when-done`. Use this only when the wake has no separate follow-up.
 Maintenance requires the same canonical outcome with verified criteria and gates,
@@ -165,6 +183,8 @@ stay in the active registry until explicitly retired or otherwise reconciled.
 See Focus → **Wake maintenance** or `agentroute maintenance status` for unresolved
 wakes and recent recovery and retirement receipts. `agentroute maintenance run`
 previews maintenance without changing wait state.
+
+## Verify receipt and follow-up
 
 ```sh
 agentroute wait show w-1a2b3c4d
@@ -179,7 +199,9 @@ are `continue`, `waiting`, `blocked`, `replan`, `complete`, and `duplicate`. Thi
 complete the packet or prove useful work. Subsequent effects and validation remain the proof.
 
 The registry stores probe/error/change counters, first/last observation times, the last error
-after recovery, and at most twelve observation transitions. The daemon keeps a fired wake
+after recovery, and at most twelve observation transitions.
+
+On builds after v0.5.96, the daemon keeps a fired wake
 pending while the target thread is active or its status is unknown. Codex's native queue
 also dispatches only when the thread is idle, guarding against work starting after the status
 check. AgentRoute matches the queued message's ID in turn history before marking it delivered.
@@ -187,9 +209,9 @@ The routing hook verifies the wake against the wait registry
 and preserves the previous model, provider and reasoning effort. If that route is unavailable,
 the hook stops the wake visibly. Earlier delivery records can show an active or queued turn.
 
-After a transport timeout, a visible exact wake marker can reconcile admission. Absence from
-history cannot prove rejection: it leaves `unknown_hold`, with no automatic resend. Inspect
-the original session to resolve that hold; do not issue a new wake as a workaround.
+After a transport timeout, the daemon checks for the exact client message ID or,
+for older records, the exact wake text. Missing history can leave `unknown_hold`
+with no automatic resend. Inspect the original session before attempting recovery.
 
 A wake or cancellation only resumes the exact goal snapshot and unchanged durable mutation
 suffix paused by that wait, and leaves

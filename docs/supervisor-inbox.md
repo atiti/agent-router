@@ -8,9 +8,17 @@ automatic retries. Worker-directed transport keeps its existing behavior. Repeat
 identical message ID repairs the projection and returns its original receipt.
 A different body, recipient, or actionable flag requires a new ID.
 
-First verify the installed native executable/build and run its consumer canary;
-then an operator enrolls the exact team/thread binding with
-`inbox-enable TEAM --consumer-version 1 --evidence INSTALLED_BUILD_AND_CANARY_RECEIPT`.
+A new supervisor automatically enrolls when it registers from its own terminal
+and the running owner reports runtime `provider-routing-v69` or newer. Updating
+the binary on disk leaves an existing owner on its original build.
+
+For manual enrollment, first verify the running build and test that its native
+inbox consumer works. An operator can then enroll the exact team and thread.
+
+```sh
+agentroute herdr team inbox-enable TEAM --consumer-version 1 --evidence INSTALLED_BUILD_AND_CANARY_RECEIPT
+```
+
 The evidence is an operator-validated receipt, not automatic capability proof from
 a nonempty string. Repeating identical enrollment is idempotent; different binding
 or evidence is rejected. Unenrolled supervisor messages stay durably queued with

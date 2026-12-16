@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- See [all five tiers](README.md) on one checkout incident. Run the
+  [Developer and Business demo](examples/presets/README.md#run-the-demo). Compare
+  [custom and bundled models](docs/routing.md#provider-models), interpret
+  [local cost estimates](docs/usage.md#read-the-cost-comparison) and
+  find [command names for v0.5.96](docs/providers.md#command-names-in-v0596).
+
 - Let Responses gateway operators expose independently signed-in Codex homes as explicit `gpt/<account>/<tier>` routes.
 
 - Restore routed Codex startup with task-awareness and progress-review CLI settings on runtime v78.
@@ -21,8 +27,9 @@
   Codex. Clients pick `agentroute/auto` to let the router choose the tier and provider,
   `agentroute/<tier>` to fix the tier, or `<backend>/<tier>` to pin a backend. Requests are
   forwarded to the backend's existing endpoint, so they reach the Claude, Grok and Gemini bridges
-  and every API backend. The ChatGPT subscription backend is excluded because Codex owns its
-  tokens. `agentroute gateway key` prints the client key, which is stored owner-only.
+  and configured API backends. The [gateway](docs/gateway.md) also supports streaming
+  requests using a file-backed Codex login. `agentroute gateway key` prints the
+  client key, which is stored owner-only.
 
 - Raise the Grok subscription context window from 256,000 to 450,000 tokens. Grok accepts 500,000
   prompt tokens on every subscription model, and Grok sessions now compact at about 427,000 instead

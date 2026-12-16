@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "agentroute"
 version = "0.5.97"
-description = "A local, auditable intelligence scheduler for coding agents"
+description = "Route prompts across models and providers in the same Codex thread"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
@@ -32,6 +32,13 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=9.2.0,<10", "pytest-cov>=5,<8", "ruff>=0.17.6,<1"]
+
+[project.urls]
+Homepage = "https://agentroute.tech/"
+Documentation = "https://github.com/atiti/agent-router#readme"
+Repository = "https://github.com/atiti/agent-router"
+Issues = "https://github.com/atiti/agent-router/issues"
+Changelog = "https://github.com/atiti/agent-router/blob/main/CHANGELOG.md"
 
 [project.scripts]
 agentroute = "agentroute.cli:app"

@@ -1,0 +1,6 @@
+# Merge these keys into routing.switching in a complete configuration.
+# Keep the current tier through one quick detour, even in a short thread.
+routing:
+  switching:
+    hold_context_tokens: 0
+    downgrade_confirmations: 2

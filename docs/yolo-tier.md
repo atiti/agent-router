@@ -6,23 +6,21 @@ live provider smokes are still required before relying on any route (see the las
 
 ## Outcome
 
-An opt-in fifth tier for work where the user deliberately chooses the strongest available
-model and its highest supported reasoning effort. Ordinary routing stays within FAST,
-NORMAL, SMART and MAX. YOLO selects a model and effort; it does not change tool
-permissions, approvals, sandboxing, budgets or account access.
+Use `@yolo` to request the backend's configured YOLO model and effort. Automatic
+routing stays within FAST, NORMAL, SMART and MAX. Tool permissions, approvals,
+sandboxing, budgets and account access stay unchanged.
 
-MAX keeps each installation's existing mapping (for example GPT-6 Astra at `xhigh` or
-`high`); YOLO uses Astra's maximum supported effort. Existing MAX mappings are never
-rewritten.
+The bundled GPT preset reuses the Astra model from MAX at `ultra` effort.
+Your existing MAX mapping stays intact.
 
 ## Model and effort choices
 
 | Backend | YOLO target | Router effort | Provider effort | Notes |
 | --- | --- | --- | --- | --- |
-| ChatGPT (`gpt`) | The exact Astra model the configured MAX names (`gpt-6.2-astra` in new installs, `gpt-6-astra` on some accounts); unmapped if MAX is not Astra | `ultra` | `ultra` | `ultra` is the existing Codex spelling for the highest GPT effort (`ReasoningEffortConfig::Ultra` in the pinned runtime patch). Account entitlement is checked through the existing account catalog. |
+| ChatGPT (`gpt`) | The exact Astra model the configured MAX names (`gpt-6.2-astra` in new installs, `gpt-6-astra` on some accounts); unmapped if MAX is not Astra | `ultra` | `ultra` | `ultra` is the existing Codex spelling for the bundled GPT YOLO effort (`ReasoningEffortConfig::Ultra` in the pinned runtime patch). Account entitlement is checked through the existing account catalog. |
 | Claude subscription (`claude`, explicit `fable`) | `claude-fable-5-2` | `ultra` | `max` | The router represents Claude `max` as `ultra`; `claude_effort()` and the bridge translate it back to `max`. |
 | Grok subscription (`grok`) | `grok-4.7` | `xhigh` | `xhigh` | Intentionally equal to Grok MAX. No stronger Grok effort is known; `ultra`/`max` are rejected. |
-| Azure (`azure`) | The exact Astra deployment the configured Azure MAX names (for example `dev-gpt-6-astra`); unmapped if MAX is not an Astra deployment (the bundled `gpt-5` default is not) | `max` for known Azure Astra deployment names, `ultra` otherwise | Same as router effort | Deployment availability and accepted effort are independent of ChatGPT access. Azure is the last automatic fallback, and only when it is an admitted candidate. |
+| Azure (`azure`) | The Astra deployment used for Azure MAX. The default `gpt-5` has no YOLO mapping. | `max` or `ultra` depending on version and deployment (see below) | Same as router effort | Deployment availability and accepted effort are independent of ChatGPT access. Azure is the last automatic fallback, and only when it is an admitted candidate. |
 
 These bundled targets are recommendations, not quality benchmarks. They are merged in
 memory when configuration loads (or a bridge registers), only where no `tiers.yolo` entry
@@ -45,24 +43,48 @@ then skips it), override its `tiers.yolo` with a different verified target, disa
 whole backend (`enabled: false`), or keep YOLO off everywhere with `policy.max_tier: max`
 (the default).
 
-Each target's effort, and then the final applied effort, is validated per provider family
-(GPT/Azure: `none`…`ultra`, plus `persistent` for GPT-6.3 Astra on GPT; Claude: `low`…`max`/`ultra` on effort-capable models; Grok:
-`low`…`xhigh`; other backends: operator-verified, not validated) and per model where
-capability data exists (a model declared with `reasoning: false` accepts no effort; there
-is no per-effort model data, so `ultra` is not restricted further). An unsupported pair is
-unavailable with a reason such as `unsupported_effort:grok-4.7/ultra`; this includes an
-explicit `@grok @yolo @ultra`, which stops the turn instead of being sent. Effort is never
-silently lowered. An explicit effort tag (`@yolo @high`) may override the preset; the
+The router checks the preset and the final applied effort. For GPT, the standard
+range runs from `none` through `ultra`. Claude accepts `low` through `max` on
+effort-capable models, including `ultra` as an alias for `max`. Grok accepts
+`low` through `xhigh`. A model declared with `reasoning: false` accepts no effort.
+
+**Version differences.** In v0.5.96, the Azure Astra preset uses `ultra` and
+the bundled GPT routes reject `@persistent` for YOLO. In the current source,
+Azure deployments named `gpt-6-astra`, `dev-gpt-6-astra` or `gpt-6.2-astra`
+use `max` and reject `ultra`. Other Azure Astra names still use `ultra`.
+GPT accepts `@persistent` for YOLO only on `gpt-6.3-astra`. Configuring that
+model requires separate account access.
+
+An unsupported pair such as `@grok @yolo @ultra` stops the turn with a reason.
+An explicit effort tag such as `@yolo @high` can override the preset. The
 receipt's `yolo` block records the preset, requested, explicit and applied efforts.
 
-**Effort on continuation.** A YOLO continuation carries an effort only when it was an
-explicit user effort (`explicit_reasoning_effort` in the previous receipt) and the backend
-is unchanged. Persistent effort is also carried across backend changes; an unsupported
-fallback stops instead of silently abandoning persistent mode. Otherwise the current backend's YOLO preset applies: a continuation that moves
-from Grok (`xhigh`) to GPT runs Astra at `ultra`, and one that moves from GPT (`ultra`) to
-Grok runs `xhigh`.
+**Effort on continuation.** Explicit effort normally carries over only on the
+same backend. On a switch, the new backend's preset applies. For example,
+moving from Grok to the default GPT mapping changes `xhigh` to `ultra`.
+The current source carries explicit `persistent` across backend changes and
+stops if the destination cannot honor it.
 
 ## Selection and account behavior
+
+To opt in, set `max_tier: yolo` under `policy` in `~/.agentroute/config.yaml`.
+Check admission before using a real prompt. In a terminal, run the following
+with a configured GPT backend.
+
+```sh
+agentroute doctor
+agentroute test "@gpt @yolo Review the retry plan for a double charge."
+```
+
+Read the details of the `yolo` check. `not admitted` can be a passing check
+because the default policy intentionally blocks YOLO. A preview can still name
+an Astra target when its reason list includes `YOLO_BLOCKED`. The block takes
+precedence. If the check says `admitted`, look for a ready model and effort.
+A simulation cannot verify live account access.
+
+The examples below are **real prompts in routed Codex**. Only use backends you
+have configured. Check `agentroute why` after a turn. Use `@auto continue` to
+return to automatic routing. For ordinary tiers, see [routing](routing.md).
 
 ```text
 @yolo solve this difficult problem
@@ -87,14 +109,11 @@ Grok runs `xhigh`.
   other tier tag or `@auto` exits YOLO.
 - Admission reuses `policy.max_tier`. The default `max` blocks `@yolo` with a visible stop
   message (`YOLO_BLOCKED`, trigger `yolo_admission`); it never runs MAX labeled YOLO.
-- A blocked attempt (not admitted, no eligible route, unavailable pin, missing mapping or
-  unsupported effort) stays visible: the audit row keeps tier `yolo` with
-  `capacity_status: yolo_blocked`, and the receipt's `yolo` block has `status: blocked`,
-  the reason and `attempted_opt_in`, but `opt_in_source: null`. The hook ignores such a
-  row for continuation (previous tier and effort), so the next plain prompt such as
-  `continue` is routed by ordinary FAST–MAX classification. Only a new explicit `@yolo`
-  hits the block again. `yolo_blocked` also avoids the capacity recovery hold that an
-  ordinary `blocked` status would trigger.
+- A blocked first attempt records `capacity_status: yolo_blocked` and the reason
+  in the receipt's `yolo` block. The receipt records the attempted opt-in but leaves
+  `opt_in_source` empty. A plain `continue` then uses ordinary routing. In the
+  current source, a blocked attempt during an existing `persistent` task preserves
+  the earlier opt-in, backend and explicit effort for the next continuation.
 - Unpinned YOLO ranks only `routing.provider_selection.candidates` (the existing admission
   boundary), in every routing mode: eligible GPT, Claude and Grok subscriptions first
   (ordered within the group by task preference, usage and switching scores), then other

@@ -1,5 +1,13 @@
 # Grok backend
 
+Choose **one** path to start. `@grok` uses your signed-in Grok CLI subscription.
+[`@grok-api`](#public-xai-api-key) bills the xAI API account that issued your key.
+The two can coexist. Each provider tag stays selected for follow-ups until you
+switch providers or use `@auto`.
+
+On v0.5.96 the `grok` commands are the same for ordinary setup. See
+[backend command names by version](providers.md#command-names-in-v0596).
+
 ## Subscription login
 
 Install the [official Grok CLI](https://github.com/xai-org/grok-build), run
@@ -10,17 +18,18 @@ agentroute grok install
 agentroute grok status
 ```
 
-Start a new Codex session and select `@grok`. Use `@grok @fast`, `@grok @normal`,
-`@grok @smart`, or `@grok @max` to select a tier; combine with `@high` or `@xhigh`
-to override reasoning. Installation preserves automatic tier routes. To opt in:
+Start a new routed Codex session and try `@grok explain what an idempotency key does`.
+This sends a live request. Add a tier such as `@fast`, `@normal`, `@smart` or `@max`,
+and optionally an effort such as `@high` or `@xhigh`. Installing leaves your automatic
+tier routes alone. To change defaults or adjust a model, choose one command.
 
-```sh
-agentroute backend route normal grok
-# Or route every tier through Grok:
-agentroute backend default grok
-# Change a tier's model using the standard backend command:
-agentroute backend enable grok --fast-model grok-4.7
-```
+| Goal | Terminal command |
+| --- | --- |
+| Route NORMAL work to Grok | `agentroute backend route normal grok` |
+| Route all four standard tiers to Grok | `agentroute backend default grok` |
+| Change only the FAST model | `agentroute backend enable grok --fast-model grok-4.7` |
+
+### Default subscription models
 
 | Tier | Model | Reasoning |
 | --- | --- | --- |
@@ -33,7 +42,8 @@ agentroute backend enable grok --fast-model grok-4.7
 model. Check `grok models` before changing mappings. Reinstall preserves existing
 tier choices and re-enables a previously uninstalled backend.
 
-The catalog declares a **450,000-token context window**. Grok subscription models reject a prompt
+The subscription catalog defaults to **450,000 tokens on main** and **256,000 on v0.5.96**.
+Grok subscription models reject a prompt
 above 500,000 tokens, which was measured with oversized requests to `grok-4.7`, `grok-4.6`,
 `grok-4.5` and `grok-4.7-build-fast`. Codex counts fewer tokens than Grok for the same history
 (about 11% in one session) and compacts at 95% of the window, so the setting leaves headroom. A
@@ -48,17 +58,25 @@ Codex uses local summary compaction for this provider.
 The API route is a separate opt-in backend. `@grok` uses the signed-in flat-rate
 CLI subscription through `https://cli-chat-proxy.grok.com/v1` on local port 8092.
 `@grok-api` uses a public xAI key through `https://api.x.ai/v1` on local port 8093.
-Both can run simultaneously.
+The API path works independently of the Grok CLI subscription installer.
+
+Set `XAI_API_KEY` privately in the current shell, then import it.
 
 ```sh
-# Import from a private environment variable, then remove it from the shell:
 agentroute grok credential-import XAI_API_KEY
+```
+
+After a successful import, remove the shell variable and start the foreground bridge.
+Keep this terminal open while you use the API.
+
+```sh
 unset XAI_API_KEY
 agentroute grok serve --credential api-key
-# In another terminal:
-agentroute grok status --port 8093
-# In Codex, select @grok-api.
 ```
+
+In a second terminal, run `agentroute grok status --port 8093`. Look for a healthy
+bridge in `api-key` mode. This checks local health. Open a new routed Codex session
+there and prefix a prompt with `@grok-api` when you want to send a billable request.
 
 Import registers only `grok-api` / `agentroute-grok-api`, preserving the subscription
 backend, tiers, routing and service. Use `credential-import SOURCE_ENV --port PORT`
@@ -75,7 +93,7 @@ translation, but use separate credentials and usage snapshots. The API snapshot 
 
 API defaults use `grok-4.7` at all tiers with low, medium, high and xhigh reasoning,
 and a backend-specific 500,000-token context. Subscription targets use the
-450,000-token default. Custom target context overrides are preserved. Public
+450,000-token default on main (256,000 on v0.5.96). Custom target context overrides are preserved. Public
 `grok-4.6` and `grok-4.5` are supported; `grok-4.7-build-fast` is subscription-only.
 Verify account access and context limits before overriding them.
 
@@ -98,16 +116,25 @@ unnecessary tools. API function support does not imply support for Codex tool se
 
 ## Subscription capacity monitoring
 
+Start with `agentroute capacity status --no-probe`. With capacity management
+off, you can configure GPT as Grok’s first fallback and set an optional local
+cost ceiling independent of the subscription allowance.
+
+```sh
+agentroute capacity fallback grok gpt
+agentroute capacity budget grok --daily 10
+agentroute capacity status --no-probe
+```
+
+Check the [full fallback chain](usage.md#set-a-quota-policy-and-a-fallback).
+Conversation history can reach providers beyond GPT, and API charges may apply.
+Once you approve all destinations, enable capacity management for all backends.
+The command below uses the default thresholds.
+
 ```sh
 agentroute capacity enable
 agentroute capacity status
 agentroute capacity status --json
-agentroute capacity status --no-probe
-
-# Permit automatic routes to leave Grok at the configured capacity threshold:
-agentroute capacity fallback grok gpt
-# Optional local cost-estimate ceiling, independent of the subscription allowance:
-agentroute capacity budget grok --daily 10
 ```
 
 The subscription mode appears in the standard backend capacity table and JSON with used/remaining
@@ -177,7 +204,9 @@ For foreground operation:
 agentroute grok serve --grok-binary /absolute/path/to/grok
 ```
 
-For a gateway-managed subscription bridge, set `backends.grok.api_key_env` to
+### Gateway authentication on main only
+
+For a [gateway-managed subscription bridge](gateway.md), set `backends.grok.api_key_env` to
 `AGENTROUTE_GROK_SUBSCRIPTION_BRIDGE_KEY` in the gateway's AgentRoute config
 and use `authorization` for `backends.grok.api_key_header`. Point
 `backends.grok.base_url` at the loopback bridge's `/v1` URL. Import a
@@ -197,6 +226,8 @@ flag, `POST /v1/responses`, `GET /usage`, and `GET /v1/models` require
 `Authorization: Bearer <key>`, and `GET /healthz` remains available for health
 checks. The current capacity probe sends no bearer to `/usage`, so it cannot
 refresh subscription allowance through a protected bridge.
+
+### Subscription service troubleshooting
 
 The installed service uses the absolute CLI path discovered during installation.
 It carries explicit `GROK_HOME`, `GROK_AUTH_PATH`, and `AGENTROUTE_HOME` overrides
