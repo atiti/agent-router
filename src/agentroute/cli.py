@@ -2614,6 +2614,30 @@ def backend_status_command(
     )
 
 
+@backend_app.command("review-model")
+def backend_review_model_command(
+    name: str = typer.Argument(..., help="Configured backend name."),
+    model: str | None = typer.Argument(
+        None, help="Model that reviews approvals; omit to show it, or use 'default' to reset."
+    ),
+) -> None:
+    """Show or change the model that reviews approval requests for a backend."""
+    config = load_config()
+    name = name.lower()
+    if name not in config.backends:
+        raise typer.BadParameter(f"unknown backend: {name}")
+    if name == "gpt":
+        raise typer.BadParameter("the ChatGPT subscription always uses Codex's own reviewer")
+    backend = config.backends[name]
+    if model is None:
+        console.print(f"{name}: {effective_review_model(config, name)}")
+        return
+    backend.review_model = None if model == "default" else model
+    save_config(config)
+    path, _ = sync_codex_providers(config)
+    console.print(f"{name}: {effective_review_model(config, name)}; synced {path}")
+
+
 @backend_app.command("sync")
 def backend_sync_command() -> None:
     """Synchronize enabled non-secret providers into Codex configuration."""

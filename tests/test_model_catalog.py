@@ -73,6 +73,7 @@ def test_installed_catalog_aliases_exact_commit_and_keeps_root_config(tmp_path, 
         **original["models"][0],
         "slug": "dev-gpt-6-luna",
         "display_name": "dev-gpt-6-luna",
+        "auto_review_model_override": "dev-gpt-6-luna",
     }
 
 
@@ -467,6 +468,7 @@ def test_new_account_model_can_back_routed_alias_without_bundled_descriptor(
     assert models["dev-gpt-6.1-terra"] == {
         **terra, "slug": "dev-gpt-6.1-terra", "display_name": "dev-gpt-6.1-terra",
         "context_window": 1_050_000, "max_context_window": 1_050_000,
+        "auto_review_model_override": "gpt-5-mini",
         "auto_compact_token_limit": None,
     }
     assert "unconfigured-model" not in models
@@ -478,3 +480,21 @@ def test_new_account_model_can_back_routed_alias_without_bundled_descriptor(
     persisted = {m["slug"]: m for m in json.loads(path.read_text())["models"]}
     assert persisted["gpt-6.1-terra"] == raised
     assert persisted["dev-gpt-6.1-terra"]["supports_search_tool"] is True
+
+
+def test_routed_models_get_their_configured_reviewer(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setattr("agentroute.providers._installed_codex_catalog", lambda source: {
+        "models": [
+            {"slug": "gpt-6-luna", "context_window": 42, "max_context_window": 42},
+            {"slug": "deepseek-flash", "context_window": 10, "max_context_window": 10},
+        ]
+    })
+    config = default_config()
+    backend = config.backends["deepseek"]
+    backend.enabled = True
+    backend.review_model = "deepseek-v4-pro"
+    path = refresh_launch_catalog(config)
+    by_slug = {m["slug"]: m for m in json.loads(path.read_text())["models"]}
+    assert by_slug["deepseek-flash"]["auto_review_model_override"] == "deepseek-v4-pro"
+    assert by_slug["gpt-6-luna"].get("auto_review_model_override") is None

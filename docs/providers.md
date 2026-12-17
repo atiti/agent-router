@@ -184,7 +184,11 @@ automatic reviewer. Codex retains local sandbox and approval authority.
 API backends normally use their FAST model at low effort for automatic approval reviews,
 independent of the worker tier. The reviewer stays on the same backend. Check the
 **Reviewer** column in `agentroute backend list` or specify `--review-model MODEL` when
-adding or enabling a backend. Guardian still enforces the local review policy.
+adding or enabling a backend. Change it later with `agentroute backend review-model NAME MODEL`
+(`default` resets it, and omitting MODEL shows the current one). Start a new session to pick it
+up. AgentRoute writes the choice into the generated model catalog so Codex stops asking a
+provider for the OpenAI-only `codex-auto-review` name. Guardian still enforces the local review
+policy.
 
 ### Tune effort and roll out new settings
 
