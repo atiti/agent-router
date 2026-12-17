@@ -391,7 +391,10 @@ def _write_model_catalog(
         for target in _backend_model_targets(backend)
         if (capabilities := model_capabilities(config, name, target.model))
     )
-    if not aliases and not claude_models and not has_routed_limits:
+    has_review_models = any(
+        backend.review_model for name, backend in routed_backends if name != "gpt"
+    )
+    if not aliases and not claude_models and not has_routed_limits and not has_review_models:
         return None
     catalog = _installed_codex_catalog(source)
     if catalog is None:
@@ -551,6 +554,16 @@ def _write_model_catalog(
             catalog["models"].append(model)
             known_slugs.add(slug)
             by_slug[slug] = model
+    # Codex asks the catalog which model reviews approvals for a routed model.
+    # Without this, the reviewer keeps its OpenAI name, which other providers reject.
+    # Entries shared with the ChatGPT account keep its reviewer.
+    for backend_name, backend in routed_backends:
+        if backend_name == "gpt":
+            continue
+        reviewer = effective_review_model(config, backend_name)
+        for target in _backend_model_targets(backend):
+            if target.model in by_slug and target.model not in account_slugs:
+                by_slug[target.model]["auto_review_model_override"] = reviewer
     # An alternate config (including a test fixture) must never overwrite the
     # catalog used by another config or by running Desktop/CLI sessions.
     path = _launch_model_catalog_path(config_path)

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fix automatic approval reviews on routed providers such as DeepSeek, which rejected the
+  OpenAI-only `codex-auto-review` model name. The generated model catalog now names each
+  backend's reviewer, and `agentroute backend review-model NAME [MODEL]` shows or changes it.
+
 - Continue existing Claude conversations after switching profiles or renewing a login. The bridge
   keeps messages and tool history, replays signed reasoning only for the matching account scope,
   and no longer stops with "account identity changed; start a new conversation".
