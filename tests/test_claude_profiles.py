@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ from agentroute.claude_bridge import CredentialError
 from agentroute.claude_profiles import (
     ProfileCredential,
     profile_account_identity,
+    profile_login_lock,
     profile_scope,
     profile_status,
     profile_usage_path,
@@ -57,6 +59,39 @@ def test_profile_identity_tracks_account_not_rotating_tokens(tmp_path):
     metadata_path.write_text(json.dumps(metadata))
     assert profile_account_identity(profile) != account_a
     assert profile_scope("second", profile) != scope_a
+
+
+@pytest.mark.skipif(os.name == "nt", reason="requires POSIX file locking")
+def test_profile_credential_refuses_token_reads_during_managed_login(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTROUTE_HOME", str(tmp_path / "agentroute"))
+    profile = ClaudeSubscriptionProfile(config_dir=str(tmp_path / "second"))
+    credential = ProfileCredential("second", profile)
+    monkeypatch.setattr(credential, "_read_keychain", lambda: pytest.fail("read during login"))
+
+    with profile_login_lock(profile, login=True), pytest.raises(
+        CredentialError, match="sign-in or credential refresh is in progress"
+    ):
+        credential.token()
+
+
+def test_profile_credential_rejects_an_account_change_during_token_read(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTROUTE_HOME", str(tmp_path / "agentroute"))
+    metadata = tmp_path / ".claude.json"
+    old_account = {"accountUuid": "old", "organizationUuid": "org"}
+    metadata.write_text(json.dumps({"oauthAccount": old_account}))
+    credential = ProfileCredential(
+        "second", ClaudeSubscriptionProfile(config_dir=str(tmp_path))
+    )
+
+    def swap_account():
+        metadata.write_text(
+            json.dumps({"oauthAccount": {**old_account, "accountUuid": "new"}})
+        )
+        return {"claudeAiOauth": {"accessToken": "other", "expiresAt": 4_000_000_000_000}}
+
+    monkeypatch.setattr(credential, "_read_keychain", swap_account)
+    with pytest.raises(CredentialError, match="login changed"):
+        credential.token()
 
 
 def test_missing_profile_identity_is_reported_as_unverified(tmp_path):
@@ -265,3 +300,59 @@ def test_failed_profile_login_does_not_rotate_auth_generation(tmp_path, monkeypa
     assert (
         load_config(config_path).claude_subscriptions.profiles["second"].auth_generation == original
     )
+
+
+def test_profile_credential_ignores_unreadable_metadata_during_a_token_read(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("AGENTROUTE_HOME", str(tmp_path / "agentroute"))
+    metadata = tmp_path / ".claude.json"
+    metadata.write_text(
+        json.dumps({"oauthAccount": {"accountUuid": "same", "organizationUuid": "org"}})
+    )
+    credential = ProfileCredential(
+        "second", ClaudeSubscriptionProfile(config_dir=str(tmp_path))
+    )
+    monkeypatch.setattr("agentroute.claude_profiles.time.sleep", lambda _seconds: None)
+
+    def read_while_claude_code_rewrites_its_metadata():
+        metadata.write_text("")
+        return {"claudeAiOauth": {"accessToken": "kept", "expiresAt": 4_000_000_000_000}}
+
+    monkeypatch.setattr(credential, "_read_keychain", read_while_claude_code_rewrites_its_metadata)
+
+    assert credential.token() == "kept"
+    credential._check_account_identity()
+
+
+def test_profile_account_identity_retries_a_partial_metadata_write(tmp_path, monkeypatch):
+    metadata = tmp_path / ".claude.json"
+    complete = json.dumps({"oauthAccount": {"accountUuid": "same", "organizationUuid": "org"}})
+    metadata.write_text(complete)
+    profile = ClaudeSubscriptionProfile(config_dir=str(tmp_path))
+    expected = profile_account_identity(profile)
+    assert expected is not None
+
+    metadata.write_text(complete[:20])
+    monkeypatch.setattr(
+        "agentroute.claude_profiles.time.sleep", lambda _seconds: metadata.write_text(complete)
+    )
+
+    assert profile_account_identity(profile) == expected
+
+
+@pytest.mark.skipif(os.name == "nt", reason="requires POSIX file locking")
+def test_profile_login_reports_a_busy_credential_lock(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTROUTE_CONFIG", str(tmp_path / "config.yaml"))
+    monkeypatch.setenv("AGENTROUTE_HOME", str(tmp_path / "agentroute"))
+    runner.invoke(app, ["bridge", "profile", "add", "second"])
+    profile = load_config(tmp_path / "config.yaml").claude_subscriptions.profiles["second"]
+    monkeypatch.setattr("agentroute.claude_profile_cli.shutil.which", lambda _: "/bin/claude")
+
+    with profile_login_lock(profile), patch("agentroute.claude_profile_cli.subprocess.run") as run:
+        result = runner.invoke(app, ["bridge", "profile", "login", "second"])
+
+    assert result.exit_code == 1
+    assert "retry shortly" in result.output
+    assert "Traceback" not in result.output
+    run.assert_not_called()

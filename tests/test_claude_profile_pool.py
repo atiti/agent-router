@@ -48,18 +48,6 @@ def _pool(monkeypatch, config, tmp_path, snapshots=None):
             profile_name=name,
             profile_scope=profile_scope(name, profile),
             account_identity=identity(profile),
-            legacy_profile_digests=tuple(
-                sorted(
-                    {
-                        hashlib.sha256(name.encode()).hexdigest()[:16],
-                        *(
-                            [hashlib.sha256(b"claude-code").hexdigest()[:16]]
-                            if name == "default"
-                            else []
-                        ),
-                    }
-                )
-            ),
             mode="claude-code",
             _read_keychain=lambda: {"claudeAiOauth": {"refreshToken": "present"}},
         ),
@@ -108,27 +96,41 @@ def test_pool_keeps_thread_sticky_when_active_profile_changes(monkeypatch, tmp_p
     assert restarted.select(body, {}).profile_name == "second"
 
 
-def test_pool_rejects_a_sticky_thread_after_profile_identity_changes(monkeypatch, tmp_path):
+def test_pool_commits_new_identity_only_after_acceptance(tmp_path, monkeypatch):
     config = default_config()
+    directory = tmp_path / "second"
+    directory.mkdir()
+    metadata = directory / ".claude.json"
+
+    def change_account(account):
+        metadata.write_text(json.dumps({
+            "oauthAccount": {"accountUuid": account, "organizationUuid": "org"}
+        }))
+
+    change_account("old")
     config.claude_subscriptions.active_profile = "second"
     config.claude_subscriptions.profiles["second"] = ClaudeSubscriptionProfile(
-        config_dir="/tmp/second-claude", auth_generation="login-1", priority=1
+        config_dir=str(directory), auth_generation="login-1", priority=1
     )
-    pool = _pool(monkeypatch, config, tmp_path)
-    identities = {"/tmp/second-claude": "account-a"}
-    monkeypatch.setattr(
-        "agentroute.claude_profile_pool.profile_account_identity",
-        lambda profile: identities.get(profile.config_dir, "default-account"),
-    )
+    monkeypatch.setattr("agentroute.claude_profile_pool.load_config", lambda: config)
+    path = tmp_path / "affinity.json"
+    pool = ClaudeProfilePool(affinity_path=path)
     body = {"client_metadata": {"thread_id": "thread-1"}}
-    selected = pool.select(body, {})
-    assert selected.profile_name == "second"
-    selected.account_identity = "account-a"
-    pool.mark_started(body, {}, selected)
-    identities["/tmp/second-claude"] = "account-b"
+    old = pool.select(body, {})
+    pool.mark_started(body, {}, old)
 
-    with pytest.raises(ProfileIdentityChangedError, match="start a new conversation"):
-        pool.select(body, {})
+    change_account("new")
+    new = pool.select(body, {})
+    assert new.profile_name == "second"
+    assert new.account_identity != old.account_identity
+    assert ClaudeProfilePool(affinity_path=path)._threads == pool._threads
+    assert next(iter(pool._threads.values())) == ("second", old.account_identity, True)
+
+    pool.mark_started(body, {}, new)
+    pool.mark_started(body, {}, old)  # a late response from the superseded login
+    assert next(iter(ClaudeProfilePool(affinity_path=path)._threads.values())) == (
+        "second", new.account_identity, True
+    )
 
 
 def test_pool_follows_account_bound_reasoning_after_restart(monkeypatch, tmp_path):
@@ -155,59 +157,19 @@ def test_pool_follows_account_bound_reasoning_after_restart(monkeypatch, tmp_pat
 
 @pytest.mark.parametrize(
     ("profile_name", "legacy_scope"),
-    [("default", "claude-code"), ("default", "default"), ("second", "second")],
-)
-def test_pool_migrates_legacy_reasoning_to_its_profile(
-    monkeypatch, tmp_path, profile_name, legacy_scope
-):
-    config = default_config()
-    if profile_name == "second":
-        config.claude_subscriptions.profiles["second"] = ClaudeSubscriptionProfile(
-            config_dir="/tmp/second-claude", auth_generation="login-1", priority=1
-        )
-    pool = _pool(monkeypatch, config, tmp_path)
-    legacy_profile = hashlib.sha256(legacy_scope.encode()).hexdigest()[:16]
-    item = {
-        "type": "reasoning",
-        "encrypted_content": REASONING_ITEM_PREFIX
-        + base64.urlsafe_b64encode(
-            json.dumps({"profile": legacy_profile, "prefix": "ignored"}).encode()
-        ).decode(),
-    }
-
-    selected = pool.select({"input": [item]}, {})
-
-    assert selected.profile_name == profile_name
-    assert legacy_profile in selected.legacy_profile_digests
-
-
-def test_pool_rejects_ambiguous_legacy_scope_for_claude_code_named_profile(monkeypatch, tmp_path):
-    config = default_config()
-    config.claude_subscriptions.profiles["claude-code"] = ClaudeSubscriptionProfile(
-        config_dir="/tmp/claude-code-profile", auth_generation="login-1", priority=1
-    )
-    pool = _pool(monkeypatch, config, tmp_path)
-    legacy_profile = hashlib.sha256(b"claude-code").hexdigest()[:16]
-    item = {
-        "type": "reasoning",
-        "encrypted_content": REASONING_ITEM_PREFIX
-        + base64.urlsafe_b64encode(json.dumps({"profile": legacy_profile}).encode()).decode(),
-    }
-
-    with pytest.raises(ProfileIdentityChangedError, match="legacy Claude conversation scope"):
-        pool.select({"input": [item]}, {})
-
-
-@pytest.mark.parametrize(
-    ("profile_name", "legacy_scope"),
     [("default", "claude-code"), ("second", "second")],
 )
-def test_legacy_reasoning_is_replayed_for_its_selected_profile(profile_name, legacy_scope):
+def test_legacy_name_only_reasoning_is_omitted(profile_name, legacy_scope):
     body = {
         "model": "claude-haiku-5-5",
         "instructions": "Be concise.",
         "tools": [],
-        "input": [{"type": "message", "role": "user", "content": "Continue."}],
+        "input": [
+            {
+                "type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": "Continue."}],
+            },
+        ],
     }
     envelope = {
         "profile": hashlib.sha256(legacy_scope.encode()).hexdigest()[:16],
@@ -232,7 +194,6 @@ def test_legacy_reasoning_is_replayed_for_its_selected_profile(profile_name, leg
         body,
         mode="claude-code",
         profile_scope=f"{profile_name}:current-generation:directory:account",
-        legacy_profile_digests=(hashlib.sha256(legacy_scope.encode()).hexdigest()[:16],),
     )
     replayed = [
         block
@@ -241,7 +202,8 @@ def test_legacy_reasoning_is_replayed_for_its_selected_profile(profile_name, leg
         if block.get("type") == "thinking"
     ]
 
-    assert replayed == [envelope["block"]]
+    assert replayed == []
+    assert payload["messages"][0]["content"] == [{"type": "text", "text": "Continue."}]
 
 
 def test_pool_marks_thread_affinity_only_after_upstream_starts(monkeypatch, tmp_path):
@@ -285,35 +247,8 @@ def test_pool_never_evicts_existing_thread_affinity(monkeypatch, tmp_path):
     assert restarted.select(first, {}).profile_name == "default"
 
 
-def test_pool_rejects_reasoning_after_same_store_changes_accounts(tmp_path, monkeypatch):
-    directory = tmp_path / "second"
-    directory.mkdir()
-    (directory / ".claude.json").write_text(
-        json.dumps({"oauthAccount": {"accountUuid": "account-b", "organizationUuid": "org"}})
-    )
-    profile = ClaudeSubscriptionProfile(
-        config_dir=str(directory), auth_generation="login-1", priority=1
-    )
-    config = default_config()
-    config.claude_subscriptions.profiles["second"] = profile
-    monkeypatch.setattr("agentroute.claude_profile_pool.load_config", lambda: config)
-    stale_scope = hashlib.sha256(
-        profile_scope("second", profile, "account-a").encode()
-    ).hexdigest()[:16]
-    item = {
-        "type": "reasoning",
-        "encrypted_content": REASONING_ITEM_PREFIX
-        + base64.urlsafe_b64encode(
-            json.dumps({"profile": stale_scope, "profile_name": "second"}).encode()
-        ).decode(),
-    }
-
-    with pytest.raises(ProfileIdentityChangedError, match="start a new conversation"):
-        ClaudeProfilePool().select({"input": [item]}, {})
-
-
 @pytest.mark.parametrize("profile_state", ["removed", "disabled"])
-def test_pool_rejects_reasoning_from_unavailable_profile(monkeypatch, tmp_path, profile_state):
+def test_pool_ignores_history_from_unavailable_profile(monkeypatch, tmp_path, profile_state):
     config = default_config()
     second = ClaudeSubscriptionProfile(
         config_dir="/tmp/second-claude", auth_generation="login-1", priority=1
@@ -331,13 +266,13 @@ def test_pool_rejects_reasoning_from_unavailable_profile(monkeypatch, tmp_path, 
         ).decode(),
     }
 
-    with pytest.raises(
-        ProfileIdentityChangedError, match="re-enable it or start a new conversation"
-    ):
-        pool.select({"input": [item]}, {})
+    assert pool.select({"input": [item]}, {}).profile_name == "default"
+    expected = "unavailable" if profile_state == "removed" else "disabled"
+    with pytest.raises(ProfileIdentityChangedError, match=expected):
+        pool.select({"model": model_for_profile("claude-haiku-5-5", "second"), "input": [item]}, {})
 
 
-def test_pool_rejects_oversized_reasoning_item(monkeypatch, tmp_path):
+def test_pool_ignores_oversized_reasoning_item(monkeypatch, tmp_path):
     config = default_config()
     pool = _pool(monkeypatch, config, tmp_path)
     item = {
@@ -345,8 +280,7 @@ def test_pool_rejects_oversized_reasoning_item(monkeypatch, tmp_path):
         "encrypted_content": REASONING_ITEM_PREFIX + "x" * MAX_REASONING_ITEM_CHARS,
     }
 
-    with pytest.raises(ProfileIdentityChangedError, match="safe replay limit"):
-        pool.select({"input": [item]}, {})
+    assert pool.select({"input": [item]}, {}).profile_name == "default"
 
 
 def test_multiple_thinking_blocks_replay_with_each_prior_response_item():
@@ -465,6 +399,23 @@ def test_pool_honors_manual_profile_without_failover_and_keeps_it_thread_sticky(
     assert resumed.select(
         {"client_metadata": body["client_metadata"]}, {}
     ).profile_name == "default"
+
+
+def test_late_accepted_request_cannot_undo_a_newer_profile_switch(monkeypatch, tmp_path):
+    config = default_config()
+    config.claude_subscriptions.profiles["second"] = ClaudeSubscriptionProfile(
+        config_dir="/tmp/second-claude", auth_generation="login-1", priority=1
+    )
+    pool = _pool(monkeypatch, config, tmp_path)
+    body = {"client_metadata": {"thread_id": "out-of-order"}}
+    original = pool.select(body, {})
+    switched = {**body, "model": model_for_profile("claude-haiku-5-5", "second")}
+    latest = pool.select(switched, {})
+
+    pool.mark_started(switched, {}, latest, order=2)
+    pool.mark_started(body, {}, original, order=1)
+
+    assert pool.select(body, {}).profile_name == "second"
 
 
 def test_pool_can_rotate_a_pending_thread_after_first_request_is_rate_limited(

@@ -1935,7 +1935,6 @@ def test_http_bridge_selects_a_profile_and_records_its_usage(bridge_server, tmp_
             profile_name=name,
             profile_scope=profile_scope(name, profile),
             account_identity=identity,
-            legacy_profile_digests=(hashlib.sha256(name.encode()).hexdigest()[:16],),
             usage_path=profile_usage_path(name, identity),
             _read_keychain=lambda: {"claudeAiOauth": {"refreshToken": "available"}},
         )
@@ -2095,8 +2094,13 @@ def test_http_bridge_selects_a_profile_and_records_its_usage(bridge_server, tmp_
     BridgeHandler.credentials = ClaudeProfilePool()
     fourth_body = {
         **third_body, "model": "claude-haiku-5-5",
-        "input": [*third_body["input"], default_reasoning,
-                  {"type": "message", "role": "user", "content": "resume"}],
+        "input": [
+            *third_body["input"], default_reasoning,
+            {
+                "type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": "resume"}],
+            },
+        ],
     }
     assert "event: response.completed" in post(fourth_body)
     assert streams[-1][0].profile_name == "default"
@@ -2104,6 +2108,22 @@ def test_http_bridge_selects_a_profile_and_records_its_usage(bridge_server, tmp_
     assert [block["signature"] for block in blocks if block["type"] == "thinking"] == [
         "sig-default"
     ]
+
+    # Reauthentication changes the scope even when the account UUID is unchanged.
+    config.claude_subscriptions.profiles["second"].auth_generation = "login-2"
+    renewed_body = {
+        **fourth_body, "model": "claude-haiku-5-5@agentroute-profile-second",
+    }
+    assert "event: response.completed" in post(renewed_body)
+    assert streams[-1][0].profile_name == "second"
+    blocks = [block for msg in streams[-1][1]["messages"] for block in msg["content"]]
+    assert not any(block["type"] == "thinking" for block in blocks)
+    assert any(block.get("text") == "first" for block in blocks)
+    assert any(block.get("text") == "resume" for block in blocks)
+    assert any(block.get("type") == "tool_use" for block in blocks)
+    assert any(block.get("type") == "tool_result" for block in blocks)
+    assert "event: response.completed" in post(fourth_body)
+    assert streams[-1][0].profile_name == "second"
 
 
 @pytest.mark.parametrize("ping", [False, True])

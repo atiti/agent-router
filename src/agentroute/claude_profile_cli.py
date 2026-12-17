@@ -13,7 +13,8 @@ from rich.console import Console
 from rich.table import Table
 
 from .capacity import local_time_description
-from .claude_profiles import profile_directory, profile_status
+from .claude_bridge import CredentialError
+from .claude_profiles import profile_directory, profile_login_lock, profile_status
 from .config import ClaudeSubscriptionProfile, agentroute_home, load_config, save_config
 
 app = typer.Typer(no_args_is_help=True, help="Manage isolated Claude subscriptions.")
@@ -71,11 +72,16 @@ def login(name: str) -> None:
         env.pop(key, None)
     if profile.config_dir:
         env["CLAUDE_CONFIG_DIR"] = str(profile_directory(profile))
-    result = subprocess.run([executable, "auth", "login", "--claudeai"], env=env)
-    if result.returncode:
-        raise typer.Exit(result.returncode)
-    profile.auth_generation = uuid.uuid4().hex
-    save_config(config)
+    try:
+        with profile_login_lock(profile, login=True):
+            result = subprocess.run([executable, "auth", "login", "--claudeai"], env=env)
+            if result.returncode:
+                raise typer.Exit(result.returncode)
+            profile.auth_generation = uuid.uuid4().hex
+            save_config(config)
+    except CredentialError as exc:
+        console.print(f"Cannot sign in {name} right now: {exc}.")
+        raise typer.Exit(1) from exc
     usage = profile_status(config, name)
     if usage["error"]:
         console.print(f"Signed in {name}; live quota read unavailable: {usage['error']}")
