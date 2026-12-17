@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Continue existing Claude conversations after switching profiles or renewing a login. The bridge
+  keeps messages and tool history, replays signed reasoning only for the matching account scope,
+  and no longer stops with "account identity changed; start a new conversation".
+
 - See [all five tiers](README.md) on one checkout incident. Run the
   [Developer and Business demo](examples/presets/README.md#run-the-demo). Compare
   [custom and bundled models](docs/routing.md#provider-models), interpret

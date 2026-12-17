@@ -181,10 +181,14 @@ accepted account across restarts unless explicitly switched or automatically fai
 The bridge persists hashed thread IDs and account identities after Claude accepts the first request.
 Failed first requests do not occupy an affinity slot. It keeps up to 7,000 thread assignments; when
 full, it preserves recorded routes and rejects unrecorded thread assignments instead of silently
-changing an old thread's account. Reasoning items from earlier AgentRoute versions continue on the
-matching profile; if a profile named `claude-code` makes a legacy scope ambiguous, start a new
-conversation.
-An identity change requires a new conversation and `agentroute account login NAME --provider claude`.
+changing an old thread's account. Every successful `agentroute account login` gives the profile a
+new replay scope, even when you sign in to the same account, and conversations created before
+scoped reasoning existed have no scope to match. An existing conversation always continues with its
+messages and tool history. The bridge replays signed reasoning only when its saved account scope
+and history prefix match the current request, and otherwise sends the transcript without it, so
+switching or renewing a profile never requires a new conversation. While `agentroute account login`
+runs for a profile, requests on that profile fail with a retry message instead of using a
+half-updated credential.
 
 Conversations use automatic account selection by default. After `agentroute account list --provider claude`
 records current readings, AgentRoute routes requests away from a profile with a fresh 100% quota

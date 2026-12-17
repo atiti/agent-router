@@ -8,6 +8,8 @@ import re
 import tempfile
 import time
 import unicodedata
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +29,8 @@ PROFILE_MODEL_MARKER = "@agentroute-profile-"
 PROFILE_MODEL_SUFFIX = re.compile(
     r"^(?P<model>.+)@agentroute-profile-(?P<profile>[a-z][a-z0-9-]{0,31})$"
 )
+IDENTITY_READ_ATTEMPTS = 3
+IDENTITY_READ_RETRY_SECONDS = 0.05
 
 
 def model_for_profile(model: str, name: str) -> str:
@@ -46,14 +50,49 @@ def profile_directory(profile: ClaudeSubscriptionProfile) -> Path:
     return Path(profile.config_dir).expanduser() if profile.config_dir else Path.home() / ".claude"
 
 
+@contextmanager
+def profile_login_lock(
+    profile: ClaudeSubscriptionProfile, *, login: bool = False
+) -> Iterator[None]:
+    """Keep AgentRoute credential reads and managed Claude Code logins separate."""
+    if os.name == "nt":
+        yield
+        return
+
+    import fcntl
+
+    directory = profile_directory(profile).resolve()
+    store = hashlib.sha256(os.fsencode(directory)).hexdigest()
+    locks = usage_state_path().parent / "claude-login-locks"
+    locks.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (locks / store).open("a") as lock:
+        mode = fcntl.LOCK_EX if login else fcntl.LOCK_SH
+        try:
+            fcntl.flock(lock, mode | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise CredentialError(
+                "Claude profile sign-in or credential refresh is in progress; retry shortly"
+            ) from exc
+        yield
+
+
 def profile_account_identity(profile: ClaudeSubscriptionProfile) -> str | None:
     """Read stable account UUIDs from Claude Code's global config, never OAuth tokens."""
     metadata_path = profile_directory(profile) / ".claude.json"
     if not profile.config_dir:
         metadata_path = Path.home() / ".claude.json"
-    try:
-        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    metadata = None
+    for attempt in range(IDENTITY_READ_ATTEMPTS):
+        try:
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            break
+        except OSError:
+            return None
+        except ValueError:
+            # Claude Code rewrites this file while running, so a read can land mid-write.
+            if attempt + 1 < IDENTITY_READ_ATTEMPTS:
+                time.sleep(IDENTITY_READ_RETRY_SECONDS)
+    if metadata is None:
         return None
     account = metadata.get("oauthAccount") if isinstance(metadata, dict) else None
     if not isinstance(account, dict):
@@ -104,13 +143,42 @@ class ProfileCredential(ClaudeCodeCredential):
         self.profile_name = name
         self.account_identity = profile_account_identity(profile)
         self.profile_scope = profile_scope(name, profile, self.account_identity)
-        legacy_digests = {hashlib.sha256(name.encode()).hexdigest()[:16]}
-        if name == "default":
-            legacy_digests.add(hashlib.sha256(b"claude-code").hexdigest()[:16])
-        self.legacy_profile_digests = tuple(sorted(legacy_digests))
+        self._profile = profile
         self.directory = directory
         self.usage_path = profile_usage_path(name, self.account_identity, profile.auth_generation)
         self._file_store = platform.system() != "Darwin"
+
+    def _check_account_identity(self) -> None:
+        if self.account_identity is None:
+            return
+        # An unreadable metadata file is not evidence of a login change. Only a
+        # different, readable identity means the credential no longer matches.
+        current = profile_account_identity(self._profile)
+        if current is not None and current != self.account_identity:
+            raise CredentialError(
+                f"Claude login changed while using profile {self.profile_name}; retry the request"
+            )
+
+    def token(self) -> str:
+        # Keep the token and the signed-history scope on the same account even
+        # when Claude Code updates its local credentials during a request.
+        with profile_login_lock(self._profile):
+            self._check_account_identity()
+            token = super().token()
+            self._check_account_identity()
+            return token
+
+    def refresh_now(self) -> None:
+        with profile_login_lock(self._profile):
+            self._check_account_identity()
+            super().refresh_now()
+
+    def current_token(self) -> str:
+        with profile_login_lock(self._profile):
+            self._check_account_identity()
+            token = super().current_token()
+            self._check_account_identity()
+            return token
 
     def _read_keychain(self) -> dict[str, Any]:
         if platform.system() == "Darwin":
@@ -144,6 +212,7 @@ class ProfileCredential(ClaudeCodeCredential):
         return payload
 
     def _write_keychain(self, payload: dict[str, Any]) -> None:
+        self._check_account_identity()
         if not self._file_store:
             super()._write_keychain(payload)
             return

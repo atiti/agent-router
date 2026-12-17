@@ -32,7 +32,6 @@ from .config import ClaudeSubscriptionProfile, load_config
 from .context_profile import request_identity
 
 MAX_THREAD_AFFINITY = 7_000
-LEGACY_DEFAULT_PROFILE_DIGEST = hashlib.sha256(b"claude-code").hexdigest()[:16]
 
 
 class ClaudeProfilePool:
@@ -47,6 +46,7 @@ class ClaudeProfilePool:
             affinity_path or usage_state_path().parent / "claude-profile-affinity.json"
         )
         self._threads = self._load_threads()
+        self._accepted_order: dict[str, int] = {}
 
     def _load_threads(self) -> OrderedDict[str, tuple[str, str, bool]]:
         try:
@@ -166,87 +166,25 @@ class ClaudeProfilePool:
                 "re-enable it or choose another profile"
             )
 
-        known_scopes = {
-            hashlib.sha256(profile_scope(name, profile).encode()).hexdigest()[:16]: name
-            for name, profile in eligible
-        }
-        legacy_scopes = {
-            hashlib.sha256(name.encode()).hexdigest()[:16]: name for name, _profile in eligible
-        }
-        legacy_scope_ambiguous = "claude-code" in profiles
-        if legacy_scope_ambiguous:
-            legacy_scopes.pop(LEGACY_DEFAULT_PROFILE_DIGEST, None)
-        else:
-            legacy_scopes[LEGACY_DEFAULT_PROFILE_DIGEST] = "default"
-        requested = None
-        for item in body.get("input") or []:
-            if not isinstance(item, dict) or item.get("type") != "reasoning":
-                continue
-            encoded = item.get("encrypted_content")
-            if not isinstance(encoded, str) or not encoded.startswith(REASONING_ITEM_PREFIX):
-                continue
-            if len(encoded) > MAX_REASONING_ITEM_CHARS:
-                raise ProfileIdentityChangedError(
-                    "Claude reasoning item exceeds the safe replay limit; start a new conversation"
-                )
-            try:
-                envelope = json.loads(
-                    base64.urlsafe_b64decode(encoded.removeprefix(REASONING_ITEM_PREFIX))
-                )
-            except (ValueError, json.JSONDecodeError):
-                raise ProfileIdentityChangedError(
-                    "Claude reasoning item is invalid; start a new conversation"
-                ) from None
-            hinted_name = envelope.get("profile_name") if isinstance(envelope, dict) else None
-            legacy_digest = envelope.get("profile") if isinstance(envelope, dict) else None
-            legacy_name = (
-                isinstance(envelope, dict)
-                and not isinstance(hinted_name, str)
-                and isinstance(legacy_digest, str)
-                and legacy_scopes.get(legacy_digest)
-            )
-            if legacy_name:
-                hinted_name = legacy_name
-            elif not isinstance(hinted_name, str) or hinted_name not in profiles:
-                if legacy_scope_ambiguous and legacy_digest == LEGACY_DEFAULT_PROFILE_DIGEST:
-                    raise ProfileIdentityChangedError(
-                        "legacy Claude conversation scope is ambiguous; start a new conversation"
-                    )
-                raise ProfileIdentityChangedError(
-                    "Claude profile that produced this reasoning item is unavailable; "
-                    "re-enable it or start a new conversation"
-                )
-            profile = profiles[hinted_name]
-            if not profile.enabled:
-                raise ProfileIdentityChangedError(
-                    f"Claude profile {hinted_name} is disabled; "
-                    "re-enable it or start a new conversation"
-                )
-            current_scope = hashlib.sha256(
-                profile_scope(hinted_name, profile).encode()
-            ).hexdigest()[:16]
-            if not legacy_name and envelope.get("profile") != current_scope:
-                raise ProfileIdentityChangedError(
-                    f"Claude account identity changed for profile {hinted_name}; "
-                    "start a new conversation"
-                )
-            if not legacy_name and envelope["profile"] not in known_scopes:
-                raise ProfileIdentityChangedError(
-                    "Claude profile that produced this reasoning item is unavailable; "
-                    "re-enable it or start a new conversation"
-                )
-            # A resumed transcript can contain reasoning from several accounts.
-            # Translation only replays blocks belonging to the selected account.
-            requested = hinted_name
-
         identity = request_identity(headers, body)
         raw_thread = identity.get("thread_id") or identity.get("session_id")
         thread_key = hashlib.sha256(raw_thread.encode()).hexdigest() if raw_thread else None
+        # Decoding reasoning envelopes can be slow on long transcripts, so it runs
+        # before the pool lock and only when no usable thread affinity exists.
+        with self._lock:
+            peeked = self._threads.get(thread_key) if thread_key else None
+        has_usable_affinity = (
+            peeked is not None and peeked[0] in profiles and profiles[peeked[0]].enabled
+        )
+        reasoning_profile = None
+        if manual_profile is None and not has_usable_affinity:
+            reasoning_profile = self._reasoning_profile(body, eligible)
         with self._lock:
             sticky_state = self._threads.get(thread_key) if thread_key else None
             sticky = sticky_state[0] if sticky_state else None
-            started = bool(sticky_state and sticky_state[2])
-            current = manual_profile or sticky or requested
+            current = manual_profile or sticky
+            if current not in profiles or not profiles[current].enabled:
+                current = reasoning_profile
             current = current or config.claude_subscriptions.active_profile
             selected = next(
                 ((name, profile) for name, profile in eligible if name == current), None
@@ -306,20 +244,52 @@ class ClaudeProfilePool:
                         )
             if name in excluded:
                 raise CredentialError("no available Claude subscription profile remains")
-            if (
-                sticky_state and started and sticky_state[0] == name
-                and sticky_state[1] != current_identity
-            ):
-                raise ProfileIdentityChangedError(
-                    f"Claude account identity changed for profile {name}; start a new conversation"
-                )
             if thread_key and sticky_state is None and len(self._threads) >= MAX_THREAD_AFFINITY:
                 raise CredentialError(
                     "Claude account affinity state is full; existing thread routing is "
                     "preserved, but an unrecorded thread cannot be assigned safely"
                 )
             # Commit the new affinity only when upstream accepts the request.
-            return self._credential(name, profile)
+            credential = self._credential(name, profile)
+            if credential.account_identity != current_identity:
+                raise ProfileIdentityChangedError(
+                    f"Claude login changed while selecting profile {name}; retry the request"
+                )
+            return credential
+
+    @staticmethod
+    def _reasoning_profile(
+        body: dict[str, Any], eligible: list[tuple[str, ClaudeSubscriptionProfile]]
+    ) -> str | None:
+        scopes = {}
+        for name, profile in eligible:
+            identity = profile_account_identity(profile)
+            if identity is not None:
+                scope = profile_scope(name, profile, identity)
+                scopes[name] = hashlib.sha256(scope.encode()).hexdigest()[:16]
+        for item in reversed(body.get("input") or []):
+            if not isinstance(item, dict) or item.get("type") != "reasoning":
+                continue
+            encoded = item.get("encrypted_content")
+            if (
+                not isinstance(encoded, str)
+                or len(encoded) > MAX_REASONING_ITEM_CHARS
+                or not encoded.startswith(REASONING_ITEM_PREFIX)
+            ):
+                continue
+            try:
+                envelope = json.loads(
+                    base64.urlsafe_b64decode(encoded.removeprefix(REASONING_ITEM_PREFIX))
+                )
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(envelope, dict):
+                name = envelope.get("profile_name")
+                if isinstance(name, str) and name in scopes and (
+                    envelope.get("profile") == scopes[name]
+                ):
+                    return name
+        return None
 
     def failover(
         self, body: dict[str, Any], headers: Any, attempted: frozenset[str]
@@ -333,7 +303,9 @@ class ClaudeProfilePool:
         except CredentialError:
             return None
 
-    def mark_started(self, body: dict[str, Any], headers: Any, credential: Any) -> None:
+    def mark_started(
+        self, body: dict[str, Any], headers: Any, credential: Any, *, order: int | None = None
+    ) -> None:
         """Persist the account whose request upstream accepted, including transitions."""
         identity = getattr(credential, "account_identity", None)
         name = getattr(credential, "profile_name", None)
@@ -344,19 +316,32 @@ class ClaudeProfilePool:
         thread_key = hashlib.sha256(raw_thread.encode()).hexdigest()
         with self._lock:
             state = self._threads.get(thread_key)
-            if state is not None and state[2] and state[0] == name:
-                if state[1] != identity:
-                    raise ProfileIdentityChangedError(
-                        "Claude account identity changed before the thread started; "
-                        "start a new conversation"
-                    )
+            if order is not None and order < self._accepted_order.get(thread_key, 0):
+                return
+            # A request already in flight for a previous login must not
+            # overwrite the affinity of its replacement.
+            cached = self._credentials.get(name)
+            if cached is not None and cached[1] is not credential:
+                return
+            if state == (name, identity, True):
+                if order is not None:
+                    self._accepted_order[thread_key] = order
                 return
             if state is None and len(self._threads) >= MAX_THREAD_AFFINITY:
                 raise CredentialError(
                     "Claude account affinity state filled before the thread started"
                 )
             self._threads[thread_key] = (name, identity, True)
-            self._save_threads()
+            try:
+                self._save_threads()
+            except CredentialError:
+                if state is None:
+                    del self._threads[thread_key]
+                else:
+                    self._threads[thread_key] = state
+                raise
+            if order is not None:
+                self._accepted_order[thread_key] = order
 
     def _signed_in(self, name: str, profile: ClaudeSubscriptionProfile) -> bool:
         """Check for saved Claude Code OAuth credentials without refreshing them."""

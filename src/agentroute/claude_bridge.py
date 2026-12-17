@@ -1021,7 +1021,6 @@ def _decode_reasoning_item(
     *,
     prefix_digest: str,
     profile_scope: str,
-    legacy_profile_digests: tuple[str, ...] = (),
     web_search_prefix_digest: str | None = None,
 ) -> dict[str, Any] | None:
     encoded = item.get("encrypted_content")
@@ -1036,13 +1035,12 @@ def _decode_reasoning_item(
         if len(raw) > MAX_REASONING_BLOCK_BYTES:
             return None
         envelope = json.loads(raw)
-    except (ValueError, binascii.Error):
+    except (ValueError, binascii.Error, RecursionError):
         return None
-    accepted_scopes = {
-        hashlib.sha256(profile_scope.encode()).hexdigest()[:16],
-        *legacy_profile_digests,
-    }
-    if not isinstance(envelope, dict) or envelope.get("profile") not in accepted_scopes:
+    if (
+        not isinstance(envelope, dict)
+        or envelope.get("profile") != hashlib.sha256(profile_scope.encode()).hexdigest()[:16]
+    ):
         return None
     web_search_envelope = envelope.get("prefix_kind") == "web_search"
     expected_prefix = web_search_prefix_digest if web_search_envelope else prefix_digest
@@ -1075,7 +1073,6 @@ def translate_request(
     *,
     mode: CredentialMode = "api-key",
     profile_scope: str = "default",
-    legacy_profile_digests: tuple[str, ...] = (),
     cache_config: ClaudeCacheConfig | None = None,
 ) -> tuple[dict[str, Any], set[str], dict[str, str]]:
     """Convert a Responses API request body into an Anthropic Messages payload."""
@@ -1195,7 +1192,6 @@ def translate_request(
                 item,
                 prefix_digest=prefix_digests[item_index],
                 profile_scope=profile_scope,
-                legacy_profile_digests=legacy_profile_digests,
                 web_search_prefix_digest=web_search_prefix_digests.get(item_index),
             )
             if block is None:
@@ -2554,6 +2550,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if not self.path.split("?")[0].endswith("/responses"):
             self._json(404, {"error": "not found"})
             return
+        request_order = time.monotonic_ns()
         length = int(self.headers.get("content-length") or 0)
         raw = self.rfile.read(length) if length else b"{}"
         try:
@@ -2562,13 +2559,14 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._json(400, {"error": f"invalid JSON: {exc}"})
             return
 
-        self._respond(body, raw)
+        self._respond(body, raw, request_order=request_order)
 
     def _respond(
         self,
         body: dict[str, Any],
         raw: bytes,
         *,
+        request_order: int,
         selected_credentials: Any = None,
         attempted_profiles: frozenset[str] = frozenset(),
         sse_started: bool = False,
@@ -2621,9 +2619,6 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 {**body, "model": model},
                 mode=request_credentials.mode,
                 profile_scope=profile_scope,
-                legacy_profile_digests=tuple(
-                    getattr(request_credentials, "legacy_profile_digests", ())
-                ),
                 cache_config=cache_config,
             )
         except Exception as exc:  # noqa: BLE001 - report translation faults to the client
@@ -2702,7 +2697,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                         return
                     continue
                 if event_type == "message_start" and callable(mark_started):
-                    mark_started(body, self.headers, request_credentials)
+                    mark_started(body, self.headers, request_credentials, order=request_order)
                 if event_type == "message_start":
                     transformations = (data.get("message") or {}).get("input_transformations")
                     if transformations:
@@ -2759,7 +2754,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 transport_started, started = started, False
                 try:
                     self._respond(
-                        body, raw, selected_credentials=alternative,
+                        body, raw, request_order=request_order, selected_credentials=alternative,
                         attempted_profiles=attempted_profiles, sse_started=transport_started,
                     )
                 finally:
