@@ -487,10 +487,12 @@ def test_routed_models_get_their_configured_reviewer(tmp_path, monkeypatch):
     monkeypatch.setattr("agentroute.providers._installed_codex_catalog", lambda source: {
         "models": [
             {"slug": "gpt-6-luna", "context_window": 42, "max_context_window": 42},
-            {"slug": "deepseek-flash", "context_window": 10, "max_context_window": 10},
         ]
     })
     config = default_config()
+    config.backends["azure"].enabled = True
+    config.backends["azure"].tiers["fast"].model = "gpt-6-luna"
+    config.backends["azure"].review_model = "gpt-6-luna"
     backend = config.backends["deepseek"]
     backend.enabled = True
     backend.review_model = "deepseek-v4-pro"
