@@ -43,6 +43,10 @@ CLAUDE_BRIDGE_TIERS: dict[str, str] = {
 # tier tag can never move a Fable session onto another family.
 CLAUDE_FABLE_MODEL = "claude-fable-5-2"
 SIGNED_REASONING_COMPATIBILITY_MIN_RUNTIME = 54
+# Native runtimes from this revision select automatic reviewers from the active
+# provider's approval_review_model. Older runtimes only read the model catalog's
+# auto_review_model_override, whose provider-specific value blocks model switches.
+PROVIDER_AWARE_REVIEWER_MIN_RUNTIME = 80
 
 
 def runtime_supports_signed_reasoning_compatibility(build_id: str | None = None) -> bool:
@@ -56,6 +60,14 @@ def runtime_supports_signed_reasoning_compatibility(build_id: str | None = None)
             return False
     match = re.search(r"(?:^|-)provider-routing-v(\d+)$", build_id)
     return bool(match and int(match.group(1)) >= SIGNED_REASONING_COMPATIBILITY_MIN_RUNTIME)
+
+
+def runtime_supports_provider_aware_reviewer(build_id: str | None = None) -> bool:
+    """Whether the runtime can select each destination provider's own reviewer."""
+    if build_id is None:
+        build_id = _runtime_build_id()
+    match = re.search(r"(?:^|-)provider-routing-v(\d+)$", build_id or "")
+    return bool(match and int(match.group(1)) >= PROVIDER_AWARE_REVIEWER_MIN_RUNTIME)
 
 
 def ensure_claude_bridge_backend(
@@ -576,16 +588,21 @@ def _write_model_catalog(
             catalog["models"].append(model)
             known_slugs.add(slug)
             by_slug[slug] = model
-    # Codex asks the catalog which model reviews approvals for a routed model.
-    # Without this, the reviewer keeps its OpenAI name, which other providers reject.
-    # Models Codex ships natively, such as ChatGPT account models used by Azure,
-    # keep Codex's own reviewer.
+    # Older runtimes ask the catalog which model reviews approvals for a routed
+    # model, and keep its OpenAI name when the field is absent. Capable runtimes
+    # select the destination provider's approval_review_model instead, so each
+    # model keeps its native reviewer metadata and provider switches stay valid.
+    provider_aware_reviewer = runtime_supports_provider_aware_reviewer()
     for backend_name, backend in routed_backends:
         if backend_name == "gpt":
             continue
         reviewer = effective_review_model(config, backend_name)
         for target in _backend_model_targets(backend):
-            if target.model in by_slug and target.model not in native_slugs:
+            if target.model not in by_slug or target.model in native_slugs:
+                continue
+            if provider_aware_reviewer:
+                by_slug[target.model].pop("auto_review_model_override", None)
+            else:
                 by_slug[target.model]["auto_review_model_override"] = reviewer
     # An alternate config (including a test fixture) must never overwrite the
     # catalog used by another config or by running Desktop/CLI sessions.

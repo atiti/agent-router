@@ -17,6 +17,7 @@ from agentroute.providers import (
     effective_review_model,
     ensure_claude_bridge_backend,
     import_backend_credential,
+    runtime_supports_provider_aware_reviewer,
     runtime_supports_signed_reasoning_compatibility,
     sync_codex_providers,
 )
@@ -449,3 +450,18 @@ def test_image_cap_is_explicit_or_absent_for_other_providers():
     )
     config.backends["azure"] = azure
     assert _rendered_capabilities(config, "azure")["max_input_images"] == 80
+
+
+@pytest.mark.parametrize(
+    "build_id,expected",
+    [
+        ("a" * 40 + "-provider-routing-v78", False),
+        ("a" * 40 + "-provider-routing-v79", False),
+        ("a" * 40 + "-provider-routing-v80", True),
+        ("a" * 40 + "-provider-routing-v81", True),
+        (None, False),
+        ("unversioned", False),
+    ],
+)
+def test_provider_aware_reviewer_requires_native_runtime_capability(build_id, expected):
+    assert runtime_supports_provider_aware_reviewer(build_id) is expected
