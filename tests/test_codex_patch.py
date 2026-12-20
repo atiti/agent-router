@@ -140,9 +140,9 @@ def test_release_metadata_uses_current_version_and_runtime():
     version = re.search(r'^version = "([^"]+)"$', package, re.MULTILINE).group(1)
     assert f'version = "{version}"' in lock
     assert f'__version__ = "{version}"' in public_api
-    assert "provider-routing-v78" in installer
-    assert 'EXPECTED_RUNTIME_REVISION = "provider-routing-v78"' in doctor
-    assert "088fa6c15b07cd2e09c27f6bdbdea1133f9e6842" in installer
+    assert "provider-routing-v79" in installer
+    assert 'EXPECTED_RUNTIME_REVISION = "provider-routing-v79"' in doctor
+    assert "bfae8cb4f9434379801420e999d725cb75c2e69b" in installer
     assert "./scripts/check_upstream.sh" in ci
 
 
@@ -297,7 +297,7 @@ def test_installer_enables_code_mode_and_signs_macos_binary():
     assert "agentroute-codex-build.XXXXXX" in installer
     assert "trap cleanup_build EXIT HUP INT TERM" in installer
     assert "codex-provider-provenance.patch" not in installer
-    assert "provider-routing-v78" in installer
+    assert "provider-routing-v79" in installer
     assert "--locked --profile" in installer
     assert 'AR="${AR:-/usr/bin/ar}"' in installer
     assert 'RANLIB="${RANLIB:-/usr/bin/ranlib}"' in installer
