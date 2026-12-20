@@ -153,7 +153,14 @@ class ProfileCredential(ClaudeCodeCredential):
             return
         # An unreadable metadata file is not evidence of a login change. Only a
         # different, readable identity means the credential no longer matches.
-        current = profile_account_identity(self._profile)
+        from .fleet import managed_file
+
+        managed = managed_file(f"claude/{self.profile_name}/.claude.json")
+        if managed is not None:
+            live_profile = self._profile.model_copy(update={"config_dir": str(managed.parent)})
+            current = profile_account_identity(live_profile)
+        else:
+            current = profile_account_identity(self._profile)
         if current is not None and current != self.account_identity:
             raise CredentialError(
                 f"Claude login changed while using profile {self.profile_name}; retry the request"
@@ -163,12 +170,26 @@ class ProfileCredential(ClaudeCodeCredential):
         # Keep the token and the signed-history scope on the same account even
         # when Claude Code updates its local credentials during a request.
         with profile_login_lock(self._profile):
+            from .fleet import fleet_home, snapshot_reader
+
+            if (fleet_home() / "worker.json").exists():
+                with snapshot_reader():
+                    self._check_account_identity()
+                    token = super().current_token()
+                    self._check_account_identity()
+                    return token
             self._check_account_identity()
-            token = super().token()
+            token = (
+                super().current_token()
+                if os.environ.get("AGENTROUTE_FLEET_ACCESS_ONLY") == "1"
+                else super().token()
+            )
             self._check_account_identity()
             return token
 
     def refresh_now(self) -> None:
+        if os.environ.get("AGENTROUTE_FLEET_ACCESS_ONLY") == "1":
+            raise CredentialError("Synced Claude access is refreshed only by the master")
         with profile_login_lock(self._profile):
             self._check_account_identity()
             super().refresh_now()
@@ -181,7 +202,14 @@ class ProfileCredential(ClaudeCodeCredential):
             return token
 
     def _read_keychain(self) -> dict[str, Any]:
-        if platform.system() == "Darwin":
+        from .fleet import managed_file
+
+        current = managed_file(f"claude/{self.profile_name}/.credentials.json")
+        if current is not None:
+            path = current
+        else:
+            path = self.directory / ".credentials.json"
+        if platform.system() == "Darwin" and os.environ.get("AGENTROUTE_FLEET_ACCESS_ONLY") != "1":
             try:
                 payload = super()._read_keychain()
             except (CredentialError, ValueError):
@@ -189,7 +217,6 @@ class ProfileCredential(ClaudeCodeCredential):
             else:
                 self._file_store = False
                 return payload
-        path = self.directory / ".credentials.json"
         try:
             if path.is_symlink():
                 raise CredentialError("Claude credential file must not be a symlink")

@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import json
 import math
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -61,7 +62,9 @@ def _read_login(home: Path) -> tuple[ChatGptLogin, float] | None:
         expires_at = float(json.loads(base64.urlsafe_b64decode(claims + padding))["exp"])
     except (OSError, KeyError, IndexError, OverflowError, TypeError, ValueError):
         return None
-    if payload.get("auth_mode") != "chatgpt" or not math.isfinite(expires_at):
+    if payload.get("auth_mode") not in {"chatgpt", "chatgptAuthTokens"} or not math.isfinite(
+        expires_at
+    ):
         return None
     return ChatGptLogin(token, account_id), expires_at
 
@@ -73,11 +76,23 @@ def login_available(home: Path | None = None) -> bool:
 def current_login(home: Path | None = None) -> ChatGptLogin:
     """The live access token, refreshed through Codex when it is about to expire."""
     home = home if home is not None else codex_home()
+    if os.environ.get("AGENTROUTE_FLEET_ACCESS_ONLY") == "1":
+        from .fleet import managed_file
+
+        # Profile directories are stable names; resolve their current generation once.
+        name = home.name if home.parent.name == "codex" else "default"
+        current = managed_file(f"codex/{name}/auth.json")
+        if current is not None:
+            home = current.parent
     missing_login = "No ChatGPT login found; sign in with `codex login`"
     found = _read_login(home)
     if found is None:
         raise ChatGptLoginError(missing_login)
     login, expires_at = found
+    if os.environ.get("AGENTROUTE_FLEET_ACCESS_ONLY") == "1":
+        if expires_at <= time.time():
+            raise ChatGptLoginError("Synced ChatGPT access expired; waiting for the master push")
+        return login
     if expires_at - time.time() > REFRESH_MARGIN_SECONDS:
         return login
     with _refresh_locks_guard:

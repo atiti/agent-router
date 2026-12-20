@@ -1,0 +1,61 @@
+# Master-to-worker synchronization
+
+AgentRoute can maintain setup and provider logins on one master and periodically push encrypted updates to unattended workers. The master makes outbound connections only. It does not open a port or serve an HTTP endpoint.
+
+Each worker has its own encryption and receipt-signing keys. Enrollment exchanges public keys; private keys and OAuth refresh tokens stay on their owning machines. The master signs and encrypts each revision for its intended worker. The receiver validates it, stages owner-only files, atomically activates the revision, and returns a signed receipt. Uncertain deliveries resend the identical revision. Other workers can still synchronize if one is unavailable.
+
+## Enroll
+
+On the master:
+
+```sh
+agentroute sync init master workstation > master-public.json
+```
+
+On each worker:
+
+```sh
+agentroute sync init worker worker-a > worker-public.json
+agentroute sync trust master-public.json --overrides worker-local.json
+```
+
+Exchange the public enrollment files over a channel you already trust. Create `transport.json` on the master as an argument array. The command receives an encrypted snapshot on stdin and must return only the receiver's JSON receipt on stdout:
+
+```json
+["ssh", "worker-a", "agentroute", "sync", "receive"]
+```
+
+This is a generic transport example. Managed inventory users should supply their approved execution transport instead. AgentRoute does not discover hosts, bypass host verification, or manage SSH keys. No command shell interprets the array locally.
+
+```sh
+agentroute sync add worker-a worker-public.json transport.json
+agentroute sync push
+agentroute sync status
+agentroute sync schedule --interval 300
+```
+
+macOS uses a LaunchAgent and Linux uses a user systemd timer. `agentroute sync run` can also be supervised by another service manager. The master refreshes provider credentials before publication. When it returns from sleep, the next push catches workers up.
+
+## Setup and worker state
+
+Routing, model capabilities, prices and account choices travel in the snapshot. Loopback endpoints, local service settings, audit paths and chat history belong to the worker. Use the worker's local configuration or `sync trust --overrides` to supply its paths and endpoints. Normal launches supply native provider overrides without rewriting the worker’s Codex configuration. Existing native provider definitions and custom authentication headers are fixed for that launch; start a new native session to adopt those changes. Authorization bearer providers use an endpoint-bound token helper to reload renewed keys. Worker-local gateways and subscription bridges reload supported credentials at request boundaries. The receiver does not restart the app server or interrupt active turns.
+
+Explicit setup files can be allowlisted:
+
+```sh
+agentroute sync extra skills/team/SKILL.md ./team/SKILL.md
+```
+
+They appear under `AGENTROUTE_FLEET_EXTRAS_DIR`. They are data: synchronization does not execute scripts, grant tool trust, overwrite a user's skills, or install binaries. Known provider credential stores must use their dedicated adapter rather than this file mapping.
+
+Workers retain their own conversations, databases, runtime binaries, private node identity and local bridge authorization keys. The feature does not replicate the live app-server database or merge conversation history.
+
+## Login lifetime
+
+Codex/ChatGPT, Claude, Grok and Gemini adapters publish access credentials with their expiry, while only the master can refresh OAuth logins. Static configured API keys can be synchronized as well. Workers use cached access until its actual expiry, then report that a master update is needed. They cannot renew an expired token while the master is offline. Re-login on the master and the next push publishes fresh access.
+
+File-backed Codex logins and direct macOS Codex Keychain logins are supported. Claude uses its named Keychain/file accounts. Encrypted OS-secret backends, other OS keyrings and provider-specific device identities without an adapter are reported unsupported. Vertex tokens require known expiry and an external master refresh source; copying a token does not create refresh authority. Generic custom-provider API keys and explicitly allowlisted setup files are supported.
+
+Credential storage and automatic schedules currently target macOS and Linux, matching AgentRoute's supported installations. The last three owner-only snapshot generations are retained for bounded rollback; older generations are removed safely. Do not point unrelated applications at a numbered generation directory. Managed readers follow the current revision.
+
+Use `sync status` to inspect revision receipts and account readiness without printing login material. Revoking a worker's transport access prevents future updates; provider-side revocation governs access already delivered to that worker.

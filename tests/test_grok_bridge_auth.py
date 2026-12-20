@@ -38,7 +38,9 @@ def managed_backend(tmp_path, monkeypatch):
 
 def test_gateway_bearer_required_before_subscription_calls(managed_backend, monkeypatch):
     config, _ = managed_backend
-    monkeypatch.setattr("agentroute.gateway.gateway_chatgpt.login_available", lambda: False)
+    monkeypatch.setattr(
+        "agentroute.gateway.gateway_chatgpt.login_available", lambda home=None: False
+    )
     monkeypatch.setattr(GrokCredential, "version", lambda self: "1.0.70")
     login_reads = []
     upstream_calls = []
@@ -103,9 +105,7 @@ def test_gateway_bearer_required_before_subscription_calls(managed_backend, monk
                 assert request("GET", "/healthz")[0] == 200
                 assert login_reads == upstream_calls == usage_calls == []
 
-                status, stream = request(
-                    "POST", "/v1/responses", (authorization,), forwarded.data
-                )
+                status, stream = request("POST", "/v1/responses", (authorization,), forwarded.data)
                 assert status == 200 and b"response.completed" in stream
                 status, usage = request("GET", "/usage", (authorization,))
                 assert status == 200 and json.loads(usage) == {"fixture": "usage"}

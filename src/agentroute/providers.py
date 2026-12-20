@@ -765,6 +765,8 @@ def import_backend_credential(
     path: Path | None = None,
 ) -> tuple[Path, str]:
     """Persist one credential in an owner-only shell file without printing it."""
+    from .fleet import require_local_owner
+    require_local_owner()
     backend = config.backends[backend_name]
     target_env = backend.api_key_env
     if not target_env or not ENV_NAME.fullmatch(target_env):

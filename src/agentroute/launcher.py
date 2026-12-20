@@ -50,8 +50,7 @@ def startup_route_args(config: AppConfig, user_args: Sequence[str]) -> list[str]
     """Select a safe initial provider before any prompt or compaction request runs."""
     command_index, command = _launch_command_position(user_args)
     if command in {"resume", "fork"} or (
-        command in {"exec", "e"}
-        and _launch_command(user_args[command_index + 1:]) == "resume"
+        command in {"exec", "e"} and _launch_command(user_args[command_index + 1 :]) == "resume"
     ):
         # Resume/fork owns its saved provider. Injecting the new-session route is
         # an explicit provider override to Codex and can reject the saved thread.
@@ -213,8 +212,14 @@ def herdr_session_args(environment: dict[str, str]) -> list[str]:
     """Pass only pane identity to a shared owner's per-thread shell policy."""
     if environment.get("HERDR_ENV") != "1" or not environment.get("HERDR_PANE_ID"):
         return []
-    names = ("HERDR_ENV", "HERDR_PANE_ID", "HERDR_WORKSPACE_ID", "HERDR_TAB_ID",
-             "HERDR_SESSION", "HERDR_SOCKET_PATH")
+    names = (
+        "HERDR_ENV",
+        "HERDR_PANE_ID",
+        "HERDR_WORKSPACE_ID",
+        "HERDR_TAB_ID",
+        "HERDR_SESSION",
+        "HERDR_SOCKET_PATH",
+    )
     args = []
     for name in names:
         if name in environment:
@@ -304,9 +309,7 @@ def validate_desktop_startup(user_args: Sequence[str], config: AppConfig) -> Non
 
 def browser_auth_helper_launch(binary: Path, user_args: Sequence[str]) -> bool:
     """Identify the bundled browser's standalone authentication subprocess."""
-    if sys.platform != "darwin" or list(user_args) != [
-        "app-server", "--listen", "stdio://"
-    ]:
+    if sys.platform != "darwin" or list(user_args) != ["app-server", "--listen", "stdio://"]:
         return False
     if binary.name != "codex-bin" or not (binary.parent / "agentroute-build-id").is_file():
         return False
@@ -316,7 +319,10 @@ def browser_auth_helper_launch(binary: Path, user_args: Sequence[str]) -> bool:
     try:
         parent = subprocess.run(
             ["/bin/ps", "-p", str(os.getppid()), "-o", "comm="],
-            capture_output=True, text=True, check=True, timeout=2,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=2,
         ).stdout.strip()
         return bool(parent) and Path(parent).resolve() == expected_parent.resolve()
     except (OSError, subprocess.SubprocessError):
@@ -335,6 +341,17 @@ def launch_codex(binary: Path | None, user_args: Sequence[str], profile: str | N
         os.execve(argv[0], argv, environment)
         return
     config = load_config()
+    from .fleet import fleet_home
+
+    fleet_provider_args = []
+    if (fleet_home() / "worker.json").exists():
+        if config.launch_config:
+            raise ValueError(
+                "Synced workers use local overrides; launch_config redirects are unsupported"
+            )
+        from .fleet import native_provider_args
+
+        fleet_provider_args = native_provider_args(config)
     launch_config_path: Path | None = None
     if config.launch_config and not os.environ.get("AGENTROUTE_CONFIG"):
         launch_config_path = Path(config.launch_config).expanduser()
@@ -362,6 +379,9 @@ def launch_codex(binary: Path | None, user_args: Sequence[str], profile: str | N
             file=sys.stderr,
         )
     environment = os.environ.copy()
+    from .fleet import worker_environment
+
+    environment = worker_environment(environment, config)
     if launch_config_path is not None:
         # Hooks inherit this path. Existing processes keep their original config,
         # while every new ordinary launch uses the selected complete configuration.
@@ -372,6 +392,7 @@ def launch_codex(binary: Path | None, user_args: Sequence[str], profile: str | N
 
     prepare_capture(environment)
     argv = codex_argv(binary, user_args, config)
+    argv[1:1] = fleet_provider_args
     explicit_remote = any(arg == "--remote" or arg.startswith("--remote=") for arg in user_args)
     if (
         not explicit_remote
@@ -400,7 +421,9 @@ def launch_codex(binary: Path | None, user_args: Sequence[str], profile: str | N
             raise SystemExit(1) from error
         argv = [sys.executable, "-m", "agentroute.shared_server", "proxy", str(endpoint)]
     elif (
-        config.shared_server.enabled and interactive_launch(user_args) and not explicit_remote
+        config.shared_server.enabled
+        and interactive_launch(user_args)
+        and not explicit_remote
         and "--no-daemon" not in user_args
     ):
         from .shared_server import SharedServerError, ensure_server, socket_path
