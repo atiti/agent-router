@@ -228,6 +228,8 @@ def login_command(
     port: int = typer.Option(LOGIN_PORT, help="Loopback port for the OAuth callback."),
 ) -> None:
     """Authorize Gemini API access with Google OAuth and store the refresh token."""
+    from .fleet import require_local_owner
+    require_local_owner()
     if not (client_id and client_secret):
         candidate = (
             Path(secrets_file).expanduser() if secrets_file else default_client_secrets_path()

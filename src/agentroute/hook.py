@@ -1317,6 +1317,11 @@ def codex_user_prompt_submit(
             ) - len(routed_prompt.encode("utf-8"))
         if config.enabled:
             specific = output["hookSpecificOutput"]
+            if decision.backend == "gpt" and os.environ.get("AGENTROUTE_FLEET_ACCESS_ONLY") == "1":
+                name = config.capacity.active_profile or "default"
+                profile = config.capacity.profiles.get(name)
+                if profile is not None:
+                    specific["chatgptProfileHome"] = str(account_credential_home(name, profile))
             specific["model"] = (
                 model_for_profile(decision.model, claude_profile)
                 if claude_profile is not None and decision.backend == "claude"

@@ -56,7 +56,11 @@ class GrokCredential:
         self.lock = threading.Lock()
 
     def _read(self):
+        from .fleet import managed_file
+        managed = managed_file("grok/auth.json")
         path = Path(os.environ.get("GROK_AUTH_PATH", str(self.home / "auth.json")))
+        if managed is not None:
+            path = managed
         data = json.loads(path.read_text())
         if not isinstance(data, dict):
             raise ValueError("Invalid Grok login; run grok login")
@@ -80,6 +84,10 @@ class GrokCredential:
         with self.lock:
             credential = self._read()
             expiry = self._expiry(credential)
+            if os.environ.get("AGENTROUTE_FLEET_ACCESS_ONLY") == "1":
+                if expiry <= datetime.now(timezone.utc):
+                    raise ValueError("Synced Grok access expired; waiting for the master push")
+                return credential
             if (expiry - datetime.now(timezone.utc)).total_seconds() < 120:
                 # Delegate refresh/locking/rotation to the credential's owner.
                 refresh = subprocess.Popen(

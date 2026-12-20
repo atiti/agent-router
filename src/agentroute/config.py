@@ -74,9 +74,7 @@ class ExecutionBackendConfig(BaseModel):
         except KeyError as error:
             # An omitted mapping (normally YOLO) means unavailable on this backend;
             # it never falls back to another tier's target.
-            raise TierUnavailableError(
-                f"{self.display_name} has no {tier.name} mapping"
-            ) from error
+            raise TierUnavailableError(f"{self.display_name} has no {tier.name} mapping") from error
 
 
 class ProviderConfig(BaseModel):
@@ -120,6 +118,9 @@ class ContextConfig(BaseModel):
 class JevShadowConfig(BaseModel):
     """System One endpoint settings for primary or shadow classification."""
 
+    _fleet_key: str | None = PrivateAttr(default=None)
+    _fleet_managed: bool = PrivateAttr(default=False)
+
     enabled: bool = False
     endpoint: str = "http://127.0.0.1:8091/v1/systemone"
     model: str = "nli-deberta-large"
@@ -139,6 +140,8 @@ class JevShadowConfig(BaseModel):
 
 
 class ClassifierConfig(BaseModel):
+    _fleet_key: str | None = PrivateAttr(default=None)
+    _fleet_managed: bool = PrivateAttr(default=False)
     transport: Literal["openai_compatible", "codex_subscription"] = "openai_compatible"
     backend: str = "gpt"
     chatgpt_profile: str | None = None
@@ -1220,15 +1223,29 @@ def codex_home() -> Path:
 
 
 def load_config(path: Path | None = None) -> AppConfig:
+    explicit = path is not None
     path = path or config_path()
     if not path.exists():
-        return default_config()
-    return _with_default_backends(
-        AppConfig.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
-    )
+        config = default_config()
+    else:
+        config = _with_default_backends(
+            AppConfig.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
+        )
+    if not explicit:
+        from .fleet import worker_overlay
+
+        config = worker_overlay(config)
+    return config
 
 
 def save_config(config: AppConfig, path: Path | None = None) -> Path:
+    if (path is None or path == config_path()) and (
+        agentroute_home() / "fleet" / "worker.json"
+    ).exists():
+        raise ValueError(
+            "This worker's settings are managed by sync; "
+            "edit worker-local overrides with sync trust"
+        )
     path = path or config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = config.model_dump(mode="json", exclude_none=True)

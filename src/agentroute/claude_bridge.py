@@ -258,6 +258,12 @@ class ApiKeyCredential:
         self._api_key = api_key
 
     def token(self) -> str:  # noqa: D102 - small protocol method
+        from .fleet import managed_api_key, managed_file
+        if managed_file("agentroute/backend-credentials.env") is not None:
+            key = managed_api_key(API_KEY_ENV)
+            if not key:
+                raise CredentialError("Synced Claude API key is unavailable")
+            return key
         return self._api_key
 
     def invalidate(self) -> None:  # noqa: D102 - small protocol method
@@ -2877,6 +2883,8 @@ def serve(
     default_model: str | None = None,
 ) -> None:
     """Run the bridge until interrupted."""
+    from .fleet import activate_worker
+    activate_worker()
     entries = models or [(DEFAULT_MODEL, DEFAULT_CONTEXT_WINDOW)]
     BridgeHandler.credentials = credentials
     BridgeHandler.models = entries
