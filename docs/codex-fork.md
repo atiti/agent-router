@@ -367,8 +367,18 @@ Saved history is unchanged and other providers are unaffected. The change is 93 
 ## Stable 0.177.2 port
 
 The runtime uses the exact upstream `rust-v0.177.2` commit
-`50f488a05be806686c5a512dd32044d8ded0b3ac`. Runtime v78 and the Code Mode host are
-built from fork commit `088fa6c15b07cd2e09c27f6bdbdea1133f9e6842`. The package retains Codex's upstream version.
+`50f488a05be806686c5a512dd32044d8ded0b3ac`. Runtime v79 and the Code Mode host are
+built from fork commit `39ec67ce69356e5c60a3aabdbc41fae5c9cef1e9`. The package retains Codex's upstream version.
+
+Runtime v79 recognizes LiteLLM's confirmed context overflow envelope and attempts one
+plaintext summarizing compaction within the current model step before retrying it.
+Recovery requires a fresh nonempty summary and an unchanged history snapshot; it keeps
+tool results and audio in the compactor request and stops if that request cannot fit.
+Repeated overflow and failed compaction terminate without replaying the user's turn.
+Compact session-start hooks run before retrying, and realtime transcript persistence is
+ordered with checkpoint publication so accepted input survives restart. Deployment
+context limits remain explicit provider settings; this patch does not infer them from
+gateway addresses. The approved design and validation are recorded in issue #347.
 
 This port uses upstream's Guardian runtime, Persistent reasoning mode, retained-image
 compaction, hook context limits, search lifecycle, MCP attribution and SQLite migration
