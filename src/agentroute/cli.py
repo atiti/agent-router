@@ -116,6 +116,7 @@ from .desktop import (
 )
 from .doctor import run_doctor_report
 from .efficiency import efficiency_report
+from .fleet_cli import app as fleet_app
 from .gateway_cli import app as gateway_app
 from .gemini_cli import app as gemini_app
 from .grok_cli import app as grok_app
@@ -160,7 +161,7 @@ HELP_PANELS = {
         "server", "herdr", "zellij", "work", "sessions", "session-bridge", "voice", "dashboard",
         "desktop",
     ),
-    "Automation": ("wait", "wake", "maintenance", "approvals"),
+    "Automation": ("wait", "wake", "maintenance", "approvals", "sync"),
     "Diagnostics and storage": ("context", "memory", "storage", "browser", "commands"),
     "Integration plumbing": (
         "gh-get", "packet-read", "hook", "hook-json", "install-hook", "codex-patch",
@@ -215,6 +216,7 @@ app.add_typer(desktop_app, name="desktop")
 app.add_typer(capacity_app, name="capacity")
 app.add_typer(browser_app, name="browser")
 app.add_typer(account_app, name="account")
+app.add_typer(fleet_app, name="sync")
 app.add_typer(context_app, name="context")
 app.add_typer(memory_app, name="memory")
 app.add_typer(grok_app, name="grok")
@@ -613,6 +615,8 @@ def account_add_command(
 
 @account_app.command("login")
 def account_login_command(name: str, provider: AccountProvider | None = PROVIDER_OPTION) -> None:
+    from .fleet import require_local_owner
+    require_local_owner()
     """Sign an account in without creating another Codex home."""
     if _account_provider(name, provider) is AccountProvider.claude:
         claude_profile_login(name)
@@ -990,6 +994,8 @@ def enable_command() -> None:
 @app.command("setup")
 def setup_command() -> None:
     """Initialize, enable, and connect an installed AgentRoute runtime."""
+    from .fleet import require_local_owner
+    require_local_owner()
     path = config_path()
     if path.exists():
         config = load_config()

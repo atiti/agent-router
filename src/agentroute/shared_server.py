@@ -108,9 +108,13 @@ def server_argv(binary: Path, config: AppConfig) -> list[str]:
     # --model is a TUI setting; app-server loads its default from config overrides.
     model_index = route.index("--model")
     route[model_index : model_index + 2] = ["-c", f"model={json.dumps(route[model_index + 1])}"]
+    from .fleet import fleet_home, native_provider_args
+
+    fleet_args = native_provider_args(config) if (fleet_home() / "worker.json").exists() else []
     return [
         str(binary.resolve()),
         *BASE_CODEX_ARGS,
+        *fleet_args,
         *route,
         *progress_review_route_args(config, []),
         *(arg for setting in config.shared_server.startup_config for arg in ("-c", setting)),
@@ -160,10 +164,20 @@ def server_environment(
     result = dict(os.environ if environment is None else environment)
     # The owner serves many terminal views. A pane address inherited from its
     # first launcher must never become the focus target for every chat's hooks.
-    for name in ("ZELLIJ", "ZELLIJ_PANE_ID", "ZELLIJ_SESSION_NAME",
-                 "OVERWATCHR_TTY", "OVERWATCHR_TITLE",
-                 "HERDR_ENV", "HERDR_PANE_ID", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID",
-                 "HERDR_SESSION", "HERDR_SOCKET_PATH", "HERDR_AGENT"):
+    for name in (
+        "ZELLIJ",
+        "ZELLIJ_PANE_ID",
+        "ZELLIJ_SESSION_NAME",
+        "OVERWATCHR_TTY",
+        "OVERWATCHR_TITLE",
+        "HERDR_ENV",
+        "HERDR_PANE_ID",
+        "HERDR_TAB_ID",
+        "HERDR_WORKSPACE_ID",
+        "HERDR_SESSION",
+        "HERDR_SOCKET_PATH",
+        "HERDR_AGENT",
+    ):
         result.pop(name, None)
     credentials = credentials_path()
     if credentials.exists():

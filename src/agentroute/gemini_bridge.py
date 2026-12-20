@@ -124,17 +124,28 @@ def environment() -> dict[str, str]:
     return {key: os.environ[key] for key in keys if os.environ.get(key)}
 
 
+def _managed_setting(name: str) -> str | None:
+    from .fleet import fleet_home
+
+    if (fleet_home() / "worker.json").exists():
+        path = fleet_home() / "current/environment.json"
+        if path.exists():
+            settings = json.loads(path.read_text())
+            return settings.get(name)
+    return os.environ.get(name)
+
+
 def transport() -> str:
     """Which Google endpoint serves inference: ``gemini`` or ``vertex``."""
-    return (os.environ.get("AGENTROUTE_GEMINI_TRANSPORT") or "gemini").strip().lower()
+    return (_managed_setting("AGENTROUTE_GEMINI_TRANSPORT") or "gemini").strip().lower()
 
 
 def vertex_project() -> str | None:
-    return os.environ.get("AGENTROUTE_GEMINI_VERTEX_PROJECT") or None
+    return _managed_setting("AGENTROUTE_GEMINI_VERTEX_PROJECT") or None
 
 
 def vertex_location() -> str:
-    return os.environ.get("AGENTROUTE_GEMINI_VERTEX_LOCATION") or "global"
+    return _managed_setting("AGENTROUTE_GEMINI_VERTEX_LOCATION") or "global"
 
 
 def model_base(model: str) -> str:
@@ -287,6 +298,11 @@ class UpstreamError(RuntimeError):
 
 
 def credential_path() -> Path:
+    from .fleet import managed_file
+
+    managed = managed_file("agentroute/gemini-oauth.json")
+    if managed is not None:
+        return managed
     override = os.environ.get("AGENTROUTE_GEMINI_CREDENTIALS")
     if override:
         return Path(override).expanduser()
@@ -367,7 +383,8 @@ class GoogleTokenCredential:
     def _sources(self) -> list[dict[str, Any]]:
         found: list[dict[str, Any]] = []
         env_token = os.environ.get("AGENTROUTE_GEMINI_ACCESS_TOKEN")
-        if env_token:
+        fleet_access = os.environ.get("AGENTROUTE_FLEET_ACCESS_ONLY") == "1"
+        if env_token and not fleet_access:
             found.append({"access_token": env_token, "source": "environment"})
         override = os.environ.get("AGENTROUTE_GEMINI_TOKEN_FILE")
         candidates = (
@@ -379,6 +396,8 @@ class GoogleTokenCredential:
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
+                continue
+            if fleet_access and float(data.get("expiry_date", 0)) / 1000 <= time.time():
                 continue
             if data.get("access_token"):
                 found.append({"access_token": str(data["access_token"]), "source": str(path)})
@@ -420,7 +439,11 @@ class GeminiCredential:
         self._expires_at = 0.0
 
     def _load(self) -> dict[str, Any]:
-        path = self._path
+        path = (
+            credential_path()
+            if os.environ.get("AGENTROUTE_FLEET_ACCESS_ONLY") == "1"
+            else self._path
+        )
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError as exc:
@@ -429,6 +452,10 @@ class GeminiCredential:
             ) from exc
         except (OSError, ValueError) as exc:
             raise CredentialError(f"cannot read {path}: {exc}") from exc
+        if os.environ.get("AGENTROUTE_FLEET_ACCESS_ONLY") == "1":
+            if not data.get("access_token") or float(data.get("expires_at", 0)) <= time.time():
+                raise CredentialError("Synced Gemini access expired; waiting for the master push")
+            return data
         for key in ("client_id", "client_secret", "refresh_token"):
             if not data.get(key):
                 raise CredentialError(f"{path} is missing {key}; run `agentroute gemini login`")
@@ -480,6 +507,8 @@ class GeminiCredential:
 
     def token(self) -> str:
         """Return a live access token, refreshing and persisting when needed."""
+        if os.environ.get("AGENTROUTE_FLEET_ACCESS_ONLY") == "1":
+            return str(self._load()["access_token"])
         if self._access_token and time.time() < self._expires_at - 60:
             return self._access_token
         data = self._load()
@@ -1114,6 +1143,9 @@ class GeminiServer(ThreadingHTTPServer):
 
 
 def serve(host: str = "127.0.0.1", port: int = 8817) -> None:
+    from .fleet import activate_worker
+
+    activate_worker()
     server = GeminiServer((host, port), GeminiHandler)
     log(f"listening on http://{host}:{port}/v1 ({transport()} transport)")
     server.serve_forever()

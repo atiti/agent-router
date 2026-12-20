@@ -54,6 +54,8 @@ def add(name: str, config_dir: Path | None = None, priority: int = 100) -> None:
 @app.command("login")
 def login(name: str) -> None:
     """Sign in through Claude Code's official interactive subscription login."""
+    from .fleet import require_local_owner
+    require_local_owner()
     config = load_config()
     profile = config.claude_subscriptions.profiles.get(name)
     if profile is None or not profile.enabled:

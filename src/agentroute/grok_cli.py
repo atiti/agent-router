@@ -120,6 +120,8 @@ def serve(
     ] = False,
 ):
     """Serve the selected credential mode on loopback; subscription is the default."""
+    from .fleet import activate_worker
+    activate_worker()
     gateway_client_key = None
     if require_gateway_client_key:
         if credential != CredentialMode.subscription:
@@ -144,6 +146,8 @@ def serve(
 @app.command("credential-import")
 def credential_import(source_env: str, port: int | None = None):
     """Store an API key from an environment variable, without printing it."""
+    from .fleet import require_local_owner
+    require_local_owner()
     value = os.environ.get(source_env)
     if not value or any(not 33 <= ord(char) <= 126 for char in value):
         raise typer.BadParameter("API credential must be nonempty ASCII without whitespace")

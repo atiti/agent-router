@@ -93,6 +93,14 @@ def named_gpt_homes() -> dict[str, Path]:
     return homes
 
 
+def default_gpt_home(config: AppConfig) -> Path:
+    from .fleet import managed_file
+
+    name = config.capacity.active_profile or "default"
+    current = managed_file(f"codex/{name}/auth.json")
+    return current.parent if current is not None else codex_home()
+
+
 def gateway_key_path() -> Path:
     return agentroute_home() / "gateway.key"
 
@@ -121,7 +129,7 @@ def servable_backends(config: AppConfig) -> list[str]:
         for name, backend in config.backends.items()
         if backend.base_url and backend_readiness(config, name)[0]
     ]
-    if gateway_chatgpt.login_available():
+    if gateway_chatgpt.login_available(default_gpt_home(config)):
         names.insert(0, gateway_chatgpt.CHATGPT_BACKEND)
     return names
 
@@ -158,10 +166,27 @@ def latest_user_text(body: dict[str, Any]) -> str:
     return ""
 
 
-def backend_api_key(config: AppConfig, name: str) -> str | None:
+def backend_api_key(
+    config: AppConfig, name: str, credential_root: Path | None = None
+) -> str | None:
     env_name = config.backends[name].api_key_env
     if not env_name:
         return None
+    if credential_root is not None:
+        from .fleet_bundle import managed_backend_api_key
+
+        if env_name not in {
+            "AGENTROUTE_GROK_BRIDGE_KEY",
+            "AGENTROUTE_GROK_SUBSCRIPTION_BRIDGE_KEY",
+        }:
+            return managed_backend_api_key(credential_root, env_name)
+    from .fleet import managed_api_key, managed_file
+
+    if managed_file("agentroute/backend-credentials.env") is not None and env_name not in {
+        "AGENTROUTE_GROK_BRIDGE_KEY",
+        "AGENTROUTE_GROK_SUBSCRIPTION_BRIDGE_KEY",
+    }:
+        return managed_api_key(env_name)
     value = os.environ.get(env_name)
     if value:
         return value
@@ -177,6 +202,7 @@ def resolve_target(
     model: str,
     body: dict[str, Any],
     gpt_homes: Mapping[str, Path] | None = None,
+    credential_root: Path | None = None,
 ) -> GatewayTarget:
     prefix, _, tier = model.partition("/")
     if not tier:
@@ -232,14 +258,16 @@ def resolve_target(
         target_model, effort = targets[tier].model, targets[tier].reasoning_effort
     backend = config.backends[backend_name]
     if backend_name == gateway_chatgpt.CHATGPT_BACKEND:
-        return subscription_target(backend_name, target_tier, target_model, effort, codex_home())
+        return subscription_target(
+            backend_name, target_tier, target_model, effort, default_gpt_home(config)
+        )
     return GatewayTarget(
         backend=backend_name,
         tier=target_tier,
         model=target_model,
         reasoning_effort=effort,
         base_url=backend.base_url.rstrip("/"),
-        api_key=backend_api_key(config, backend_name),
+        api_key=backend_api_key(config, backend_name, credential_root),
         api_key_header=backend.api_key_header,
     )
 
@@ -359,9 +387,24 @@ class GatewayHandler(BaseHTTPRequestHandler):
             self._error(401, "Missing or invalid gateway key")
             return
         if path.endswith("/models"):
+            from .fleet import fleet_home
+
+            config = (
+                load_config() if (fleet_home() / "worker.json").exists() else self.server.config
+            )
+            homes = (
+                {
+                    name: Path(config.capacity.profiles[name].credential_home)
+                    for name in self.server.gpt_homes
+                    if name in config.capacity.profiles
+                    and config.capacity.profiles[name].credential_home
+                }
+                if (fleet_home() / "worker.json").exists()
+                else self.server.gpt_homes
+            )
             data = [
                 {"id": model, "object": "model", "owned_by": "agentroute"}
-                for model in gateway_model_ids(self.server.config, self.server.gpt_homes)
+                for model in gateway_model_ids(config, homes)
             ]
             self._json(200, {"object": "list", "data": data})
             return
@@ -383,9 +426,31 @@ class GatewayHandler(BaseHTTPRequestHandler):
             if not isinstance(body, dict):
                 raise GatewayRequestError("Request body must be a JSON object")
             model = str(body.get("model") or AUTO_MODEL)
-            target = resolve_target(
-                self.server.config, self.server.router, model, body, self.server.gpt_homes
-            )
+            from .fleet import fleet_home
+
+            config = self.server.config
+            router = self.server.router
+            gpt_homes = self.server.gpt_homes
+            credential_root = None
+            if (fleet_home() / "worker.json").exists():
+                from .fleet import pinned_config
+                from .fleet_protocol import current_snapshot_dir
+
+                current = current_snapshot_dir(fleet_home())
+                if current is None:
+                    raise GatewayRequestError("Worker has no synchronized setup")
+                credential_root = current / "files"
+                from .config import config_path
+
+                config = pinned_config(current, load_config(config_path()))
+                router = Router(config)
+                gpt_homes = {
+                    name: Path(config.capacity.profiles[name].credential_home)
+                    for name in self.server.gpt_homes
+                    if name in config.capacity.profiles
+                    and config.capacity.profiles[name].credential_home
+                }
+            target = resolve_target(config, router, model, body, gpt_homes, credential_root)
         except json.JSONDecodeError:
             self._error(400, "Request body is not valid JSON")
             return

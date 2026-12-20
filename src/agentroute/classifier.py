@@ -217,7 +217,14 @@ def catalog_endpoint(endpoint: str) -> str:
 
 
 def read_api_key(config: ClassifierConfig | JevShadowConfig) -> str | None:
-    value = os.environ.get(config.api_key_env)
+    if config._fleet_managed:
+        return config._fleet_key
+    from .fleet import managed_api_key, managed_file
+
+    managed = managed_file("agentroute/backend-credentials.env") is not None
+    if managed and (key := managed_api_key(config.api_key_env)):
+        return key
+    value = os.environ.get(config.api_key_env) if not managed else None
     if value:
         return value.strip()
     if not config.api_key_file:
@@ -346,9 +353,7 @@ class OpenAICompatibleClassifier:
             "candidate_tiers": ["FAST", "NORMAL", "SMART", "MAX"],
             "candidate_reasoning_efforts": ["LOW", "MEDIUM", "HIGH", "XHIGH"],
         }
-        classifier_input_json = json.dumps(
-            classifier_input, sort_keys=True, separators=(",", ":")
-        )
+        classifier_input_json = json.dumps(classifier_input, sort_keys=True, separators=(",", ":"))
         self.last_previous_context_chars = len(previous)
         self.last_objective_context_chars = len(objective)
         payload: dict[str, object] = {
@@ -375,9 +380,10 @@ class OpenAICompatibleClassifier:
             with self._open(request) as response:
                 response_payload = json.loads(response.read())
         except Exception as error:
-            timed_out = isinstance(error, (TimeoutError, socket.timeout)) or "timed out" in str(
-                error
-            ).lower()
+            timed_out = (
+                isinstance(error, (TimeoutError, socket.timeout))
+                or "timed out" in str(error).lower()
+            )
             self.last_status = "timeout" if timed_out else "error"
             self.last_error_type = "timeout" if timed_out else type(error).__name__
             raise
@@ -421,8 +427,11 @@ class JevShadowClassifier:
         self.config = config
         parsed = urllib.parse.urlparse(config.endpoint)
         if (
-            not parsed.hostname or parsed.username or parsed.password
-            or parsed.query or parsed.fragment
+            not parsed.hostname
+            or parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
         ):
             raise ValueError("JEV endpoint must be a plain HTTP(S) URL")
         if parsed.scheme != "https" and not (
@@ -523,8 +532,7 @@ class JevShadowClassifier:
                     "type": "choice",
                     "instructions": "Choose the best matching task type.",
                     "criteria": {
-                        item.value: item.value.replace("_", " ")
-                        for item in ClassifierTaskType
+                        item.value: item.value.replace("_", " ") for item in ClassifierTaskType
                     },
                 },
             },
@@ -542,9 +550,10 @@ class JevShadowClassifier:
             with urllib.request.urlopen(request, timeout=self.config.timeout_seconds) as response:
                 response_payload = json.loads(response.read())
         except Exception as error:
-            timed_out = isinstance(error, (TimeoutError, socket.timeout)) or "timed out" in str(
-                error
-            ).lower()
+            timed_out = (
+                isinstance(error, (TimeoutError, socket.timeout))
+                or "timed out" in str(error).lower()
+            )
             self.last_status = "timeout" if timed_out else "error"
             self.last_error_type = "timeout" if timed_out else type(error).__name__
             raise
@@ -595,6 +604,7 @@ class JevShadowClassifier:
         signal is the probability that the statement is true, so a confident
         NORMAL is positive evidence that none of the exceptional conditions fit.
         """
+
         def probability(name: str) -> float:
             answer = answers.get(name)
             if not isinstance(answer, dict) or not isinstance(answer.get("noul"), (int, float)):
