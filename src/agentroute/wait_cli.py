@@ -23,8 +23,8 @@ TIMEOUT = typer.Option("30m", "--timeout", help="Deadline after which the thread
 NOTE = typer.Option("", "--note", help="What to do on wake; returned by `wait show`.")
 
 
-def _client() -> RpcClient:
-    return RpcClient(socket_path(), name="agentroute_wait", timeout=30)
+def _client(timeout: float = 30) -> RpcClient:
+    return RpcClient(socket_path(), name="agentroute_wait", timeout=timeout)
 
 
 def _thread(value: str) -> str:
@@ -462,7 +462,7 @@ def wait_daemon(
     once: bool = typer.Option(False, "--once", help="Run a single pass and exit."),
 ) -> None:
     """Evaluate waits and deliver wakes. Started automatically; exits when nothing is pending."""
-    waits.run_daemon(_client, once=once)
+    waits.run_daemon(_client, once=once, receipt_client_factory=_client)
 
 
 def _resolve_thread(thread: str, name: str) -> str:
