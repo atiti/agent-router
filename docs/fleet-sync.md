@@ -57,6 +57,22 @@ Bind it to a private interface and restrict the port to the master with your net
 Plain HTTP is acceptable on an encrypted private network such as Tailscale because the payload
 is already end-to-end encrypted; use HTTPS through a proxy when crossing other networks.
 
+## Limit the logins a worker receives
+
+By default a worker receives every login the master publishes. A service worker should hold
+only what it uses. Give it an allowlist of providers or provider/profile pairs:
+
+```sh
+agentroute sync add voice voice-public.json --url http://100.64.0.5:8098 --accounts gpt/markster
+```
+
+The master then seals only those logins and their files for that worker. Other logins, API keys,
+setup files and classifier keys never leave the master for it. Names match the providers in
+`agentroute fleet`: `gpt`, `claude`, `grok`, `grok-api`, `gemini`, and the name of an API-key
+backend such as `deepseek`. Adding the worker again without `--accounts` keeps its scope.
+Use `--all-accounts` to widen it on purpose. The Logins column in `agentroute fleet` shows each
+worker's scope.
+
 ## Fleet status
 
 `agentroute fleet` (also `agentroute sync fleet`) on the master prints a colored overview. It lists each worker with its transport, last push state, last

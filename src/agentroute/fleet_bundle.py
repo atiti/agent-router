@@ -744,6 +744,77 @@ def _collect_extras(builder: SnapshotBuilder, extras: Mapping[str, Path]) -> Non
             raise ValueError(f"Fleet extra file {alias} is unreadable") from None
 
 
+_SCOPE_TOKEN = re.compile(r"[a-z][a-z0-9-]{0,40}(?:/[A-Za-z0-9][A-Za-z0-9._-]{0,63})?")
+
+
+def validate_login_scope(scope: Any) -> list[str]:
+    """Check a worker's login allowlist: provider names or provider/profile pairs."""
+    if (
+        not isinstance(scope, list)
+        or not scope
+        or len(scope) > 64
+        or not all(isinstance(item, str) and _SCOPE_TOKEN.fullmatch(item) for item in scope)
+    ):
+        raise ValueError("Login scope must list provider or provider/profile names")
+    return sorted(set(scope))
+
+
+def _login_allowed(scope: Sequence[str], provider: str, profile: str) -> bool:
+    return provider in scope or f"{provider}/{profile}" in scope
+
+
+def _file_login(path: str) -> tuple[str, str] | None:
+    """Return the login a snapshot file belongs to. Unknown files belong to no login."""
+    parts = path.split("/")
+    if len(parts) >= 3 and parts[0] == "codex":
+        return "gpt", parts[1]
+    if len(parts) >= 3 and parts[0] == "claude":
+        return "claude", parts[1]
+    if path == _GROK_AUTH:
+        return "grok", "default"
+    if path == _GROK_API:
+        return "grok-api", "api-key"
+    if path in (_GEMINI_AUTH, _GEMINI_MODELS, _VERTEX_AUTH):
+        return "gemini", "oauth"
+    return None
+
+
+def restrict_snapshot(snapshot: Mapping[str, Any], scope: Sequence[str]) -> dict[str, Any]:
+    """Return a copy holding only the allowed logins, their files and their API keys.
+
+    Setup files, classifier keys and every other login are left out, so a service worker
+    receives no credential beyond its allowlist.
+    """
+    allowed_env = {
+        backend["api_key_env"]
+        for name, backend in snapshot["config"]["backends"].items()
+        if isinstance(backend.get("api_key_env"), str) and _login_allowed(scope, name, "api-key")
+    }
+    files: dict[str, str] = {}
+    for path, encoded in snapshot["files"].items():
+        if path == _BACKEND_FILE:
+            lines = base64.b64decode(encoded).decode("utf-8").splitlines(keepends=True)
+            kept = [
+                line
+                for line in lines
+                if (match := re.match(r"^export ([A-Z_][A-Z0-9_]*)=", line))
+                and match[1] in allowed_env
+            ]
+            if kept:
+                files[path] = base64.b64encode("".join(kept).encode()).decode("ascii")
+            continue
+        owner = _file_login(path)
+        if owner and _login_allowed(scope, *owner):
+            files[path] = encoded
+    accounts = [
+        row
+        for row in snapshot.get("accounts", [])
+        if _login_allowed(scope, row["provider"], row["profile"])
+    ]
+    environment = snapshot.get("environment", {}) if "gemini" in scope else {}
+    return {**snapshot, "files": files, "accounts": accounts, "environment": dict(environment)}
+
+
 class SnapshotCollector:
     """Keep the master's Gemini OAuth cache across successive publications."""
 

@@ -113,8 +113,16 @@ def initialize(role: str, name: str, home: Path | None = None) -> dict:
 
 
 def enroll_worker(
-    name: str, enrollment: dict, transport: list[str], home: Path | None = None
+    name: str,
+    enrollment: dict,
+    transport: list[str] | dict,
+    home: Path | None = None,
+    *,
+    accounts: list[str] | None = None,
+    all_accounts: bool = False,
 ) -> None:
+    """Enroll or update a worker. An existing login scope persists unless widened on purpose."""
+    from .fleet_bundle import validate_login_scope
     from .fleet_protocol import _node_id
 
     home = home or fleet_home()
@@ -124,11 +132,18 @@ def enroll_worker(
         raise FleetError("Transport must be a nonempty JSON argument array")
     with master_lock(home):
         settings = read_private(home / "master.json")
-        settings.setdefault("workers", {})[name] = {
-            "enrollment": enrollment,
-            "transport": transport,
-            "enabled": True,
-        }
+        entry = {"enrollment": enrollment, "transport": transport, "enabled": True}
+        existing_scope = settings.get("workers", {}).get(name, {}).get("accounts")
+        if accounts is not None and all_accounts:
+            raise FleetError("Choose a login scope or all accounts, not both")
+        if accounts is not None:
+            try:
+                entry["accounts"] = validate_login_scope(accounts)
+            except ValueError as error:
+                raise FleetError(str(error)) from None
+        elif existing_scope and not all_accounts:
+            entry["accounts"] = existing_scope
+        settings.setdefault("workers", {})[name] = entry
         private_json(home / "master.json", settings)
 
 
@@ -301,7 +316,7 @@ def _record_result(publish_state: dict, path: Path, name: str, **result: Any) ->
 def push(
     config: AppConfig, *, worker: str | None = None, home: Path | None = None, timeout: int = 60
 ) -> dict:
-    from .fleet_bundle import SnapshotCollector
+    from .fleet_bundle import SnapshotCollector, restrict_snapshot
     from .fleet_protocol import (
         MAX_ENVELOPE_BYTES,
         _node_id,
@@ -380,7 +395,9 @@ def push(
                     continue
                 try:
                     generation = state["generation"] + 1
-                    envelope = seal_snapshot(snapshot, master, enrollment, generation)
+                    scope = target.get("accounts")
+                    worker_snapshot = restrict_snapshot(snapshot, scope) if scope else snapshot
+                    envelope = seal_snapshot(worker_snapshot, master, enrollment, generation)
                     metadata = snapshot_metadata(envelope)
                 except (OSError, ValueError):
                     results[name] = _record_result(state, state_path, name, state="snapshot_failed")
