@@ -478,6 +478,8 @@ def _write_model_catalog(
         # Fill required harness fields from its installed baseline while replacing
         # provider-specific limits, modalities, guidance and tool capabilities.
         model = copy.deepcopy(next(iter(by_slug.values()), {}))
+        # A template's reviewer belongs to that model, not to this synthetic one.
+        model.pop("auto_review_model_override", None)
         model.update(descriptor)
         model["auto_compact_token_limit"] = None
         catalog["models"] = [
@@ -541,6 +543,8 @@ def _write_model_catalog(
             # Retain the installed harness authority while replacing the limits
             # and tool exposure that affect prompt size and compaction.
             model = copy.deepcopy(next(iter(by_slug.values()), {}))
+            # Do not turn arbitrary template metadata into reviewer authority.
+            model.pop("auto_review_model_override", None)
             model.update(
                 {
                     "slug": slug,
@@ -600,9 +604,7 @@ def _write_model_catalog(
         for target in _backend_model_targets(backend):
             if target.model not in by_slug or target.model in native_slugs:
                 continue
-            if provider_aware_reviewer:
-                by_slug[target.model].pop("auto_review_model_override", None)
-            else:
+            if not provider_aware_reviewer:
                 by_slug[target.model]["auto_review_model_override"] = reviewer
     # An alternate config (including a test fixture) must never overwrite the
     # catalog used by another config or by running Desktop/CLI sessions.
@@ -811,6 +813,7 @@ def import_backend_credential(
 ) -> tuple[Path, str]:
     """Persist one credential in an owner-only shell file without printing it."""
     from .fleet import require_local_owner
+
     require_local_owner()
     backend = config.backends[backend_name]
     target_env = backend.api_key_env
