@@ -6,6 +6,10 @@
   tool now survive replay, and one that cannot be answered, because other content arrived with the
   tool results or half was lost, is dropped so Claude can search again.
 
+- Wake a `wait event NAME` registration when the producer fires that name with `--event-id`.
+  The event was recorded and reported as sent, but the waiting session slept until its deadline.
+  See [worker and service handoffs](docs/event-waits.md#worker-and-service-handoffs).
+
 - Stop losing wait wakes when Codex refuses a model switch. Without an explicit model, account or
   backend selection, the wake continues on the thread's current settings. A wake whose turn ended
   before accepting its message is queued again, up to three turns.
