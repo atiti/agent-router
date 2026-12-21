@@ -144,6 +144,9 @@ checkpoint/revision changes do not wake it. These observations grant no effect a
 The tracker remains the canonical `~/workspace`, with an explicit namespace; missing identities
 are observation errors, never readiness.
 
+A wait registered without `--event-id` wakes on the first event published for its name after it
+registered, with or without an ID. A wait with `--event-id` wakes only on that exact ID.
+
 Named events and packet waits default to an eight-hour fallback deadline. Timers remain useful
 for scheduled work. Repeated five-minute checks for a human handoff consume model turns; ask
 for the handoff once and park on its event instead. A deadline means reconsider the blocker.

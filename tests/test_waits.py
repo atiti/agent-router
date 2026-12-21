@@ -692,6 +692,23 @@ def test_exact_event_target_precedes_broadcast_and_expired_key_is_reusable():
     assert not waits.publish_event("handoff", "run1", "fresh", THREAD, now=later)["duplicate"]
 
 
+def test_name_only_wait_wakes_on_first_keyed_event_after_registration():
+    other = "0" * 8 + THREAD[8:]
+    assert other != THREAD
+    waits.publish_event("handoff", "earlier-run", "stale", now=1000)
+    waits.register(THREAD, "event", {"name": "handoff", "event_id": ""}, now=1001)
+    waits.publish_event("handoff", "other-target", "not yours", other, now=1002)
+    assert waits.consume_events(now=1003) == 0
+    waits.publish_event("handoff", "run2", "second", THREAD, now=1005)
+    waits.publish_event("handoff", "run1", "first", now=1004)
+    assert waits.consume_events(now=1006) == 1
+    outcome = waits.load()[0]["outcome"]
+    assert (outcome["evidence"], outcome["event_id"]) == ("first", "run1")
+    # The consumed event cannot wake a wait registered afterwards.
+    waits.register(THREAD, "event", {"name": "handoff", "event_id": ""}, now=1007)
+    assert waits.consume_events(now=1008) == 0
+
+
 def test_durable_goal_guard_rejects_user_edits_and_truncated_logs(tmp_path):
     path = tmp_path / "rollout.jsonl"
     path.write_text("")
