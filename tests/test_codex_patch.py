@@ -2,10 +2,12 @@ import os
 import re
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from agentroute.codex_patch import install_binary, patch_path, patch_paths
+from agentroute import codex_patch, shared_server
+from agentroute.codex_patch import install_binary, install_source_binary, patch_path, patch_paths
 
 
 def test_native_patch_is_packaged():
@@ -274,6 +276,73 @@ def test_install_binary_atomically_replaces_destination(tmp_path, monkeypatch):
     assert destination.stat().st_mode & 0o111
 
 
+@pytest.fixture
+def shared_macos_upgrade(tmp_path, monkeypatch):
+    installed = tmp_path / "codex-bin"
+    installed.write_text("current")
+    staged = tmp_path / "codex-agentroute-staged"
+    staged.write_text("candidate")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setattr(codex_patch, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(shared_server, "_metadata", lambda: {"binary": str(installed.resolve())})
+    monkeypatch.setattr(shared_server, "_owns_process", lambda owner: True)
+    return installed, staged
+
+
+@pytest.mark.parametrize("result", ["timeout", "denied", "invalid", "error", "authorized"])
+def test_source_upgrade_requires_shared_mcp_access(
+    shared_macos_upgrade, monkeypatch, capsys, result
+):
+    installed, staged = shared_macos_upgrade
+    checked = []
+
+    def discover(args, **options):
+        executable = Path(args[0])
+        checked.append(executable)
+        assert installed.read_text() == "current"
+        assert args[1:] == ["mcp", "list", "--json"]
+        assert options["cwd"] == installed.parent
+        assert options["stderr"] == subprocess.DEVNULL
+        assert options["stdin"] == subprocess.DEVNULL
+        assert options["timeout"] == 30
+        assert options["check"]
+        if executable == staged:
+            if result == "timeout":
+                raise subprocess.TimeoutExpired(args, 30, output=b"private-config")
+            if result == "error":
+                raise subprocess.CalledProcessError(1, args, output=b"private-config")
+            if result == "invalid":
+                return subprocess.CompletedProcess(args, 0, stdout=b"private-config")
+            if result == "denied":
+                return subprocess.CompletedProcess(
+                    args, 0, stdout=b'[{"name":"private-config","auth_status":"not_logged_in"}]'
+                )
+        return subprocess.CompletedProcess(
+            args, 0, stdout=b'[{"name":"private-config","auth_status":"o_auth"}]'
+        )
+
+    monkeypatch.setattr(subprocess, "run", discover)
+    if result == "authorized":
+        install_source_binary(staged, installed)
+        assert installed.read_text() == "candidate"
+    else:
+        with pytest.raises(RuntimeError, match="MCP") as failure:
+            install_source_binary(staged, installed)
+        assert "private-config" not in str(failure.value)
+        assert installed.read_text() == "current"
+    assert checked == [installed, staged]
+    out, err = capsys.readouterr()
+    assert "private-config" not in out + err
+
+
+def test_source_install_without_running_owner_skips_mcp(shared_macos_upgrade, monkeypatch):
+    installed, staged = shared_macos_upgrade
+    monkeypatch.setattr(shared_server, "_owns_process", lambda owner: False)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("unexpected auth check"))
+    install_source_binary(staged, installed)
+    assert installed.read_text() == "candidate"
+
+
 def test_installer_enables_code_mode_and_signs_macos_binary():
     installer = (Path(__file__).parents[1] / "scripts" / "install.sh").read_text()
     launcher = (Path(__file__).parents[1] / "src/agentroute/launcher.py").read_text()
@@ -303,6 +372,7 @@ def test_installer_enables_code_mode_and_signs_macos_binary():
     assert 'RANLIB="${RANLIB:-/usr/bin/ranlib}"' in installer
     assert 'AGENTROUTE_CODEX_STAGED_PATH="$AGENTROUTE_STAGED_CODEX"' in installer
     assert 'Path(os.environ["AGENTROUTE_CODEX_DEST_PATH"])' in installer
+    assert "install_source_binary(" in installer
     assert "reset --hard" not in installer
     assert "AGENTROUTE_PATCHES" not in installer
     assert "https://github.com/atiti/codex.git" in installer

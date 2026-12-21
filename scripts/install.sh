@@ -138,8 +138,8 @@ if [ ! -x "$AGENTROUTE_BIN_DIR/codex-bin" ] \
         "$AGENTROUTE_HOME_DIR/venv/bin/python" -c '
 from pathlib import Path
 import os
-from agentroute.codex_patch import install_binary
-install_binary(
+from agentroute.codex_patch import install_source_binary
+install_source_binary(
     Path(os.environ["AGENTROUTE_CODEX_STAGED_PATH"]),
     Path(os.environ["AGENTROUTE_CODEX_DEST_PATH"]),
 )

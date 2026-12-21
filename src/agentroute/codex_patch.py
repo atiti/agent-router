@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -61,6 +63,58 @@ def build_codex(source: Path, *, release: bool = True) -> Path:
     if not binary.exists():
         raise RuntimeError(f"Codex build did not produce {binary}")
     return binary
+
+
+def _oauth_servers(binary: Path, cwd: Path) -> set[str]:
+    # MCP discovery exercises the native Keychain reads that --version skips.
+    # The JSON includes transport configuration, so never log either stream.
+    try:
+        result = subprocess.run(
+            [str(binary.resolve()), "mcp", "list", "--json"],
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=True,
+            timeout=30,
+        )
+        entries = json.loads(result.stdout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(
+            "MCP discovery timed out. Check for a macOS Keychain prompt and retry the upgrade "
+            "from an interactive login."
+        ) from None
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        raise RuntimeError("MCP access check failed before the shared server upgrade.") from None
+    if not isinstance(entries, list) or not all(
+        isinstance(entry, dict)
+        and isinstance(entry.get("name"), str)
+        and isinstance(entry.get("auth_status"), str)
+        for entry in entries
+    ):
+        raise RuntimeError("Unexpected MCP list response during the shared server upgrade.")
+    return {
+        entry["name"] for entry in entries if entry["auth_status"] in {"o_auth", "oauth"}
+    }
+
+
+def install_source_binary(binary: Path, destination: Path) -> Path:
+    """Check a macOS source build before displacing a running shared owner's CLI."""
+    if sys.platform == "darwin" and destination.is_file():
+        from .config import codex_home
+        from .shared_server import _metadata, _owns_process
+
+        owner = _metadata()
+        if owner.get("binary") == str(destination.resolve()) and _owns_process(owner):
+            print("Checking shared MCP access. Watch for a macOS Keychain prompt.", flush=True)
+            home = codex_home()
+            current = _oauth_servers(destination, home)
+            candidate = _oauth_servers(binary, home)
+            if not current.issubset(candidate):
+                raise RuntimeError(
+                    "The new Codex build lost MCP OAuth access. Check Keychain access and retry."
+                )
+    return install_binary(binary, destination)
 
 
 def install_binary(binary: Path, destination: Path) -> Path:
