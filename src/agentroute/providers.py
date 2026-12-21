@@ -34,8 +34,8 @@ ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 # documented `backend add` invocation cannot drift apart.
 CLAUDE_BRIDGE_TIERS: dict[str, str] = {
     "fast": "claude-haiku-5-5",
-    "normal": "claude-sonnet-5-5",
-    "smart": "claude-sonnet-5-5",
+    "normal": "claude-sonnet-5-6",
+    "smart": "claude-opus-5-6",
     "max": "claude-fable-5-2",
 }
 # The explicit `@fable` backend pins every tier to the current Fable model so a
