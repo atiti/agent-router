@@ -733,9 +733,20 @@ def backend_readiness(config: AppConfig, name: str) -> tuple[bool, list[str]]:
         backend.api_key_env
         and not os.environ.get(backend.api_key_env)
         and backend.api_key_env not in stored
+        and not _worker_has_managed_key(backend.api_key_env)
     ):
         problems.append(f"missing {backend.api_key_env}")
     return not problems, problems
+
+
+def _worker_has_managed_key(name: str) -> bool:
+    """A fleet worker receives backend keys in its snapshot, not the local credential file."""
+    from .fleet import FleetError, managed_api_key
+
+    try:
+        return bool(managed_api_key(name))
+    except (FleetError, OSError, ValueError):
+        return False
 
 
 def credentials_path() -> Path:

@@ -415,3 +415,27 @@ def test_native_launch_rejects_reassigned_credential_binding(tmp_path, monkeypat
     fleet.receive(seal_snapshot(snapshot(config), identity, worker, 2), actual)
     with pytest.raises(ValueError, match="changed during launch"):
         fleet.worker_environment({}, old)
+
+
+def test_worker_snapshot_key_makes_backend_ready(tmp_path, monkeypatch):
+    from agentroute.providers import backend_readiness
+
+    master_home, worker_home, _, worker = setup_pair(tmp_path)
+    actual = worker_home.parent / "fleet"
+    worker_home.rename(actual)
+    monkeypatch.setenv("AGENTROUTE_HOME", str(actual.parent))
+    monkeypatch.delenv("AZURE_OPENAI_API_KEY", raising=False)
+    master = fleet.read_private(master_home / "identity.json")
+    config = default_config()
+    config.backends["azure"].enabled = True
+    config.backends["azure"].base_url = "https://example.openai.azure.com/openai/v1"
+    payload = snapshot(config)
+    payload["files"]["agentroute/backend-credentials.env"] = base64.b64encode(
+        b"export AZURE_OPENAI_API_KEY=managed\n"
+    ).decode()
+
+    # The local credential file is absent; only the snapshot carries the key.
+    assert not (actual.parent / "backend-credentials.env").exists()
+    fleet.receive(seal_snapshot(payload, master, worker, 1), actual)
+
+    assert backend_readiness(load_config(), "azure") == (True, [])
