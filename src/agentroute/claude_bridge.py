@@ -24,11 +24,14 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import hmac
 import io
+import ipaddress
 import json
 import math
 import os
 import re
+import secrets
 import shutil
 import socketserver
 import subprocess
@@ -38,6 +41,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -88,6 +92,10 @@ OAUTH_TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
 OAUTH_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 KEYCHAIN_SERVICE = "Claude Code-credentials"
 API_KEY_ENV = "ANTHROPIC_API_KEY"
+GUARDIAN_PARENT_RESPONSE_HEADER = "X-AgentRoute-Guardian-Parent-Response"
+GUARDIAN_PARENT_THREAD_HEADER = "X-AgentRoute-Guardian-Parent-Thread"
+GUARDIAN_BINDING_UNAVAILABLE = "guardian_binding_unavailable"
+MAX_GUARDIAN_RESPONSE_RECEIPTS = 4_096
 # Anthropic gates some models on the Claude Code version a subscription request
 # claims (Fable 5.2 refuses anything below 2.1.290 with
 # `claude_code_version_too_old`). Mirror the installed CLI when it can be read
@@ -247,6 +255,12 @@ class ProfileIdentityChangedError(CredentialError):
     """A Claude profile's account changed while a conversation was in progress."""
 
 
+@dataclass(frozen=True)
+class _ApiKeyReceipt:
+    thread_id: str
+    generation: bytes
+
+
 class ApiKeyCredential:
     """An Anthropic Console API key, the supported credential for third parties."""
 
@@ -256,6 +270,9 @@ class ApiKeyCredential:
         if not api_key:
             raise CredentialError(f"{API_KEY_ENV} is empty")
         self._api_key = api_key
+        self._guardian_secret = secrets.token_bytes(32)
+        self._guardian_lock = threading.Lock()
+        self._guardian_receipts: OrderedDict[str, _ApiKeyReceipt] = OrderedDict()
 
     def token(self) -> str:  # noqa: D102 - small protocol method
         from .fleet import managed_api_key, managed_file
@@ -268,6 +285,87 @@ class ApiKeyCredential:
 
     def invalidate(self) -> None:  # noqa: D102 - small protocol method
         return
+
+    def _generation(self, token: str) -> bytes:
+        # Compare the exact key sent upstream while keeping receipts process-local
+        # and free of API keys.
+        return hmac.digest(self._guardian_secret, token.encode(), "sha256")
+
+    def record_guardian_response(
+        self, response_id: str, thread_id: str, credential: _ApiKeyRequestCredential
+    ) -> None:
+        """Record the exact outbound credential used by the issuing response."""
+        if credential.source is not self or credential.generation is None:
+            return
+        with self._guardian_lock:
+            self._guardian_receipts[response_id] = _ApiKeyReceipt(thread_id, credential.generation)
+            if len(self._guardian_receipts) > MAX_GUARDIAN_RESPONSE_RECEIPTS:
+                self._guardian_receipts.popitem(last=False)
+
+    def forget_guardian_response(self, response_id: str) -> None:
+        with self._guardian_lock:
+            self._guardian_receipts.pop(response_id, None)
+
+    def guardian_review_credential(
+        self, response_id: str, thread_id: str, requested_profile: str | None
+    ) -> _ApiKeyRequestCredential:
+        if requested_profile is not None:
+            raise ProfileIdentityChangedError("Claude API keys do not use subscription profiles")
+        with self._guardian_lock:
+            receipt = self._guardian_receipts.get(response_id)
+        if receipt is None or receipt.thread_id != thread_id:
+            raise ProfileIdentityChangedError(
+                "Claude issuing response is unavailable for Guardian review"
+            )
+        return _ApiKeyRequestCredential(self, binding=(response_id, receipt))
+
+    def verify_guardian_response(self, response_id: str, thread_id: str) -> None:
+        self.guardian_review_credential(response_id, thread_id, None).verify_current()
+
+
+class _ApiKeyRequestCredential:
+    """Capture the actor's key or enforce its receipt before sending a review."""
+
+    mode: Literal["api-key"] = "api-key"
+
+    def __init__(
+        self, source: ApiKeyCredential, *, binding: tuple[str, _ApiKeyReceipt] | None = None
+    ) -> None:
+        self.source = source
+        self.generation: bytes | None = None
+        self._binding = binding
+
+    def verify_current(self) -> None:
+        self.token()
+
+    def token(self) -> str:
+        try:
+            token = self.source.token()
+        except (CredentialError, OSError, ValueError) as exc:
+            if self._binding is None:
+                raise
+            raise ProfileIdentityChangedError(
+                "Claude issuing API key is unavailable for Guardian review"
+            ) from exc
+        generation = self.source._generation(token)
+        if self._binding is not None:
+            response_id, receipt = self._binding
+            with self.source._guardian_lock:
+                current = self.source._guardian_receipts.get(response_id)
+                matches = current is receipt and hmac.compare_digest(
+                    receipt.generation, generation
+                )
+                if current is receipt and not matches:
+                    del self.source._guardian_receipts[response_id]
+            if not matches:
+                raise ProfileIdentityChangedError(
+                    "Claude issuing API key changed or its Guardian receipt is unavailable"
+                )
+        self.generation = generation
+        return token
+
+    def invalidate(self) -> None:
+        self.source.invalidate()
 
 
 class ClaudeCodeCredential:
@@ -2581,9 +2679,41 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._json(404, {"error": "not found"})
 
     def do_POST(self) -> None:  # noqa: N802 - http.server API
-        if not self.path.split("?")[0].endswith("/responses"):
+        path = self.path.split("?")[0]
+        verify_only = path.endswith("/guardian/review/verify")
+        bound_review = verify_only or path.endswith("/guardian/review")
+        if not bound_review and not path.endswith("/responses"):
             self._json(404, {"error": "not found"})
             return
+        parent_responses = self.headers.get_all(GUARDIAN_PARENT_RESPONSE_HEADER, [])
+        parent_threads = self.headers.get_all(GUARDIAN_PARENT_THREAD_HEADER, [])
+        if not bound_review and (parent_responses or parent_threads):
+            self.close_connection = True
+            self._guardian_error("Guardian binding requires the dedicated review endpoint")
+            return
+        guardian_parent = None
+        if bound_review:
+            peer = ipaddress.ip_address(self.client_address[0])
+            if isinstance(peer, ipaddress.IPv6Address) and peer.ipv4_mapped is not None:
+                peer = peer.ipv4_mapped
+            if not peer.is_loopback:
+                self.close_connection = True
+                self._guardian_error("Guardian review requires a loopback connection")
+                return
+            if (
+                len(parent_responses) != 1
+                or len(parent_threads) != 1
+                or self.headers.get_all("x-openai-subagent", []) != ["guardian"]
+                or re.fullmatch(r"resp_[a-f0-9]{24}", parent_responses[0]) is None
+                or re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", parent_threads[0]) is None
+            ):
+                self.close_connection = True
+                self._guardian_error("Guardian review requires its subagent, response and thread")
+                return
+            guardian_parent = (parent_responses[0], parent_threads[0])
+            if verify_only:
+                self._verify_guardian_response(*guardian_parent)
+                return
         request_order = time.monotonic_ns()
         length = int(self.headers.get("content-length") or 0)
         raw = self.rfile.read(length) if length else b"{}"
@@ -2593,7 +2723,31 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._json(400, {"error": f"invalid JSON: {exc}"})
             return
 
-        self._respond(body, raw, request_order=request_order)
+        self._respond(body, raw, request_order=request_order, guardian_parent=guardian_parent)
+
+    def _guardian_error(self, message: str) -> None:
+        self._json(400, {"error": {"code": GUARDIAN_BINDING_UNAVAILABLE, "message": message}})
+
+    def _verify_guardian_response(self, response_id: str, thread_id: str) -> None:
+        if (
+            self.headers.get_all("content-length", []) not in ([], ["0"])
+            or self.headers.get_all("transfer-encoding", [])
+        ):
+            self.close_connection = True
+            self._guardian_error("Guardian receipt verification requires an empty request")
+            return
+        verify = getattr(self.credentials, "verify_guardian_response", None)
+        try:
+            if not callable(verify):
+                raise ProfileIdentityChangedError(
+                    "Claude issuing account is unavailable for Guardian review"
+                )
+            verify(response_id, thread_id)
+        except CredentialError as exc:
+            self._guardian_error(str(exc))
+            return
+        self.send_response(204)
+        self.end_headers()
 
     def _respond(
         self,
@@ -2601,17 +2755,19 @@ class BridgeHandler(BaseHTTPRequestHandler):
         raw: bytes,
         *,
         request_order: int,
+        guardian_parent: tuple[str, str] | None = None,
         selected_credentials: Any = None,
         attempted_profiles: frozenset[str] = frozenset(),
         sse_started: bool = False,
     ) -> None:
+        bound_review = guardian_parent is not None
         requested_model = str(body.get("model") or self.default_model)
         # The subscription selector is internal routing metadata. Keep it on the
         # body for ClaudeProfilePool.select(), but send only the base model upstream.
         from .claude_profiles import split_profile_model
 
         model, manual_profile = split_profile_model(requested_model)
-        if model == "codex-auto-review":
+        if model == "codex-auto-review" and not bound_review:
             # A GPT turn routed to Claude keeps asking for Codex's GPT reviewer,
             # which Anthropic rejects. Use the reviewer configured for Claude.
             from .providers import CLAUDE_BRIDGE_TIERS, effective_review_model
@@ -2621,7 +2777,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             except KeyError:
                 model = CLAUDE_BRIDGE_TIERS["fast"]
         selector = getattr(self.credentials, "select", None)
-        if manual_profile is not None and not callable(selector):
+        if not bound_review and manual_profile is not None and not callable(selector):
             self._json(
                 400,
                 {
@@ -2635,11 +2791,20 @@ class BridgeHandler(BaseHTTPRequestHandler):
             )
             return
         try:
-            request_credentials = selected_credentials or (
-                selector(body, self.headers) if callable(selector) else self.credentials
-            )
+            if guardian_parent is not None:
+                bind = getattr(self.credentials, "guardian_review_credential", None)
+                if not callable(bind):
+                    raise ProfileIdentityChangedError(
+                        "Claude issuing account is unavailable for Guardian review"
+                    )
+                request_credentials = bind(*guardian_parent, manual_profile)
+            else:
+                request_credentials = selected_credentials or (
+                    selector(body, self.headers) if callable(selector) else self.credentials
+                )
         except ProfileIdentityChangedError as exc:
-            self._json(400, {"error": {"code": "invalid_prompt", "message": str(exc)}})
+            code = GUARDIAN_BINDING_UNAVAILABLE if bound_review else "invalid_prompt"
+            self._json(400, {"error": {"code": code, "message": str(exc)}})
             return
         except CredentialError as exc:
             self._json(502, {"error": str(exc)})
@@ -2704,7 +2869,29 @@ class BridgeHandler(BaseHTTPRequestHandler):
             f"tail={message_tail_hint(payload.get('messages') or [])}"
         )
         mark_started = getattr(self.credentials, "mark_started", None)
+        record_response = getattr(self.credentials, "record_guardian_response", None)
+        forget_response = getattr(self.credentials, "forget_guardian_response", None)
+        request = request_identity(self.headers, body)
+        actor_thread = request["thread_id"] or request["session_id"]
+        record_actor = (
+            actor_thread is not None
+            and not bound_review
+            and self.headers.get("x-openai-subagent") != "guardian"
+            and callable(record_response)
+        )
+        if record_actor and isinstance(request_credentials, ApiKeyCredential):
+            request_credentials = _ApiKeyRequestCredential(request_credentials)
+        recorded_actor = False
+
+        def revoke_actor_receipt() -> None:
+            nonlocal recorded_actor
+            if recorded_actor and callable(forget_response):
+                forget_response(response_id)
+                recorded_actor = False
+
         try:
+            if bound_review:
+                request_credentials.verify_current()
             last_heartbeat = time.monotonic()
             events = observe_stream(
                 self.stream_factory(request_credentials, payload),
@@ -2730,9 +2917,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
                         outcome = "disconnected"
                         return
                     continue
-                if event_type == "message_start" and callable(mark_started):
-                    mark_started(body, self.headers, request_credentials, order=request_order)
                 if event_type == "message_start":
+                    if not bound_review and callable(mark_started):
+                        mark_started(body, self.headers, request_credentials, order=request_order)
+                    if record_actor and not recorded_actor:
+                        record_response(response_id, actor_thread, request_credentials)
+                        recorded_actor = True
                     transformations = (data.get("message") or {}).get("input_transformations")
                     if transformations:
                         self.logger(
@@ -2745,12 +2935,14 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     outcome = "completed"
                 elif event_type == "error":
                     outcome = "failed"
+                    revoke_actor_receipt()
                 if not started:
                     self._start_sse()
                     started = True
                 chunks = stream.feed(event_type, data)
                 if stream.terminal_error:
                     outcome = "failed"
+                    revoke_actor_receipt()
                 # Thinking/signature/tool argument deltas can be buffered until
                 # block completion. Keep Codex's transport alive during that work.
                 if not chunks and time.monotonic() - last_heartbeat >= 10:
@@ -2759,11 +2951,16 @@ class BridgeHandler(BaseHTTPRequestHandler):
                         return
                     last_heartbeat = time.monotonic()
                 for chunk in chunks:
+                    if bound_review and event_type == "message_stop" and chunk.startswith(
+                        b"event: response.completed\n"
+                    ):
+                        request_credentials.verify_current()
                     if not self._chunk(chunk):
                         outcome = "disconnected"
                         return
         except UpstreamRateLimitError as exc:
             outcome = "rate_limited"
+            revoke_actor_receipt()
             self.logger(f"upstream rate limit for {model}: {exc}")
             snapshot = exc.snapshot
             if snapshot is not None:
@@ -2775,7 +2972,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             }
             alternative = (
                 failover(body, self.headers, attempted_profiles)
-                if not upstream_started and callable(failover)
+                if not bound_review and not upstream_started and callable(failover)
                 else None
             )
             if alternative is not None:
@@ -2829,16 +3026,26 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 self._chunk(chunk)
         except CredentialError as exc:
             outcome = "failed"
+            revoke_actor_receipt()
             self.logger(f"upstream error for {model}: {exc}")
+            stale_binding = bound_review and isinstance(exc, ProfileIdentityChangedError)
             if not started:
-                self._json(502, {"error": str(exc)})
+                if stale_binding:
+                    self._json(400, {"error": {
+                        "code": GUARDIAN_BINDING_UNAVAILABLE,
+                        "message": str(exc),
+                    }})
+                else:
+                    self._json(502, {"error": str(exc)})
                 return
+            code = GUARDIAN_BINDING_UNAVAILABLE if stale_binding else "api_error"
             for chunk in stream.feed(
-                "error", {"error": {"type": "api_error", "message": str(exc)}}
+                "error", {"error": {"type": code, "message": str(exc)}}
             ):
                 self._chunk(chunk)
         except Exception as exc:  # noqa: BLE001 - never leak a traceback to the client
             outcome = "failed"
+            revoke_actor_receipt()
             self.logger(f"bridge failure for {model}: {type(exc).__name__}: {exc}")
             if not started:
                 self._json(500, {"error": f"{type(exc).__name__}: {exc}"})
@@ -2858,6 +3065,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
             ):
                 self._chunk(chunk)
         finally:
+            if outcome != "completed":
+                revoke_actor_receipt()
             record_cache_usage(
                 profile=getattr(request_credentials, "profile_name", None)
                 or ("default" if request_credentials.mode == "claude-code" else "api-key"),
@@ -2910,7 +3119,12 @@ def serve(
     models: list[tuple[str, int]] | None = None,
     default_model: str | None = None,
 ) -> None:
-    """Run the bridge until interrupted."""
+    """Run the bridge until interrupted.
+
+    Bound Guardian reviews require an API key or a managed subscription profile
+    pool. A raw ClaudeCodeCredential can serve ordinary responses, but it does
+    not track the account generation needed to authorize a bound review.
+    """
     from .fleet import activate_worker
     activate_worker()
     entries = models or [(DEFAULT_MODEL, DEFAULT_CONTEXT_WINDOW)]

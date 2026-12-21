@@ -644,6 +644,7 @@ def _provider_block(
     model_catalog_path: Path | None = None,
 ) -> str:
     lines = [START_MARKER]
+    bridge_review = runtime_supports_provider_aware_reviewer()
     if model_catalog_path is not None:
         lines.extend([f"model_catalog_json = {_toml_string(str(model_catalog_path))}", ""])
     for name, backend in sorted(config.backends.items()):
@@ -666,6 +667,11 @@ def _provider_block(
         # to the worker tier. Operators can still pin a separately validated model.
         review_target = effective_review_model(config, name)
         lines.append(f"approval_review_model = {_toml_string(review_target)}")
+        if bridge_review and (name, backend.codex_provider) in {
+            ("claude", "agentroute-claude"),
+            ("fable", "agentroute-claude-fable"),
+        }:
+            lines.append('http_headers = { "X-AgentRoute-Guardian-Bridge" = "1" }')
         windows = _provider_context_windows(config, name)
         capability_parts = []
         if windows:
