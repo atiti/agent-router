@@ -7,7 +7,7 @@ import pytest
 import tomllib
 from test_claude_bridge import bridge_server as native_bridge_server  # noqa: F401
 
-from agentroute.claude_bridge import BridgeHandler, translate_request
+from agentroute.claude_bridge import BridgeHandler, _normalize_tool_turns, translate_request
 from agentroute.claude_thinking_store import ThinkingReplayError
 from agentroute.claude_tool_search import validate_search_block
 from agentroute.config import ClaudeCacheConfig, default_config
@@ -29,6 +29,23 @@ def large_request():
         ]
         + [{"type": "function", "name": "exec_command", "parameters": {"type": "object"}}],
     }
+
+
+@pytest.mark.parametrize("missing", ["use", "result", None])
+def test_tool_search_replay_drops_only_incomplete_pairs(missing):
+    use = {"type": "server_tool_use", "id": "srvtoolu_1",
+           "name": "tool_search_tool_regex", "input": {"pattern": "invoice"}}
+    result = {"type": "tool_search_tool_result", "tool_use_id": "srvtoolu_1",
+              "content": {"type": "tool_search_tool_search_result", "tool_references": []}}
+    content = [{"type": "text", "text": "Searching."}]
+    content += [block for label, block in (("use", use), ("result", result)) if label != missing]
+    messages = _normalize_tool_turns([
+        {"role": "user", "content": [{"type": "text", "text": "Find invoice"}]},
+        {"role": "assistant", "content": content},
+        {"role": "user", "content": [{"type": "text", "text": "Continue"}]},
+    ])
+    expected = [content[0], use, result] if missing is None else [content[0]]
+    assert messages[1]["content"] == expected
 
 
 def test_large_catalog_keeps_all_schemas_but_loads_only_core_tools():

@@ -836,7 +836,7 @@ def _repair_trailing_assistant(messages: list[dict[str, Any]]) -> dict[str, Any]
 
 
 def _drop_unpaired_search_blocks(messages: list[dict[str, Any]]) -> None:
-    """Remove hosted web search blocks whose partner was not restored.
+    """Remove hosted search blocks whose partner was not restored.
 
     A search call and its result are replayed as separate items, and each is only restored
     when its prefix still matches. After compaction or a provider switch one half can be
@@ -846,32 +846,33 @@ def _drop_unpaired_search_blocks(messages: list[dict[str, Any]]) -> None:
         if message["role"] != "assistant":
             continue
         content = message["content"]
-        uses = {
-            str(b.get("id"))
-            for b in content
-            if b.get("type") == "server_tool_use" and b.get("name") == "web_search"
-        }
-        results = {
-            str(b.get("tool_use_id")) for b in content if b.get("type") == "web_search_tool_result"
-        }
-        paired = uses & results
+        types = {"web_search": "web_search_tool_result",
+                 "tool_search_tool_regex": "tool_search_tool_result"}
+        paired = {}
+        for name, result_type in types.items():
+            uses = {b.get("id") for b in content if b.get("type") == "server_tool_use"
+                    and b.get("name") == name and b.get("id")}
+            results = {b.get("tool_use_id") for b in content
+                       if b.get("type") == result_type and b.get("tool_use_id")}
+            paired[name] = uses & results
+        result_names = {result: name for name, result in types.items()}
         kept = [
             b
             for b in content
             if not (
                 (
                     b.get("type") == "server_tool_use"
-                    and b.get("name") == "web_search"
-                    and str(b.get("id")) not in paired
+                    and b.get("name") in types
+                    and b.get("id") not in paired[b["name"]]
                 )
                 or (
-                    b.get("type") == "web_search_tool_result"
-                    and str(b.get("tool_use_id")) not in paired
+                    b.get("type") in result_names
+                    and b.get("tool_use_id") not in paired[result_names[b["type"]]]
                 )
             )
         ]
         if len(kept) != len(content):
-            log(f"dropped {len(content) - len(kept)} unpaired web search block(s) from history")
+            log(f"dropped {len(content) - len(kept)} unpaired search block(s) from history")
             message["content"] = kept or [{"type": "text", "text": "(earlier search omitted)"}]
 
 
