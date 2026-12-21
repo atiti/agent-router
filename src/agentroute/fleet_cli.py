@@ -37,13 +37,28 @@ def add(
     url: str | None = typer.Option(
         None, help="Worker listener URL, for example http://100.64.0.5:8097."
     ),
+    accounts: str | None = typer.Option(
+        None,
+        help="Comma-separated logins this worker may receive, such as gpt or claude/second. "
+        "Default is every login, and an existing scope is kept.",
+    ),
+    all_accounts: bool = typer.Option(
+        False, "--all-accounts", help="Remove an existing login scope and send every login."
+    ),
 ) -> None:
     """Enroll a worker with a listener URL or an outbound transport command."""
     if (transport is None) == (url is None):
         raise typer.BadParameter("Give either a transport file or --url")
     try:
         target = {"url": url} if url else json.loads(transport.read_text())
-        fleet.enroll_worker(name, json.loads(enrollment.read_text()), target)
+        scope = [item.strip() for item in accounts.split(",") if item.strip()] if accounts else None
+        fleet.enroll_worker(
+            name,
+            json.loads(enrollment.read_text()),
+            target,
+            accounts=scope,
+            all_accounts=all_accounts,
+        )
     except (OSError, ValueError) as error:
         raise typer.BadParameter(str(error)) from error
     typer.echo(f"Enrolled {name}; the master will push without opening a listener.")
@@ -164,6 +179,7 @@ def collect_fleet(live: bool) -> dict:
             "last_synced_at": last.get("last_synced_at"),
             "last_synced_generation": last.get("last_synced_generation"),
             "reason": last.get("reason"),
+            "accounts": target.get("accounts"),
         }
         if live:
             try:
@@ -202,7 +218,7 @@ def render_fleet(report: dict, console: Console, now: float) -> None:
     )
 
     table = Table(box=box.ROUNDED, border_style="blue", header_style="bold blue")
-    for column in ("Worker", "Link", "Status", "Last sync", "Gen", "Details"):
+    for column in ("Worker", "Link", "Logins", "Status", "Last sync", "Gen", "Details"):
         table.add_column(column, overflow="fold" if column == "Link" else "ellipsis")
     for row in workers:
         icon, style = sync_state(row["state"])
@@ -224,6 +240,9 @@ def render_fleet(report: dict, console: Console, now: float) -> None:
         table.add_row(
             name,
             Text(row["transport"], style="cyan"),
+            Text(", ".join(row["accounts"]), style="magenta")
+            if row.get("accounts")
+            else Text("all", style="dim"),
             Text(f"{icon} {row['state']}", style=style),
             age_text(row["last_synced_at"], now),
             str(row["last_synced_generation"] or "-"),

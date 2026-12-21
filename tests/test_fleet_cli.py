@@ -218,3 +218,26 @@ def test_fleet_overview_colors_health_expiry_and_usage():
     assert "w2 (disabled)" in plain and "TimeoutExpired" in plain
     assert "4.0M" in plain and "█" in plain and "login-missing" in plain
     assert "\x1b[" in styled
+
+
+def test_add_with_login_scope_shows_in_the_fleet_view(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTROUTE_HOME", str(tmp_path / "master"))
+    runner = CliRunner()
+    assert runner.invoke(app, ["sync", "init", "master", "master"]).exit_code == 0
+    worker = fleet.initialize("worker", "voice", tmp_path / "worker")
+    enrollment = tmp_path / "worker.json"
+    enrollment.write_text(json.dumps(worker))
+    args = ["sync", "add", "voice", str(enrollment), "--url", "http://100.64.0.5:8098"]
+    assert runner.invoke(app, [*args, "--accounts", "gpt/markster, claude"]).exit_code == 0
+    rows = json.loads(runner.invoke(app, ["fleet", "--json"]).output)["workers"]
+    assert rows[0]["accounts"] == ["claude", "gpt/markster"]
+    table = runner.invoke(app, ["fleet"], env={"COLUMNS": "200"})
+    assert "claude, gpt/markster" in table.output
+    # Adding again without a scope keeps it; --all-accounts widens it.
+    assert runner.invoke(app, args).exit_code == 0
+    assert json.loads(runner.invoke(app, ["fleet", "--json"]).output)["workers"][0]["accounts"]
+    assert runner.invoke(app, [*args, "--all-accounts"]).exit_code == 0
+    assert (
+        json.loads(runner.invoke(app, ["fleet", "--json"]).output)["workers"][0]["accounts"] is None
+    )
+    assert runner.invoke(app, [*args, "--accounts", "BAD NAME"]).exit_code != 0

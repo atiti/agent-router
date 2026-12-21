@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Limit what a fleet worker can receive. `agentroute sync add NAME ENROLLMENT --url URL --accounts
+  gpt/markster` seals only the listed logins, their files and API keys for that worker, so a
+  sandboxed service never holds the master's other credentials. An existing scope persists when a
+  worker is added again, `--all-accounts` widens it, and `agentroute fleet` shows each scope.
+  See [limit the logins a worker receives](docs/fleet-sync.md#limit-the-logins-a-worker-receives).
+
 - Serialize concurrent Claude profile refreshes across AgentRoute processes so a
   second refresh does not reuse a rotating credential while the first is in progress.
 

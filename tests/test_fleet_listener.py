@@ -146,3 +146,97 @@ def test_gateway_usage_counts_streamed_and_failed_requests(tmp_path):
     assert rows["claude"]["input_tokens"] == 40 and rows["claude"]["output_tokens"] == 7
     assert rows["gpt"]["output_tokens"] == 2
     assert gateway_usage.usage_from_tail(b"data: partial") is None
+
+
+def scoped_snapshot():
+    """A snapshot with every kind of login, as the master would collect it."""
+    config = default_config().model_dump(mode="json")
+    config["backends"]["azure"]["api_key_env"] = "AZURE_KEY"
+    config["backends"]["deepseek"]["api_key_env"] = "DEEPSEEK_KEY"
+
+    def file(text):
+        return base64.b64encode(text.encode()).decode()
+
+    return {
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "config": config,
+        "files": {
+            "codex/central/auth.json": file("central"),
+            "codex/markster/auth.json": file("markster"),
+            "claude/second/.credentials.json": file("claude"),
+            "grok/auth.json": file("grok"),
+            "agentroute/backend-credentials.env": file(
+                "export AZURE_KEY=a1\nexport DEEPSEEK_KEY=d1\nexport OTHER=x\n"
+            ),
+            "agentroute/gemini-oauth.json": file("gemini"),
+            "extras/setup": file("setup"),
+        },
+        "accounts": [
+            {"provider": "gpt", "profile": "central", "status": "ready"},
+            {"provider": "gpt", "profile": "markster", "status": "ready"},
+            {"provider": "claude", "profile": "second", "status": "ready"},
+            {"provider": "grok", "profile": "default", "status": "ready"},
+            {"provider": "azure", "profile": "api-key", "status": "ready"},
+            {"provider": "deepseek", "profile": "api-key", "status": "ready"},
+        ],
+        "environment": {"GOOGLE_CLOUD_PROJECT": "p"},
+    }
+
+
+def test_login_scope_keeps_only_allowed_logins_and_their_files():
+    from agentroute.fleet_bundle import restrict_snapshot
+
+    chatgpt = restrict_snapshot(scoped_snapshot(), ["gpt/markster"])
+    assert set(chatgpt["files"]) == {"codex/markster/auth.json"}
+    assert [row["profile"] for row in chatgpt["accounts"]] == ["markster"]
+    assert chatgpt["environment"] == {}
+    assert chatgpt["config"] == scoped_snapshot()["config"]
+
+    whole_provider = restrict_snapshot(scoped_snapshot(), ["gpt"])
+    assert set(whole_provider["files"]) == {"codex/central/auth.json", "codex/markster/auth.json"}
+
+    keys = restrict_snapshot(scoped_snapshot(), ["deepseek"])
+    assert set(keys["files"]) == {"agentroute/backend-credentials.env"}
+    kept = base64.b64decode(keys["files"]["agentroute/backend-credentials.env"]).decode()
+    assert kept == "export DEEPSEEK_KEY=d1\n"
+
+    assert restrict_snapshot(scoped_snapshot(), ["grok", "gemini"])["environment"] == {
+        "GOOGLE_CLOUD_PROJECT": "p"
+    }
+    assert restrict_snapshot(scoped_snapshot(), ["claude/other"])["files"] == {}
+
+
+def test_scoped_worker_receives_only_its_logins_and_scope_survives_re_adding(tmp_path, monkeypatch):
+    master_home, worker_home = tmp_path / "master/fleet", tmp_path / "worker/fleet"
+    master = fleet.initialize("master", "master", master_home)
+    worker = fleet.initialize("worker", "worker", worker_home)
+    fleet.trust_master(master, worker_home)
+    fleet.enroll_worker("worker", worker, ["receiver"], master_home, accounts=["gpt/markster"])
+    monkeypatch.setattr(
+        "agentroute.fleet_bundle.SnapshotCollector.collect", lambda *a, **k: scoped_snapshot()
+    )
+
+    def deliver(argv, pending, timeout):
+        return json.dumps(fleet.receive(pending.read_bytes(), worker_home)).encode()
+
+    monkeypatch.setattr(fleet, "_send_snapshot", deliver)
+    assert fleet.push(default_config(), home=master_home)["workers"]["worker"]["state"] == "synced"
+    received = {
+        p.relative_to(worker_home / "current/files").as_posix()
+        for p in (worker_home / "current/files").rglob("*")
+        if p.is_file()
+    }
+    assert received == {"codex/markster/auth.json"}
+
+    # Re-adding without a scope keeps it. Widening needs an explicit request.
+    fleet.enroll_worker("worker", worker, ["receiver"], master_home)
+    settings = fleet.read_private(master_home / "master.json")
+    assert settings["workers"]["worker"]["accounts"] == ["gpt/markster"]
+    fleet.enroll_worker("worker", worker, ["receiver"], master_home, all_accounts=True)
+    assert "accounts" not in fleet.read_private(master_home / "master.json")["workers"]["worker"]
+    with pytest.raises(fleet.FleetError, match="not both"):
+        fleet.enroll_worker(
+            "worker", worker, ["receiver"], master_home, accounts=["gpt"], all_accounts=True
+        )
+    with pytest.raises(fleet.FleetError, match="provider"):
+        fleet.enroll_worker("worker", worker, ["receiver"], master_home, accounts=["GPT/../x"])
