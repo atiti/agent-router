@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fix Claude requests rejected for a search call without its result. Searches waiting on a client
+  tool now survive replay, and one that cannot be answered, because other content arrived with the
+  tool results or half was lost, is dropped so Claude can search again.
+
 - Wake a `wait event NAME` registration when the producer fires that name with `--event-id`.
   The event was recorded and reported as sent, but the waiting session slept until its deadline.
   See [worker and service handoffs](docs/event-waits.md#worker-and-service-handoffs).
