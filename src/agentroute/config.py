@@ -583,6 +583,13 @@ class PricingConfig(BaseModel):
                 cache_write_1h_per_million=4.00,
                 output_per_million=10.00,
             ),
+            "claude-sonnet-5-6": ModelPrice(
+                input_per_million=2.00,
+                cached_input_per_million=0.10,
+                cache_write_per_million=2.50,
+                cache_write_1h_per_million=4.00,
+                output_per_million=10.00,
+            ),
             "claude-fable-5-1": ModelPrice(
                 input_per_million=10.00,
                 cached_input_per_million=0.25,
@@ -607,6 +614,13 @@ class PricingConfig(BaseModel):
                 output_per_million=25.00,
             ),
             "claude-opus-5-5": ModelPrice(
+                input_per_million=4.00,
+                cached_input_per_million=0.20,
+                cache_write_per_million=5.00,
+                cache_write_1h_per_million=8.00,
+                output_per_million=20.00,
+            ),
+            "claude-opus-5-6": ModelPrice(
                 input_per_million=4.00,
                 cached_input_per_million=0.20,
                 cache_write_per_million=5.00,

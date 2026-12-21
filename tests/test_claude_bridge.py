@@ -2551,7 +2551,7 @@ def test_effort_catalog_and_opt_in_fable():
     descriptors = {entry["slug"]: entry for entry in model_catalog(models)["models"]}
     assert all(entry["node_repl_auto_review_required"] for entry in descriptors.values())
     assert descriptors["claude-fable-5-2"]["default_reasoning_level"] == "high"
-    for name in ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-fable-5-2"]:
+    for name in ["claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6", "claude-fable-5-2"]:
         assert descriptors[name]["supports_reasoning_effort_updates"] is True
         assert [level["effort"] for level in descriptors[name]["supported_reasoning_levels"]] == [
             "low",

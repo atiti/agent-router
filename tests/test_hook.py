@@ -1330,7 +1330,13 @@ def test_named_profile_overrides_prior_provider_after_interrupt_or_resume(
     assert specific is not None, output
     assert specific["modelProvider"] == "agentroute-claude"
     assert specific["requireAppliedRoute"] is True
-    assert specific["model"] == "claude-sonnet-5-5@agentroute-profile-second"
+    # A resumed Claude turn keeps the tier it had reached.
+    expected = (
+        "claude-sonnet-5-6"
+        if outcome == "completed" and "@smart" not in selector
+        else "claude-opus-5-6"
+    )
+    assert specific["model"] == f"{expected}@agentroute-profile-second"
     assert specific["stripPromptPrefixBytes"] == len(f"{selector} ".encode())
     assert "BACKEND_OVERRIDE" in store.latest_route("same-thread")["reason_codes"]
     assert store.route_preference("same-thread") == "claude"
@@ -1338,17 +1344,17 @@ def test_named_profile_overrides_prior_provider_after_interrupt_or_resume(
     store.record_completion(
         "same-thread",
         "turn-2",
-        "claude-sonnet-5-5",
+        expected,
         outcome=outcome,
         actual_backend="claude",
         application_receipt={
             "status": "applied",
             "requested": {
-                "model": "claude-sonnet-5-5@agentroute-profile-second",
+                "model": f"{expected}@agentroute-profile-second",
                 "provider": "agentroute-claude",
             },
             "actual": {
-                "model": "claude-sonnet-5-5@agentroute-profile-second",
+                "model": f"{expected}@agentroute-profile-second",
                 "provider": "agentroute-claude",
             },
         },
@@ -1359,7 +1365,7 @@ def test_named_profile_overrides_prior_provider_after_interrupt_or_resume(
         store,
         "continue",
         turn_id="turn-3",
-        model="claude-sonnet-5-5",
+        model=expected,
         model_provider="agentroute-claude",
     )
     assert continued["hookSpecificOutput"]["modelProvider"] == "agentroute-claude"

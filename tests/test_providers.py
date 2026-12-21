@@ -383,7 +383,7 @@ def test_bridge_model_update_is_explicit_and_preserves_automatic_routes(tmp_path
     ensure_claude_bridge_backend(config, 8091)
     assert config.backends["fable"].tiers["max"].model == "claude-fable-5-1"
     ensure_claude_bridge_backend(config, 8091, update_models=True)
-    assert config.backends["claude"].tiers["smart"].model == "claude-sonnet-5-5"
+    assert config.backends["claude"].tiers["smart"].model == "claude-opus-5-6"
     assert config.backends["claude"].tiers["max"].model == "claude-fable-5-2"
     assert all(
         target.model == "claude-fable-5-2" and target.reasoning_effort == "high"
