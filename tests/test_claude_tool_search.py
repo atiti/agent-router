@@ -48,6 +48,35 @@ def test_tool_search_replay_drops_only_incomplete_pairs(missing):
     assert messages[1]["content"] == expected
 
 
+@pytest.mark.parametrize("name", ["tool_search_tool_regex", "web_search"])
+@pytest.mark.parametrize("shape", ["pending", "answered", "text_beside", "unanswered"])
+def test_search_deferred_behind_a_client_tool(name, shape):
+    result_type = "web_search_tool_result" if name == "web_search" else "tool_search_tool_result"
+    search = {"type": "server_tool_use", "id": "srvtoolu_1", "name": name, "input": {}}
+    result = {"type": result_type, "tool_use_id": "srvtoolu_1", "content": []}
+    call = {"type": "tool_use", "id": "toolu_1", "name": "exec_command", "input": {}}
+    outputs = [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"}]
+    if shape == "text_beside":
+        outputs.append({"type": "text", "text": "Also check March."})
+    history = [
+        {"role": "user", "content": [{"type": "text", "text": "Find invoice"}]},
+        {"role": "assistant", "content": [search]},
+        {"role": "assistant", "content": [call]},
+        {"role": "user", "content": outputs},
+    ]
+    if shape == "answered":
+        history.append({"role": "assistant", "content": [result]})
+    if shape == "unanswered":
+        history.append({"role": "assistant", "content": [{"type": "text", "text": "Done."}]})
+
+    messages = _normalize_tool_turns(history)
+
+    kept = shape in {"pending", "answered"}
+    assert messages[1]["content"] == ([search, call] if kept else [call])
+    if shape == "answered":
+        assert messages[3]["content"] == [result]
+
+
 def test_large_catalog_keeps_all_schemas_but_loads_only_core_tools():
     body = large_request()
     original = copy.deepcopy(body)

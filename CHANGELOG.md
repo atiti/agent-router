@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fix Claude requests rejected for a search call without its result. Searches waiting on a client
+  tool now survive replay, and one that cannot be answered, because other content arrived with the
+  tool results or half was lost, is dropped so Claude can search again.
+
 - Stop losing wait wakes when Codex refuses a model switch. Without an explicit model, account or
   backend selection, the wake continues on the thread's current settings. A wake whose turn ended
   before accepting its message is queued again, up to three turns.
