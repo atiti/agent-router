@@ -27,15 +27,159 @@ def init(role: str, name: str) -> None:
 
 
 @app.command("add")
-def add(name: str, enrollment: Path, transport: Path) -> None:
-    """Enroll a worker and an outbound transport JSON argument array."""
+def add(
+    name: str,
+    enrollment: Path,
+    transport: Path | None = typer.Argument(None, help="JSON transport file: argv array or {url}."),
+    url: str | None = typer.Option(
+        None, help="Worker listener URL, for example http://100.64.0.5:8097."
+    ),
+) -> None:
+    """Enroll a worker with a listener URL or an outbound transport command."""
+    if (transport is None) == (url is None):
+        raise typer.BadParameter("Give either a transport file or --url")
     try:
-        fleet.enroll_worker(
-            name, json.loads(enrollment.read_text()), json.loads(transport.read_text())
-        )
+        target = {"url": url} if url else json.loads(transport.read_text())
+        fleet.enroll_worker(name, json.loads(enrollment.read_text()), target)
     except (OSError, ValueError) as error:
         raise typer.BadParameter(str(error)) from error
     typer.echo(f"Enrolled {name}; the master will push without opening a listener.")
+
+
+@app.command("listen")
+def listen(
+    host: str = typer.Option(
+        "127.0.0.1", help="Interface to bind. Use a private address, such as a Tailscale IP."
+    ),
+    port: int = typer.Option(8097, help="Port to bind."),
+) -> None:
+    """Accept authenticated master pushes and status requests on this worker."""
+    from .fleet_listener import serve
+
+    try:
+        serve(host=host, port=port)
+    except (OSError, ValueError) as error:
+        raise typer.BadParameter(str(error)) from error
+
+
+@app.command("fleet")
+def fleet_view(
+    live: bool = typer.Option(False, help="Ask listener workers for their signed status."),
+    as_json: bool = typer.Option(False, "--json", help="Print JSON."),
+) -> None:
+    """Show enrolled workers, their last sync and, with --live, accounts and usage."""
+    from datetime import datetime
+
+    from rich.console import Console
+    from rich.table import Table
+
+    home = fleet.fleet_home()
+    try:
+        settings = fleet.read_private(home / "master.json")
+    except ValueError as error:
+        raise typer.BadParameter("This machine is not a fleet master") from error
+    state_path = home / "publish.json"
+    published = fleet.read_private(state_path) if state_path.exists() else {}
+    rows = []
+    for name, target in settings.get("workers", {}).items():
+        transport = target.get("transport")
+        last = published.get("workers", {}).get(name, {})
+        row = {
+            "worker": name,
+            "enabled": target.get("enabled", True),
+            "transport": transport["url"] if isinstance(transport, dict) else "command",
+            "state": last.get("state", "never"),
+            "generation": last.get("generation"),
+            "last_attempt_at": last.get("at"),
+            "last_synced_at": last.get("last_synced_at"),
+            "last_synced_generation": last.get("last_synced_generation"),
+            "reason": last.get("reason"),
+        }
+        if live:
+            try:
+                row["live"] = fleet.query_status(name, home)
+            except (OSError, ValueError) as error:
+                row["live_error"] = (
+                    str(error) if isinstance(error, fleet.FleetError) else type(error).__name__
+                )
+        rows.append(row)
+    if as_json:
+        typer.echo(
+            json.dumps(
+                {
+                    "master": settings.get("id"),
+                    "generation": published.get("generation"),
+                    "accounts": published.get("accounts", []),
+                    "workers": rows,
+                },
+                indent=2,
+            )
+        )
+        return
+
+    def when(value: float | None) -> str:
+        if not value:
+            return "-"
+        age = time.time() - value
+        span = f"{int(age // 60)}m ago" if age < 7200 else f"{int(age // 3600)}h ago"
+        return f"{datetime.fromtimestamp(value):%Y-%m-%d %H:%M} ({span})"
+
+    console = Console()
+    table = Table(title=f"AgentRoute fleet · master {settings.get('id')}")
+    for column in ("Worker", "Transport", "State", "Last sync", "Generation", "Note"):
+        table.add_column(column)
+    for row in rows:
+        note = row.get("reason") or row.get("live_error") or ""
+        live_row = row.get("live")
+        if live_row:
+            version = live_row.get("agentroute_version")
+            note = f"installed g{live_row.get('generation')} · AgentRoute {version}"
+        table.add_row(
+            row["worker"] + ("" if row["enabled"] else " (disabled)"),
+            row["transport"],
+            row["state"],
+            when(row["last_synced_at"]),
+            str(row["last_synced_generation"] or "-"),
+            note,
+        )
+    console.print(table)
+    accounts = Table(title="Published accounts")
+    for column in ("Provider", "Profile", "Status", "Expires"):
+        accounts.add_column(column)
+    for account in published.get("accounts", []):
+        accounts.add_row(
+            account.get("provider", ""),
+            account.get("profile", ""),
+            account.get("status", ""),
+            account.get("expires_at") or account.get("detail") or "-",
+        )
+    console.print(accounts)
+    for row in rows:
+        usage = (row.get("live") or {}).get("usage_7d")
+        if usage is None:
+            continue
+        table = Table(title=f"{row['worker']} gateway usage, last 7 days")
+        for column in (
+            "Backend",
+            "Requests",
+            "Failures",
+            "Input tokens",
+            "Output tokens",
+            "Last day",
+        ):
+            table.add_column(column)
+        for item in usage:
+            table.add_row(
+                item["backend"],
+                str(item["requests"]),
+                str(item["failures"]),
+                f"{item['input_tokens']:,}",
+                f"{item['output_tokens']:,}",
+                item["last_day"],
+            )
+        console.print(
+            table if usage else f"{row['worker']}: no gateway requests in the last 7 days"
+        )
 
 
 @app.command("trust")

@@ -93,3 +93,26 @@ def test_worker_launch_materializes_new_native_backend(tmp_path, monkeypatch):
     assert not (tmp_path / "history/config.toml").exists()
     assert any(item.startswith("model_providers.custom=") for item in captured)
     assert any("https://custom.example/v1" in item for item in captured)
+
+
+def test_add_with_listener_url_and_fleet_view(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTROUTE_HOME", str(tmp_path / "master"))
+    runner = CliRunner()
+    assert runner.invoke(app, ["sync", "init", "master", "master"]).exit_code == 0
+    worker = fleet.initialize("worker", "worker-a", tmp_path / "worker")
+    enrollment = tmp_path / "worker.json"
+    enrollment.write_text(json.dumps(worker))
+    both = runner.invoke(app, ["sync", "add", "worker-a", str(enrollment)])
+    assert both.exit_code != 0
+    result = runner.invoke(
+        app, ["sync", "add", "worker-a", str(enrollment), "--url", "http://100.64.0.5:8097"]
+    )
+    assert result.exit_code == 0, result.output
+    view = runner.invoke(app, ["sync", "fleet", "--json"])
+    assert view.exit_code == 0, view.output
+    rows = json.loads(view.output)["workers"]
+    assert rows[0]["worker"] == "worker-a"
+    assert rows[0]["transport"] == "http://100.64.0.5:8097"
+    assert rows[0]["state"] == "never"
+    table = runner.invoke(app, ["sync", "fleet"])
+    assert table.exit_code == 0 and "worker-a" in table.output

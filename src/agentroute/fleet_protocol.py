@@ -44,6 +44,10 @@ _GENERATION_DIR = re.compile(r"generations/" + _GENERATION_NAME.pattern)
 _SNAPSHOT_DOMAIN = b"agentroute fleet snapshot v1\0"
 _KEY_DOMAIN = b"agentroute fleet snapshot key v1\0"
 _RECEIPT_DOMAIN = b"agentroute fleet receipt v1\0"
+_STATUS_REQUEST_DOMAIN = b"agentroute fleet status request v1\0"
+_STATUS_REPORT_DOMAIN = b"agentroute fleet status report v1\0"
+STATUS_MAX_SKEW_SECONDS = 120
+MAX_STATUS_REPORT_BYTES = 64 * 1024
 _HEADER_FIELDS = {
     "version",
     "master_id",
@@ -553,6 +557,88 @@ def verify_receipt(
         verifier.verify(signature, _RECEIPT_DOMAIN + _json_bytes(fields))
     except InvalidSignature:
         raise FleetProtocolError("invalid fleet receipt signature") from None
+
+
+def sign_status_request(master: dict[str, Any], worker_id: str, now: float) -> dict[str, Any]:
+    """Ask one worker for its status. Only the trusted master can sign this request."""
+    signer, _ = _identity_keys(master, "master")
+    if not _node_id(worker_id):
+        raise FleetProtocolError("invalid fleet worker ID")
+    fields = {
+        "version": VERSION,
+        "master_id": master["id"],
+        "worker_id": worker_id,
+        "issued_at": int(now),
+        "nonce": _b64(os.urandom(16)),
+    }
+    return {**fields, "signature": _b64(signer.sign(_STATUS_REQUEST_DOMAIN + _json_bytes(fields)))}
+
+
+def verify_status_request(
+    request: Any, master: dict[str, Any], worker_id: str, now: float
+) -> dict[str, Any]:
+    """Check the master's signature, the addressed worker and the request's freshness."""
+    keys = {"version", "master_id", "worker_id", "issued_at", "nonce"}
+    if not (
+        _fields(request, keys | {"signature"})
+        and _version(request["version"])
+        and request["master_id"] == master.get("id")
+        and request["worker_id"] == worker_id
+        and isinstance(request["issued_at"], int)
+        and not isinstance(request["issued_at"], bool)
+        and abs(now - request["issued_at"]) <= STATUS_MAX_SKEW_SECONDS
+    ):
+        raise FleetProtocolError("invalid or expired fleet status request")
+    _unb64(request["nonce"], length=16)
+    verifier, _ = _public_keys(master, "master")
+    fields = {key: request[key] for key in keys}
+    try:
+        verifier.verify(
+            _unb64(request["signature"], length=64), _STATUS_REQUEST_DOMAIN + _json_bytes(fields)
+        )
+    except InvalidSignature:
+        raise FleetProtocolError("invalid fleet status request signature") from None
+    return fields
+
+
+def sign_status_report(
+    report: dict[str, Any], worker: dict[str, Any], request: dict[str, Any]
+) -> dict[str, Any]:
+    """Sign the worker's status report and bind it to the master's request nonce."""
+    signer, _ = _identity_keys(worker, "worker")
+    fields = {
+        "version": VERSION,
+        "worker_id": worker["id"],
+        "nonce": request["nonce"],
+        "report": report,
+    }
+    if len(_json_bytes(fields)) > MAX_STATUS_REPORT_BYTES:
+        raise FleetProtocolError("fleet status report is too large")
+    return {**fields, "signature": _b64(signer.sign(_STATUS_REPORT_DOMAIN + _json_bytes(fields)))}
+
+
+def verify_status_report(
+    signed: Any, worker: dict[str, Any], request: dict[str, Any]
+) -> dict[str, Any]:
+    """Return the report only when the enrolled worker signed it for this request."""
+    keys = {"version", "worker_id", "nonce", "report"}
+    if not (
+        _fields(signed, keys | {"signature"})
+        and _version(signed["version"])
+        and signed["worker_id"] == worker.get("id")
+        and signed["nonce"] == request["nonce"]
+        and isinstance(signed["report"], dict)
+    ):
+        raise FleetProtocolError("invalid fleet status report")
+    verifier, _ = _public_keys(worker, "worker")
+    fields = {key: signed[key] for key in keys}
+    try:
+        verifier.verify(
+            _unb64(signed["signature"], length=64), _STATUS_REPORT_DOMAIN + _json_bytes(fields)
+        )
+    except InvalidSignature:
+        raise FleetProtocolError("invalid fleet status report signature") from None
+    return signed["report"]
 
 
 def current_snapshot_dir(home: Path) -> Path | None:

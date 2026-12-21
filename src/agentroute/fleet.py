@@ -18,6 +18,8 @@ from yaml import YAMLError
 from .config import AppConfig, agentroute_home
 
 MAX_TRANSPORT_OUTPUT = 64 * 1024
+RECEIVE_PATH = "/v1/fleet/receive"
+STATUS_PATH = "/v1/fleet/status"
 _COLLECTOR = None
 
 
@@ -131,11 +133,58 @@ def enroll_worker(
 
 
 def _valid_transport(transport: Any) -> bool:
+    """A transport is a command argument array or ``{"url": "http(s)://host:port"}``."""
+    if isinstance(transport, dict):
+        return transport.keys() == {"url"} and _valid_listener_url(transport["url"])
     return (
         isinstance(transport, list)
         and bool(transport)
         and all(isinstance(arg, str) and arg and "\0" not in arg for arg in transport)
     )
+
+
+def _valid_listener_url(url: Any) -> bool:
+    from urllib.parse import urlsplit
+
+    if not isinstance(url, str) or len(url) > 512:
+        return False
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return False
+    return (
+        parts.scheme in {"http", "https"}
+        and bool(parts.hostname)
+        and port is not None
+        and not parts.username
+        and not parts.password
+        and parts.path in {"", "/"}
+        and not parts.query
+        and not parts.fragment
+    )
+
+
+def _listener_post(url: str, path: str, body: bytes, content_type: str, timeout: int) -> bytes:
+    """POST to a worker listener without proxies and return a bounded success body."""
+    import urllib.error
+    import urllib.request
+
+    request = urllib.request.Request(
+        url.rstrip("/") + path,
+        data=body,
+        method="POST",
+        headers={"Content-Type": content_type, "User-Agent": "agentroute-fleet"},
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            data = response.read(MAX_TRANSPORT_OUTPUT + 1)
+    except urllib.error.HTTPError as error:
+        raise FleetError(f"Worker listener rejected the request ({error.code})") from None
+    if len(data) > MAX_TRANSPORT_OUTPUT:
+        raise FleetError("Worker transport output exceeded the receipt limit")
+    return data
 
 
 def trust_master(enrollment: dict, home: Path | None = None, overrides: dict | None = None) -> None:
@@ -178,8 +227,16 @@ def receive(envelope: bytes, home: Path | None = None) -> dict:
     return receipt
 
 
-def _send_snapshot(transport: list[str], pending: Path, timeout: int) -> bytes:
+def _send_snapshot(transport: list[str] | dict, pending: Path, timeout: int) -> bytes:
     """Send the encrypted outbox and collect at most one bounded receipt."""
+    if isinstance(transport, dict):
+        return _listener_post(
+            transport["url"],
+            RECEIVE_PATH,
+            pending.read_bytes(),
+            "application/octet-stream",
+            timeout,
+        )
     deadline = time.monotonic() + timeout
     with pending.open("rb") as source:
         child = subprocess.Popen(
@@ -366,6 +423,63 @@ def push(
                 # The signed delivery is durable. A retry of these same bytes is safe.
                 pass
         return {"workers": results, "accounts": state.get("accounts", [])}
+
+
+def worker_status_report(home: Path | None = None) -> dict:
+    """Describe this worker's installed setup, account readiness and gateway usage.
+
+    The report holds no login material, prompts or file contents.
+    """
+    from . import __version__, gateway_usage
+    from .fleet_protocol import current_snapshot_dir
+
+    home = home or fleet_home()
+    report: dict[str, Any] = {"agentroute_version": __version__, "generation": None}
+    current = current_snapshot_dir(home)
+    if current is not None:
+        metadata = json.loads((current / "metadata.json").read_text())
+        report.update(
+            generation=metadata.get("generation"),
+            master_id=metadata.get("master_id"),
+            installed_at=current.stat().st_mtime,
+        )
+        accounts = current / "accounts.json"
+        if accounts.exists():
+            report["accounts"] = [
+                {key: row.get(key) for key in ("provider", "profile", "status", "expires_at")}
+                for row in json.loads(accounts.read_text())
+                if isinstance(row, dict)
+            ]
+    report["usage_7d"] = gateway_usage.summary(7, path=home.parent / "gateway-usage.db")
+    return report
+
+
+def query_status(name: str, home: Path | None = None, timeout: int = 10) -> dict:
+    """Ask an enrolled listener worker for its signed status report."""
+    from .fleet_protocol import (
+        load_identity,
+        sign_status_request,
+        verify_status_report,
+    )
+
+    home = home or fleet_home()
+    settings = read_private(home / "master.json")
+    target = settings.get("workers", {}).get(name)
+    if not target:
+        raise FleetError("Unknown enrolled worker")
+    transport = target["transport"]
+    if not isinstance(transport, dict):
+        raise FleetError("Live status needs a listener URL transport")
+    master = load_identity(home / "identity.json")
+    request = sign_status_request(master, name, time.time())
+    raw = _listener_post(
+        transport["url"],
+        STATUS_PATH,
+        json.dumps(request).encode(),
+        "application/json",
+        timeout,
+    )
+    return verify_status_report(json.loads(raw), target["enrollment"], request)
 
 
 def worker_overlay(config: AppConfig) -> AppConfig:

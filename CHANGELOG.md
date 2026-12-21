@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Push fleet updates to workers over the network. `agentroute sync listen` serves signed,
+  encrypted master pushes and status requests on a private address such as a Tailscale IP, and
+  `agentroute sync add NAME ENROLLMENT --url http://HOST:PORT` enrolls it without SSH or a
+  transport command. `agentroute sync fleet` shows each worker's last sync and generation, and
+  `--live` adds installed setup, account readiness and seven days of gateway usage per backend.
+  See [listener workers](docs/fleet-sync.md#listener-workers).
+
 - Check MCP OAuth access before replacing a running shared server’s CLI during macOS
   source upgrades. A blocked Keychain prompt now stops the upgrade while the server is live.
 
