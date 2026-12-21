@@ -62,6 +62,65 @@ def test_profile_identity_tracks_account_not_rotating_tokens(tmp_path):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="requires POSIX file locking")
+@pytest.mark.parametrize("manual", [False, True])
+def test_profile_refresh_has_one_writer_per_store(tmp_path, monkeypatch, manual):
+    monkeypatch.setenv("AGENTROUTE_HOME", str(tmp_path / "agentroute"))
+    profile = ClaudeSubscriptionProfile(config_dir=str(tmp_path / "account"))
+    credential = ProfileCredential("second", profile)
+    contender = ProfileCredential("second", profile)
+    stored = {
+        "claudeAiOauth": {
+            "accessToken": "expired",
+            "refreshToken": "original",
+            "expiresAt": 1,
+        }
+    }
+
+    def read():
+        return json.loads(json.dumps(stored))
+
+    def write(payload):
+        stored.update(payload)
+
+    for instance in (credential, contender):
+        monkeypatch.setattr(instance, "_read_keychain", read)
+        monkeypatch.setattr(instance, "_write_keychain", write)
+
+    def refresh(_body):
+        refresh_contender = contender.refresh_now if manual else contender.token
+        with pytest.raises(CredentialError, match="credential refresh is in progress"):
+            refresh_contender()
+        return {"access_token": "new", "refresh_token": "rotated", "expires_in": 3600}
+
+    monkeypatch.setattr(credential, "_post_refresh", refresh)
+    monkeypatch.setattr(
+        contender, "_post_refresh", lambda _: pytest.fail("rotation submitted twice")
+    )
+    assert credential.token() == "new"
+    assert contender.token() == "new"
+    assert stored["claudeAiOauth"]["refreshToken"] == "rotated"
+
+
+def test_refresh_reuses_credential_rotated_since_initial_read(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTROUTE_HOME", str(tmp_path / "agentroute"))
+    profile = ClaudeSubscriptionProfile(config_dir=str(tmp_path / "account"))
+    credential = ProfileCredential("second", profile)
+    original = {"claudeAiOauth": {"accessToken": "old", "refreshToken": "old", "expiresAt": 1}}
+    rotated = {
+        "claudeAiOauth": {
+            "accessToken": "new",
+            "refreshToken": "new",
+            "expiresAt": int(time.time() * 1000) + 60_000,
+        }
+    }
+    reads = iter((original, rotated))
+    monkeypatch.setattr(credential, "_read_keychain", lambda: next(reads))
+    monkeypatch.setattr(credential, "_post_refresh", lambda _: pytest.fail("unnecessary rotation"))
+
+    assert credential.token() == "new"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="requires POSIX file locking")
 def test_profile_credential_refuses_token_reads_during_managed_login(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTROUTE_HOME", str(tmp_path / "agentroute"))
     profile = ClaudeSubscriptionProfile(config_dir=str(tmp_path / "second"))

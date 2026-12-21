@@ -55,6 +55,14 @@ def profile_login_lock(
     profile: ClaudeSubscriptionProfile, *, login: bool = False
 ) -> Iterator[None]:
     """Keep AgentRoute credential reads and managed Claude Code logins separate."""
+    with _profile_lock(profile, "login", exclusive=login):
+        yield
+
+
+@contextmanager
+def _profile_lock(
+    profile: ClaudeSubscriptionProfile, purpose: str, *, exclusive: bool
+) -> Iterator[None]:
     if os.name == "nt":
         yield
         return
@@ -63,10 +71,10 @@ def profile_login_lock(
 
     directory = profile_directory(profile).resolve()
     store = hashlib.sha256(os.fsencode(directory)).hexdigest()
-    locks = usage_state_path().parent / "claude-login-locks"
+    locks = usage_state_path().parent / f"claude-{purpose}-locks"
     locks.mkdir(parents=True, exist_ok=True, mode=0o700)
     with (locks / store).open("a") as lock:
-        mode = fcntl.LOCK_EX if login else fcntl.LOCK_SH
+        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
         try:
             fcntl.flock(lock, mode | fcntl.LOCK_NB)
         except BlockingIOError as exc:
@@ -193,6 +201,26 @@ class ProfileCredential(ClaudeCodeCredential):
         with profile_login_lock(self._profile):
             self._check_account_identity()
             super().refresh_now()
+
+    def _refresh(self, payload: dict[str, Any]) -> dict[str, Any]:
+        # Both callers already hold the shared login lock. A separate exclusive
+        # lock keeps refreshes in different AgentRoute processes from racing.
+        with _profile_lock(self._profile, "refresh", exclusive=True):
+            self._check_account_identity()
+            current = self._read_keychain()
+            self._check_account_identity()
+            previous_oauth = payload.get("claudeAiOauth") or {}
+            current_oauth = current.get("claudeAiOauth") or {}
+            if (
+                current_oauth.get("accessToken")
+                and float(current_oauth.get("expiresAt") or 0) > time.time() * 1000
+                and any(
+                    current_oauth.get(field) != previous_oauth.get(field)
+                    for field in ("accessToken", "refreshToken", "expiresAt")
+                )
+            ):
+                return current
+            return super()._refresh(current)
 
     def current_token(self) -> str:
         with profile_login_lock(self._profile):
