@@ -59,11 +59,16 @@ is already end-to-end encrypted; use HTTPS through a proxy when crossing other n
 
 ## Fleet status
 
-`agentroute sync fleet` on the master lists each worker with its transport, last push state, last
+`agentroute fleet` (also `agentroute sync fleet`) on the master prints a colored overview. It lists each worker with its transport, last push state, last
 successful sync and installed generation, followed by the published account readiness and
 expiry. `--live` asks listener workers for a signed report: the installed generation, AgentRoute
 version, account readiness and seven days of gateway usage per backend (requests, failures and
-token counts). `--json` prints the same data for scripts. Gateway usage contains counts only,
+token counts). `--json` prints the same data for scripts.
+
+Colors mark what needs attention. A worker that synced within 15 minutes is green, within an hour
+yellow and later red. A login that expires in more than a day is green, within a day yellow and
+within two hours red, because only the master can renew logins. Unavailable logins and failed
+pushes are red, and each provider has its own color. Set `NO_COLOR=1` for plain text. Gateway usage contains counts only,
 never prompts, outputs or credentials. It is stored on the worker in `gateway-usage.db`.
 
 macOS uses a LaunchAgent and Linux uses a user systemd timer. `agentroute sync run` can also be supervised by another service manager. The master refreshes provider credentials before publication. When it returns from sleep, the next push catches workers up.

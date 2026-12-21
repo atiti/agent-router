@@ -8,6 +8,9 @@ import time
 from pathlib import Path
 
 import typer
+from rich.console import Console
+from rich.table import Table
+from rich.text import Text
 
 from . import fleet
 from .config import load_config
@@ -62,17 +65,84 @@ def listen(
         raise typer.BadParameter(str(error)) from error
 
 
-@app.command("fleet")
-def fleet_view(
-    live: bool = typer.Option(False, help="Ask listener workers for their signed status."),
-    as_json: bool = typer.Option(False, "--json", help="Print JSON."),
-) -> None:
-    """Show enrolled workers, their last sync and, with --live, accounts and usage."""
-    from datetime import datetime
+PROVIDER_STYLES = {
+    "gpt": "green",
+    "claude": "dark_orange",
+    "grok": "bright_white",
+    "grok-api": "bright_white",
+    "azure": "blue",
+    "azure-direct": "blue",
+    "deepseek": "cyan",
+    "gemini": "magenta",
+    "strata-gpu": "yellow",
+}
+SYNC_STATES = {
+    "synced": ("●", "green"),
+    "pending": ("◐", "yellow"),
+    "never": ("○", "dim"),
+}
 
-    from rich.console import Console
-    from rich.table import Table
 
+def sync_state(state: str) -> tuple[str, str]:
+    """Return an icon and rich style for a push state. Unknown states are failures."""
+    return SYNC_STATES.get(state, ("✖", "red"))
+
+
+def span_text(seconds: float) -> str:
+    seconds = int(abs(seconds))
+    if seconds < 90:
+        return f"{seconds}s"
+    if seconds < 7200:
+        return f"{seconds // 60}m"
+    if seconds < 2 * 86400:
+        hours, minutes = divmod(seconds // 60, 60)
+        return f"{hours}h {minutes:02d}m" if hours < 10 else f"{hours}h"
+    return f"{seconds // 86400}d"
+
+
+def age_text(value: float | None, now: float) -> Text:
+    """How long ago a sync happened. Fresh is green, a missed schedule turns yellow then red."""
+    if not value:
+        return Text("never", style="dim")
+    age = max(0.0, now - value)
+    style = "green" if age < 900 else "yellow" if age < 3600 else "red"
+    return Text(f"{span_text(age)} ago", style=style)
+
+
+def expiry_text(expires_at: str | None, detail: str | None, now: float) -> Text:
+    """Time left on a login. Soon-to-expire logins matter because only the master renews them."""
+    from datetime import datetime, timezone
+
+    if not expires_at:
+        return Text(detail or "no expiry", style="red" if detail else "dim")
+    try:
+        parsed = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+    except ValueError:
+        return Text(expires_at, style="dim")
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    left = parsed.timestamp() - now
+    if left <= 0:
+        return Text(f"expired {span_text(left)} ago", style="bold red")
+    style = "red" if left < 7200 else "yellow" if left < 86400 else "green"
+    return Text(f"in {span_text(left)}", style=style)
+
+
+def compact_number(value: int) -> str:
+    for limit, suffix in ((1_000_000_000, "B"), (1_000_000, "M"), (1_000, "k")):
+        if value >= limit:
+            return f"{value / limit:.1f}{suffix}"
+    return str(value)
+
+
+def share_bar(part: int, whole: int, width: int = 14) -> Text:
+    filled = round(width * part / whole) if whole else 0
+    bar = Text("█" * filled, style="cyan")
+    bar.append("░" * (width - filled), style="grey30")
+    return bar
+
+
+def collect_fleet(live: bool) -> dict:
     home = fleet.fleet_home()
     try:
         settings = fleet.read_private(home / "master.json")
@@ -103,83 +173,137 @@ def fleet_view(
                     str(error) if isinstance(error, fleet.FleetError) else type(error).__name__
                 )
         rows.append(row)
-    if as_json:
-        typer.echo(
-            json.dumps(
-                {
-                    "master": settings.get("id"),
-                    "generation": published.get("generation"),
-                    "accounts": published.get("accounts", []),
-                    "workers": rows,
-                },
-                indent=2,
-            )
-        )
-        return
+    return {
+        "master": settings.get("id"),
+        "generation": published.get("generation"),
+        "accounts": published.get("accounts", []),
+        "workers": rows,
+    }
 
-    def when(value: float | None) -> str:
-        if not value:
-            return "-"
-        age = time.time() - value
-        span = f"{int(age // 60)}m ago" if age < 7200 else f"{int(age // 3600)}h ago"
-        return f"{datetime.fromtimestamp(value):%Y-%m-%d %H:%M} ({span})"
 
-    console = Console()
-    table = Table(title=f"AgentRoute fleet · master {settings.get('id')}")
-    for column in ("Worker", "Transport", "State", "Last sync", "Generation", "Note"):
-        table.add_column(column)
-    for row in rows:
-        note = row.get("reason") or row.get("live_error") or ""
+def render_fleet(report: dict, console: Console, now: float) -> None:
+    from rich import box
+    from rich.panel import Panel
+
+    workers = report["workers"]
+    healthy = sum(1 for row in workers if row["state"] == "synced")
+    attention = len(workers) - healthy
+    summary = Text()
+    summary.append("master ", style="dim")
+    summary.append(str(report["master"]), style="bold cyan")
+    summary.append("   generation ", style="dim")
+    summary.append(str(report["generation"] or "-"), style="bold")
+    summary.append("   workers ", style="dim")
+    summary.append(f"{healthy} synced", style="bold green")
+    if attention:
+        summary.append(f" · {attention} need attention", style="bold red")
+    console.print(
+        Panel(summary, title="[bold magenta]⛵ AgentRoute fleet[/]", border_style="magenta")
+    )
+
+    table = Table(box=box.ROUNDED, border_style="blue", header_style="bold blue")
+    for column in ("Worker", "Link", "Status", "Last sync", "Gen", "Details"):
+        table.add_column(column, overflow="fold" if column == "Link" else "ellipsis")
+    for row in workers:
+        icon, style = sync_state(row["state"])
+        details = Text()
         live_row = row.get("live")
         if live_row:
-            version = live_row.get("agentroute_version")
-            note = f"installed g{live_row.get('generation')} · AgentRoute {version}"
+            behind = live_row.get("generation") != row["last_synced_generation"]
+            details.append(
+                f"installed g{live_row.get('generation')}", style="yellow" if behind else "green"
+            )
+            details.append(f" · AgentRoute {live_row.get('agentroute_version')}", style="dim")
+        elif row.get("live_error"):
+            details.append(f"live check failed: {row['live_error']}", style="red")
+        elif row.get("reason"):
+            details.append(str(row["reason"]), style="red")
+        name = Text(row["worker"], style="bold")
+        if not row["enabled"]:
+            name.append(" (disabled)", style="dim")
         table.add_row(
-            row["worker"] + ("" if row["enabled"] else " (disabled)"),
-            row["transport"],
-            row["state"],
-            when(row["last_synced_at"]),
+            name,
+            Text(row["transport"], style="cyan"),
+            Text(f"{icon} {row['state']}", style=style),
+            age_text(row["last_synced_at"], now),
             str(row["last_synced_generation"] or "-"),
-            note,
+            details,
         )
     console.print(table)
-    accounts = Table(title="Published accounts")
+
+    accounts = Table(
+        title="Published logins",
+        title_style="bold",
+        box=box.ROUNDED,
+        border_style="blue",
+        header_style="bold blue",
+    )
     for column in ("Provider", "Profile", "Status", "Expires"):
         accounts.add_column(column)
-    for account in published.get("accounts", []):
+    for account in report["accounts"]:
+        provider = account.get("provider", "")
+        ready = account.get("status") == "ready"
         accounts.add_row(
-            account.get("provider", ""),
+            Text(provider, style=f"bold {PROVIDER_STYLES.get(provider, 'white')}"),
             account.get("profile", ""),
-            account.get("status", ""),
-            account.get("expires_at") or account.get("detail") or "-",
+            Text(
+                "● ready" if ready else "○ " + str(account.get("status", "")),
+                style="green" if ready else "red",
+            ),
+            expiry_text(account.get("expires_at"), None if ready else account.get("detail"), now),
         )
     console.print(accounts)
-    for row in rows:
+
+    for row in workers:
         usage = (row.get("live") or {}).get("usage_7d")
         if usage is None:
             continue
-        table = Table(title=f"{row['worker']} gateway usage, last 7 days")
-        for column in (
-            "Backend",
-            "Requests",
-            "Failures",
-            "Input tokens",
-            "Output tokens",
-            "Last day",
-        ):
-            table.add_column(column)
+        if not usage:
+            console.print(
+                f"[bold]{row['worker']}[/] [dim]no gateway requests in the last 7 days[/]"
+            )
+            continue
+        total = sum(item["requests"] for item in usage)
+        table = Table(
+            title=f"{row['worker']} gateway usage · last 7 days",
+            title_style="bold",
+            box=box.ROUNDED,
+            border_style="blue",
+            header_style="bold blue",
+        )
+        for column in ("Provider", "Share", "Requests", "Failures", "Input", "Output", "Last used"):
+            table.add_column(
+                column, justify="right" if column not in ("Provider", "Share") else "left"
+            )
         for item in usage:
+            failures = Text(str(item["failures"]), style="red" if item["failures"] else "dim")
             table.add_row(
-                item["backend"],
+                Text(
+                    item["backend"], style=f"bold {PROVIDER_STYLES.get(item['backend'], 'white')}"
+                ),
+                share_bar(item["requests"], total),
                 str(item["requests"]),
-                str(item["failures"]),
-                f"{item['input_tokens']:,}",
-                f"{item['output_tokens']:,}",
+                failures,
+                compact_number(item["input_tokens"]),
+                compact_number(item["output_tokens"]),
                 item["last_day"],
             )
-        console.print(
-            table if usage else f"{row['worker']}: no gateway requests in the last 7 days"
-        )
+        console.print(table)
+
+
+def fleet_view(
+    live: bool = typer.Option(False, help="Ask listener workers for their signed status."),
+    as_json: bool = typer.Option(False, "--json", help="Print JSON."),
+) -> None:
+    """Show enrolled workers, their last sync and, with --live, accounts and usage."""
+    report = collect_fleet(live)
+    if as_json:
+        typer.echo(json.dumps(report, indent=2))
+        return
+    render_fleet(report, Console(), time.time())
+
+
+app.command("fleet")(fleet_view)
 
 
 @app.command("trust")
