@@ -878,13 +878,21 @@ def deliver(
                     return "thread_busy"
                 phase = "write_intent"
                 message_id = secrets.token_hex(16)
-                wait = update(
-                    wait["id"],
-                    lambda w: w["delivery"].update(
-                        state="unknown", attempts=w["delivery"]["attempts"] + 1, at=now,
-                        client_message_id=message_id,
-                    ),
-                )
+                def prepare_enqueue(current: dict[str, Any]) -> None:
+                    current_delivery = current["delivery"]
+                    if (
+                        current["state"] == "fired"
+                        and current["thread_id"] == wait["thread_id"]
+                        and current_delivery == delivery
+                    ):
+                        current_delivery.update(
+                            state="unknown", attempts=current_delivery["attempts"] + 1, at=now,
+                            client_message_id=message_id,
+                        )
+
+                wait = update(wait["id"], prepare_enqueue)
+                if wait["delivery"].get("client_message_id") != message_id:
+                    return "submission_changed"
                 phase = "enqueue"
                 # Native queue dispatch is idle-only even if the status changes now.
                 result = client.request(
@@ -983,13 +991,29 @@ def deliver(
         return "error"
 
 
-def record_wake_route_turn(wait_id: str, thread_id: str, turn_id: str) -> None:
+def record_wake_route_turn(
+    wait_id: str, thread_id: str, turn_id: str | None, *, client_message_id: str | None = None,
+) -> bool:
+    if not turn_id:
+        return False
+
+    bound = False
+
     def observe(wait: dict[str, Any]) -> None:
+        nonlocal bound
         delivery = wait["delivery"]
-        if wait["thread_id"] == thread_id and delivery["state"] in {"queued", "unknown"}:
-            delivery.setdefault("hook_turn_id", turn_id)
+        if (
+            wait["thread_id"] == thread_id
+            and wait["state"] == "fired"
+            and delivery["state"] in {"queued", "unknown"}
+            and (
+                client_message_id is None or delivery.get("client_message_id") == client_message_id
+            )
+        ):
+            bound = delivery.setdefault("hook_turn_id", turn_id) == turn_id
 
     update(wait_id, observe)
+    return bound
 
 
 def record_wake_route_block(
@@ -1003,7 +1027,9 @@ def record_wake_route_block(
             return
         if wait["state"] not in {"fired", "delivered"} or wait.get("recipient_read"):
             return
-        if turn_id and delivery.get("turn_id") not in {None, turn_id}:
+        if turn_id is None or any(
+            delivery.get(key) not in {None, turn_id} for key in ("turn_id", "hook_turn_id")
+        ):
             return
         wait["state"] = "undeliverable"
         delivery.update(

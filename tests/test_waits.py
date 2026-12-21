@@ -1017,6 +1017,23 @@ def test_native_queue_waits_for_admission_without_resending():
     assert waits.find(wait["id"])[0]["delivery"]["turn_id"] == "turn-1"
 
 
+def test_stale_delivery_snapshot_cannot_enqueue_a_second_wake():
+    wait = waits.register(THREAD, "external", {}, fired_payload="dependency ready")
+
+    class DelayedQueueClient(FakeClient):
+        def request(self, method, params=None):
+            if method == "thread/turns/list":
+                return {"data": [], "nextCursor": None}
+            return super().request(method, params)
+
+    client = DelayedQueueClient()
+    assert waits.deliver(wait, lambda: client, now=1000) == "queued"
+    saved = waits.lookup(wait["id"])["delivery"]["client_message_id"]
+    assert waits.deliver(wait, lambda: client, now=1001) == "submission_changed"
+    assert waits.lookup(wait["id"])["delivery"]["client_message_id"] == saved
+    assert client.methods().count("thread/queue/add") == 1
+
+
 def test_route_rejection_survives_enqueue_receipt():
     wait = waits.register(THREAD, "external", {}, fired_payload="dependency ready")
 

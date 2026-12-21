@@ -1502,6 +1502,143 @@ def test_manual_claude_profile_routes_and_strips_the_profile_handle(tmp_path, mo
     assert wake["hookSpecificOutput"]["model"] == "claude-fable-5-2@agentroute-profile-second"
 
 
+def _queued_wake(client_message_id="exact"):
+    from agentroute import waits
+
+    wait = waits.register("12345678", "external", {}, fired_payload="ready")
+    def queue(current):
+        current["thread_id"] = "same-thread"
+        current["delivery"].update(state="queued", client_message_id=client_message_id)
+
+    return waits.update(wait["id"], queue)
+
+
+@pytest.mark.parametrize(
+    "application,explicit_model,message_id,expected",
+    [
+        ("applied", False, "exact", None),
+        ("rejected", False, "exact", None),
+        ("pending", False, "exact", "application is unverified"),
+        ("applied", True, "exact", "explicit model or account"),
+        ("applied", False, None, "could not be bound"),
+    ],
+)
+def test_wait_uses_current_tier_model_only_for_an_admitted_replacement(
+    tmp_path, application, explicit_model, message_id, expected
+):
+    from agentroute import waits
+
+    config = default_config()
+    config.enabled = True
+    config.routing.mode = "heuristic"
+    config.capacity.enabled = False
+    normal = config.backends["gpt"].tiers["normal"]
+    retired = normal.model
+    store = AuditStore(tmp_path / "audit.db")
+    prompt = f"@gpt @normal {'@model:' + retired if explicit_model else ''} implement feature"
+    assert invoke(config, store, prompt)["continue"]
+    previous = store.latest_route("same-thread")
+    with store.connection() as conn:
+        conn.execute(
+            "UPDATE routing_decisions SET route_application_state = ? WHERE id = ?",
+            (application, previous["id"]),
+        )
+    for name, target in config.backends["gpt"].tiers.items():
+        if target.model == retired:
+            config.backends["gpt"].tiers[name] = target.model_copy(
+                update={"model": "replacement-terra"}
+            )
+    wait = _queued_wake(message_id)
+    result = invoke(config, store, waits.wake_text(wait), model=retired, turn_id="wake")
+    current = waits.lookup(wait["id"])
+    assert current["recipient_read"] is None
+    assert current["disposition"] is None
+    if expected:
+        assert result["continue"] is False
+        assert expected in result["stopReason"]
+        assert current["state"] == "undeliverable"
+        assert store.latest_route("same-thread")["id"] == previous["id"]
+    else:
+        assert result["continue"]
+        specific = result["hookSpecificOutput"]
+        assert specific["model"] == "replacement-terra"
+        assert specific["modelProvider"] == "openai"
+        assert specific["reasoningEffort"] == normal.reasoning_effort
+        assert specific["requireAppliedRoute"] is True
+        assert "POLICY FALLBACK" in specific["routeMessage"]
+        receipt = json.loads(store.latest_route("same-thread")["selection_receipt"])
+        assert receipt["wait_resume"] == {
+            "wait_id": wait["id"], "previous_route_id": previous["id"],
+            "fallback": "policy_selected",
+        }
+        assert current["state"] == "fired"
+        assert current["delivery"]["hook_turn_id"] == "wake"
+        duplicate = invoke(
+            config, store, waits.wake_text(wait), model=retired, turn_id="different-turn"
+        )
+        assert duplicate["continue"] is False
+        assert waits.lookup(wait["id"])["state"] == "fired"
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_wait_crosses_provider_only_via_an_unlocked_configured_fallback(tmp_path, pinned):
+    from agentroute import waits
+
+    config = default_config()
+    config.enabled = True
+    config.routing.mode = "heuristic"
+    config.routing.backend_by_tier["normal"] = "azure"
+    config.capacity.enabled = True
+    gpt = config.backends["gpt"]
+    azure = config.backends["azure"]
+    azure.enabled = True
+    azure.api_key_env = None
+    azure.base_url = "https://example.invalid"
+    azure.fallback_backend = "gpt"
+    azure.tiers["normal"] = azure.tiers["normal"].model_copy(
+        update={"reasoning_effort": gpt.tiers["normal"].reasoning_effort}
+    )
+    store = AuditStore(tmp_path / "audit.db")
+    prompt = "@azure @normal set up the project" if pinned else "@normal set up the project"
+    first = invoke(config, store, prompt)
+    assert first["hookSpecificOutput"]["modelProvider"] == azure.codex_provider
+    with store.connection() as conn:
+        conn.execute("UPDATE routing_decisions SET route_application_state = 'applied'")
+    azure.enabled = False
+    wait = _queued_wake()
+    result = invoke(
+        config, store, waits.wake_text(wait), turn_id="wake",
+        model=azure.tiers["normal"].model, model_provider=azure.codex_provider,
+    )
+    if pinned:
+        assert result["continue"] is False
+        assert waits.lookup(wait["id"])["state"] == "undeliverable"
+    else:
+        assert result["continue"] is True
+        assert result["hookSpecificOutput"]["modelProvider"] == gpt.codex_provider
+        assert result["hookSpecificOutput"]["stripProviderState"] is True
+
+
+def test_wait_reports_unverifiable_audit_without_exposing_exception_text(tmp_path, monkeypatch):
+    from agentroute import waits
+    from agentroute.audit import AuditDatabaseBusy
+
+    config = default_config()
+    config.enabled = True
+    store = AuditStore(tmp_path / "audit.db")
+    wait = _queued_wake()
+    def busy(*args):
+        raise AuditDatabaseBusy("private exception text")
+
+    monkeypatch.setattr(store, "latest_route", busy)
+    result = invoke(config, store, waits.wake_text(wait), turn_id="wake")
+    assert result["continue"] is False
+    current = waits.lookup(wait["id"])
+    assert current["state"] == "undeliverable"
+    assert "reading the prior route (routing audit is busy)" in current["delivery"]["last_error"]
+    assert "private exception text" not in json.dumps(result)
+
+
 @pytest.mark.parametrize(
     "actual_model",
     [

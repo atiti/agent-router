@@ -11,7 +11,7 @@ from typing import Any, TextIO
 from . import __version__
 from .audit import AuditDatabaseBusy, AuditStore
 from .bridge_service import service_credential
-from .capacity import backend_spend, local_time_description, subscription_state
+from .capacity import backend_spend, fallback_chain, local_time_description, subscription_state
 from .checkpoints import latest_checkpoint
 from .classifier import JevShadowClassifier
 from .claude_bridge import read_usage_state
@@ -25,7 +25,7 @@ from .config import AppConfig, codex_home, load_config
 from .context import context_receipt, reference_context, related_memories
 from .efficiency import execution_receipt
 from .learned_floors import learned_floors
-from .model_selection import DirectModelError, resolve_model
+from .model_selection import DirectModelError, resolve_model, source_models
 from .models import ReasonCode, RouteContext, RouteDecision, ScoreContribution, Tier
 from .profiles import (
     TurnProfileSelection,
@@ -35,6 +35,7 @@ from .profiles import (
     reviewer_fallback_profiles,
     select_turn_profile,
 )
+from .providers import backend_readiness
 from .router import Router
 from .signals import (
     continues_previous_task,
@@ -532,18 +533,65 @@ def _abstain(sink: TextIO, prompt: str, config: AppConfig, reason: str) -> None:
 WAIT_WAKE_PREFIX = re.compile(r"^\[agentroute wait-event (w-[0-9a-f]{8})\] ")
 
 
-def _verified_wait_wake(wait_id: str, prompt: str, session_id: str) -> bool:
+def _verified_wait_wake(
+    wait_id: str, prompt: str, session_id: str, turn_id: str | None,
+) -> dict[str, Any] | None:
     from .waits import find, wake_text
 
     for wait in find(wait_id):
         if (
             wait["id"] == wait_id
             and wait["thread_id"] == session_id
-            and wait["delivery"]["state"] in {"unknown", "queued", "delivered"}
+            and wait["delivery"]["state"] in {"unknown", "queued"}
+            and turn_id
+            and wait["delivery"].get("hook_turn_id") in {None, turn_id}
             and prompt.strip() == wake_text(wait)
         ):
-            return True
-    return False
+            return wait
+    return None
+
+
+def _wait_fallback_block(
+    config: AppConfig, previous, prior_receipt: dict[str, Any], decision: RouteDecision,
+    previous_tier: Tier | None, sticky_backend: str | None, claude_profile: str | None,
+    previous_effort: str | None,
+) -> str | None:
+    """Check a replacement already selected by the normal router."""
+    if decision.capacity_blocked or not backend_readiness(config, decision.backend)[0]:
+        return "routing policy found no available replacement"
+    if previous_tier in {None, Tier.YOLO} or decision.tier != previous_tier:
+        return "a replacement would change the previous tier"
+    if prior_receipt.get("explicit_model") or claude_profile:
+        return "the explicit model or account selection must be preserved"
+    prior_backend = previous["actual_backend"] or previous["backend"]
+    if sticky_backend and decision.backend != sticky_backend:
+        return "the explicit backend selection must be preserved"
+    if decision.backend != prior_backend and not (
+        # A previous rejected override can leave a different native backend in
+        # place. Restoring the explicit backend still respects the user's lock.
+        sticky_backend == decision.backend
+        or (
+            config.capacity.enabled
+            and decision.backend in fallback_chain(config, prior_backend)
+        )
+    ):
+        return "policy has no configured fallback to the selected backend"
+    backend = config.backends[decision.backend]
+    if decision.model_provider != backend.codex_provider:
+        return "the replacement provider could not be verified"
+    if decision.reasoning_effort != previous_effort:
+        return "a replacement would change the previous reasoning effort"
+    application = previous["route_application_state"]
+    if application not in {"applied", "rejected"}:
+        return "the previous route application is unverified"
+    if application == "rejected" and (
+        decision.backend, decision.model_provider, decision.model, decision.reasoning_effort,
+    ) == (
+        previous["backend"], previous["model_provider"], previous["model"],
+        previous["reasoning_effort"],
+    ):
+        return "Codex previously rejected the same replacement route"
+    return None
 
 
 def _stop_wait_wake(
@@ -573,6 +621,8 @@ def codex_user_prompt_submit(
     """Handle Codex's UserPromptSubmit JSON protocol, failing open on errors."""
     explicit_intent = False
     wake_id = None
+    bound_wake = False
+    wake_stage = "binding the wake to its turn"
     try:
         payload: dict[str, Any] = json.load(source)
         route_scope, agent_id = _subagent_identity(payload)
@@ -592,15 +642,28 @@ def codex_user_prompt_submit(
             sink.write("\n")
             return 0
         current_model, current_claude_profile = split_profile_model(str(payload.get("model", "")))
-        # A direct selection cannot proceed until its audit row is committed.
-        store = store or (AuditStore(timeout=12.0) if explicit_intent else AuditStore())
         session_id = str(payload["session_id"])
         if config.enabled and route_scope == "root" and (wake := WAIT_WAKE_PREFIX.match(prompt)):
             explicit_intent = True
-            if not _verified_wait_wake(wake.group(1), prompt, session_id):
+            turn_id = payload.get("turn_id")
+            wait = _verified_wait_wake(wake.group(1), prompt, session_id, turn_id)
+            if wait is None:
                 _stop_wait_wake(sink, wake.group(1), "the wake could not be verified")
                 return 0
             wake_id = wake.group(1)
+            if client_message_id := wait["delivery"].get("client_message_id"):
+                from .waits import record_wake_route_turn
+
+                bound_wake = record_wake_route_turn(
+                    wake_id, session_id, turn_id, client_message_id=client_message_id,
+                )
+                if not bound_wake:
+                    _stop_wait_wake(sink, wake_id, "the submitted wake no longer owns this turn")
+                    return 0
+        # A direct selection or wake cannot proceed until its audit row is committed.
+        wake_stage = "opening the routing audit"
+        store = store or (AuditStore(timeout=12.0) if explicit_intent else AuditStore())
+        wake_stage = "verifying saved history"
         checkpoint_path = (
             payload.get("agent_transcript_path") or payload.get("transcript_path")
             if route_scope == "subagent"
@@ -671,10 +734,11 @@ def codex_user_prompt_submit(
                 count=1,
                 flags=re.I,
             )
+        wake_stage = "reading the prior route"
         previous_route = store.latest_route(session_id, route_scope, agent_id)
-        if wake_id and config.enabled:
+        if wake_id:
             if previous_route is None:
-                _abstain(sink, prompt, config, "no prior route is recorded")
+                _stop_wait_wake(sink, wake_id, "no prior route is recorded", payload=payload)
                 return 0
             if previous_route["capacity_blocked"]:
                 _stop_wait_wake(sink, wake_id, "the prior route is blocked", payload=payload)
@@ -1015,6 +1079,7 @@ def codex_user_prompt_submit(
                 )
             return adaptive_profiles[tier]
 
+        wake_stage = "checking route policy and capacity"
         decision = Router(
             route_config, gpt_profile_selector=adaptive_gpt_profile,
         ).route(context)
@@ -1133,6 +1198,19 @@ def codex_user_prompt_submit(
                     )
                     is not False
                 )
+            if preserve_interrupted_model and wake_id and interrupted_model != decision.model:
+                profile = profile_selection.selected if profile_selection else None
+                # A stale audit mapping alone cannot admit a retired model.
+                preserve_interrupted_model = (
+                    interrupted_model in source_models(
+                        config, decision.backend, profile.name if profile else None
+                    )
+                    or bool(
+                        profile and profile_model_support(
+                            config, profile.name, decision.tier, interrupted_model
+                        ) is True
+                    )
+                )
             if preserve_interrupted_model:
                 decision.model = interrupted_model
             selected = decision.selection_receipt.get("selected")
@@ -1152,7 +1230,8 @@ def codex_user_prompt_submit(
                     decision.selection_receipt, sort_keys=True, separators=(",", ":")
                 ).encode("utf-8")
             ).hexdigest()
-        if wake_id and config.enabled:
+        if wake_id:
+            wake_stage = "verifying the replacement route"
             routed_model = (
                 model_for_profile(decision.model, claude_profile)
                 if claude_profile is not None and decision.backend == "claude"
@@ -1161,24 +1240,32 @@ def codex_user_prompt_submit(
             previous_model = previous_route["actual_model"] or previous_route["model"]
             if claude_profile and previous_model == decision.model:
                 previous_model = model_for_profile(previous_model, claude_profile)
-            if (
-                decision.capacity_blocked
-                or decision.tier != previous_tier
-                or decision.backend != interrupted_backend
-                or decision.model_provider != interrupted_model_provider
-                or routed_model != previous_model
-                or decision.reasoning_effort != previous_reasoning_effort
-            ):
-                _stop_wait_wake(
-                    sink, wake_id, "the previous model, provider or effort is unavailable",
-                    payload=payload,
-                )
-                return 0
-            decision.selection_receipt["wait_resume"] = {
-                "wait_id": wake_id,
-                "previous_route_id": previous_route["id"],
-            }
             prior_receipt = json.loads(previous_route["selection_receipt"] or "{}")
+            exact = (
+                not decision.capacity_blocked
+                and decision.tier == previous_tier
+                and decision.backend == interrupted_backend
+                and (sticky_backend is None or decision.backend == sticky_backend)
+                and decision.model_provider == interrupted_model_provider
+                and routed_model == previous_model
+                and decision.reasoning_effort == previous_reasoning_effort
+            )
+            resume = {"wait_id": wake_id, "previous_route_id": previous_route["id"]}
+            if not exact:
+                reason = _wait_fallback_block(
+                    config, previous_route, prior_receipt, decision, previous_tier,
+                    sticky_backend, claude_profile, previous_reasoning_effort,
+                )
+                if reason is None and not bound_wake:
+                    reason = "the queued wake could not be bound to this turn"
+                if reason:
+                    _stop_wait_wake(
+                        sink, wake_id, f"the previous route is unavailable; {reason}",
+                        payload=payload,
+                    )
+                    return 0
+                resume["fallback"] = "policy_selected"
+            decision.selection_receipt["wait_resume"] = resume
             prior_model_choice = prior_receipt.get("explicit_model")
             if prior_model_choice and not prior_model_choice.get("rejection"):
                 decision.selection_receipt["explicit_model"] = prior_model_choice
@@ -1242,6 +1329,7 @@ def codex_user_prompt_submit(
         decision.selection_receipt_hash = hashlib.sha256(
             json.dumps(decision.selection_receipt, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
+        wake_stage = "recording the route in the audit"
         decision_id = store.record(
             decision,
             current_tier,
@@ -1330,7 +1418,7 @@ def codex_user_prompt_submit(
             specific["modelProvider"] = decision.model_provider
             if decision.requested_model or wake_id or explicit_route:
                 specific["requireAppliedRoute"] = True
-            if wake_id and payload.get("turn_id"):
+            if wake_id and not bound_wake and payload.get("turn_id"):
                 from .waits import WaitError, record_wake_route_turn
 
                 try:
@@ -1439,6 +1527,8 @@ def codex_user_prompt_submit(
                     else f" · AgentRoute v{__version__}"
                 )
             )
+            if wake_id and decision.selection_receipt["wait_resume"].get("fallback"):
+                model_route_message += f" · WAIT {wake_id} POLICY FALLBACK"
             if claude_profile is not None:
                 model_route_message += f" · Claude profile {claude_profile}"
             if (
@@ -1517,7 +1607,14 @@ def codex_user_prompt_submit(
         return 0
     except Exception as error:  # Hooks must not make Codex unusable.
         if wake_id:
-            _stop_wait_wake(sink, wake_id, "the route could not be verified", payload=payload)
+            detail = (
+                "routing audit is busy" if isinstance(error, AuditDatabaseBusy)
+                else type(error).__name__
+            )
+            _stop_wait_wake(
+                sink, wake_id, f"the route could not be verified while {wake_stage} ({detail})",
+                payload=payload,
+            )
             return 0
         json.dump(
             {
