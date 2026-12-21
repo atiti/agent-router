@@ -191,3 +191,12 @@ def test_storage_failure_fails_stream_before_emitting_reference(store_path, monk
     assert "unavailable" in event["response"]["error"]["message"]
     assert stream.items == []
     assert stream.feed("message_stop", {}) == []
+
+
+def test_storage_failure_names_its_cause(tmp_path, monkeypatch):
+    from agentroute import claude_thinking_store as store
+
+    monkeypatch.setenv("AGENTROUTE_HOME", str(tmp_path))
+    store.thinking_store_path().mkdir(parents=True)
+    with pytest.raises(store.ThinkingReplayError, match=r"unavailable \(\w+Error: "):
+        store.store_thinking(b"{}")
