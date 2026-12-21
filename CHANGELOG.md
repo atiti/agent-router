@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Use Sonnet 5.6 for Claude NORMAL and Opus 5.6 for SMART. Opus costs twice as much per token as
+  Sonnet. Replaced 5.5 models stay selectable after `--update-models`, and the bridge asks
+  Anthropic to drop thinking blocks whose earlier context changed instead of failing the turn.
+
 - Fix Claude requests rejected for a search call without its result. Searches waiting on a client
   tool now survive replay, and one that cannot be answered, because other content arrived with the
   tool results or half was lost, is dropped so Claude can search again.

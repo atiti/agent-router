@@ -2551,7 +2551,7 @@ def test_effort_catalog_and_opt_in_fable():
     descriptors = {entry["slug"]: entry for entry in model_catalog(models)["models"]}
     assert all(entry["node_repl_auto_review_required"] for entry in descriptors.values())
     assert descriptors["claude-fable-5-2"]["default_reasoning_level"] == "high"
-    for name in ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-fable-5-2"]:
+    for name in ["claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6", "claude-fable-5-2"]:
         assert descriptors[name]["supports_reasoning_effort_updates"] is True
         assert [level["effort"] for level in descriptors[name]["supported_reasoning_levels"]] == [
             "low",
@@ -2718,3 +2718,9 @@ def test_missing_text_block_stop_preserves_final_output():
     assert len(added) == len(done) == 1
     assert done[0]["item"]["phase"] == "final_answer"
     assert done[0]["item"]["content"][0]["text"] == "first second"
+
+
+@pytest.mark.parametrize("model", ["claude-sonnet-5-6", "claude-opus-5-6", "claude-fable-5-2"])
+def test_prefix_bound_models_ask_to_drop_mismatched_thinking(model):
+    payload, _, _ = translate_request({"model": model, "input": "hello"})
+    assert payload["thinking"]["block_binding"] == {"prefix_mismatch_behavior": "drop_block"}

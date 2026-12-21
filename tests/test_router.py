@@ -779,13 +779,13 @@ def test_typesafe_key_in_prompt_stays_out_of_hosted_classifier():
     "tag,model,effort",
     [
         ("@claude @fast", "claude-haiku-5-5", "low"),
-        ("@claude @normal", "claude-sonnet-5-5", "medium"),
-        ("@claude @smart", "claude-sonnet-5-5", "high"),
+        ("@claude @normal", "claude-sonnet-5-6", "medium"),
+        ("@claude @smart", "claude-opus-5-6", "high"),
         ("@claude @max", "claude-fable-5-2", "high"),
         ("@fable @fast", "claude-fable-5-2", "high"),
         ("@fable @max", "claude-fable-5-2", "high"),
         ("@fable @max @ultra", "claude-fable-5-2", "ultra"),
-        ("@claude @normal @none", "claude-sonnet-5-5", "low"),
+        ("@claude @normal @none", "claude-sonnet-5-6", "low"),
     ],
 )
 def test_claude_updated_routes(tag, model, effort):

@@ -186,7 +186,7 @@ before trying these examples.
 | --- | --- | --- |
 | [GPT](docs/providers.md) | GPT-6 Luna, 6.1 Terra, 6.2 Sol, 6.2 or 6.3 Astra | `@gpt @smart Trace the retry path.` |
 | [Azure OpenAI](docs/providers.md#azure-openai) | Your own deployments of Terra, Sol or Astra | `@azure @normal Explain the timeout.` |
-| [Claude](docs/claude-bridge.md) | Haiku 5.5, Sonnet 5.5, Opus 5.5, Fable 5.2 | `@claude @smart Review the patch.` |
+| [Claude](docs/claude-bridge.md) | Haiku 5.5, Sonnet 5.6, Opus 5.6, Fable 5.2 | `@claude @smart Review the patch.` |
 | [Grok](docs/grok-bridge.md) | Grok 4.7, 4.7 Build Fast, 4.6 | `@grok @smart Find a missing test.` |
 | [DeepSeek](docs/providers.md#deepseek) | DeepSeek Flash, V4 Pro | `@deepseek @fast Group the failures.` |
 

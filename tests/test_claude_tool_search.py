@@ -141,7 +141,7 @@ def test_codex_catalog_contains_claude_limits_without_pricing_aliases(tmp_path, 
     sync_codex_providers(config, config_path, backup=False)
     catalog_path = Path(tomllib.loads(config_path.read_text())["model_catalog_json"])
     catalog = json.loads(catalog_path.read_text())
-    selected = next(model for model in catalog["models"] if model["slug"] == "claude-sonnet-5-5")
+    selected = next(model for model in catalog["models"] if model["slug"] == "claude-sonnet-5-6")
     assert {
         key: selected[key]
         for key in (

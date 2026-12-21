@@ -16,6 +16,7 @@ try:
 except ImportError:  # Python 3.10
     import tomli as tomllib
 
+from .claude_models import MODERN_CLAUDE_MODELS
 from .config import (
     AppConfig,
     ExecutionBackendConfig,
@@ -34,8 +35,8 @@ ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 # documented `backend add` invocation cannot drift apart.
 CLAUDE_BRIDGE_TIERS: dict[str, str] = {
     "fast": "claude-haiku-5-5",
-    "normal": "claude-sonnet-5-5",
-    "smart": "claude-sonnet-5-5",
+    "normal": "claude-sonnet-5-6",
+    "smart": "claude-opus-5-6",
     "max": "claude-fable-5-2",
 }
 # The explicit `@fable` backend pins every tier to the current Fable model so a
@@ -99,7 +100,23 @@ def ensure_claude_bridge_backend(
                 "claude"
             ].tool_compatibility = "functions_and_apply_patch_preserve_reasoning"
         if update_models:
-            config.backends["claude"].tiers = tiers
+            from .claude_bridge import DEFAULT_CONTEXT_WINDOW
+
+            backend = config.backends["claude"]
+            # Keep replaced models declared so explicit and resumed selections still work.
+            current = {target.model for target in tiers.values()}
+            for target in backend.tiers.values():
+                if target.model not in current:
+                    window = (
+                        1_000_000
+                        if target.model in MODERN_CLAUDE_MODELS
+                        else DEFAULT_CONTEXT_WINDOW
+                    )
+                    backend.models.setdefault(
+                        target.model,
+                        ModelTarget(model=target.model, context_window=window),
+                    )
+            backend.tiers = tiers
     # Separate backend: never added to backend_by_tier or a fallback chain.
     fable_tiers = {
         tier: ModelTarget(model=CLAUDE_FABLE_MODEL, reasoning_effort="high")
