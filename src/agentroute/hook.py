@@ -838,26 +838,34 @@ def codex_user_prompt_submit(
         if failed_backends:
             # The provider failed the user's last turn; do not pin the retry back to it.
             interrupted_route = None
+        # Tier affinity may prefer a model, but only an explicit model, account or
+        # backend selection forbids continuing on the thread's own settings.
+        unpinned_wake = bool(
+            wake_id
+            and previous_route is not None
+            and claude_profile is None
+            and not json.loads(previous_route["selection_receipt"] or "{}").get("explicit_model")
+            and store.route_preference(session_id, route_scope, agent_id) is None
+        )
         interrupted_backend = None
         interrupted_model = None
         interrupted_model_provider = None
         if interrupted_route is not None:
-            interrupted_backend = str(
-                interrupted_route["actual_backend"] or interrupted_route["backend"]
+            # A refused route leaves the thread's own settings in the actual_* columns.
+            # They are not a selection, so an unpinned wake resumes the requested route.
+            resume_requested = (
+                unpinned_wake and interrupted_route["route_application_state"] == "rejected"
             )
-            interrupted_model, _ = split_profile_model(
-                str(interrupted_route["actual_model"] or interrupted_route["model"])
-            )
-            interrupted_model_provider = str(
-                interrupted_route["actual_model_provider"] or interrupted_route["model_provider"]
-            )
+
+            def interrupted_value(column: str) -> str:
+                actual = None if resume_requested else interrupted_route[f"actual_{column}"]
+                return str(actual or interrupted_route[column] or "")
+
+            interrupted_backend = interrupted_value("backend")
+            interrupted_model, _ = split_profile_model(interrupted_value("model"))
+            interrupted_model_provider = interrupted_value("model_provider")
             previous_reasoning_effort = (
-                str(
-                    interrupted_route["actual_reasoning_effort"]
-                    or interrupted_route["reasoning_effort"]
-                    or ""
-                )
-                or None
+                interrupted_value("reasoning_effort") or None
             )
         goal_id = payload.get("goal_id")
         goal_id = goal_id if isinstance(goal_id, str) and goal_id else None
@@ -1237,7 +1245,11 @@ def codex_user_prompt_submit(
                 if claude_profile is not None and decision.backend == "claude"
                 else decision.model
             )
-            previous_model = previous_route["actual_model"] or previous_route["model"]
+            previous_model = (
+                previous_route["model"]
+                if unpinned_wake and previous_route["route_application_state"] == "rejected"
+                else previous_route["actual_model"] or previous_route["model"]
+            )
             if claude_profile and previous_model == decision.model:
                 previous_model = model_for_profile(previous_model, claude_profile)
             prior_receipt = json.loads(previous_route["selection_receipt"] or "{}")
@@ -1416,7 +1428,9 @@ def codex_user_prompt_submit(
                 else decision.model
             )
             specific["modelProvider"] = decision.model_provider
-            if decision.requested_model or wake_id or explicit_route:
+            # Codex drops the input when a required route is refused. An unpinned wake
+            # continues on the thread's settings instead, with a visible route notice.
+            if decision.requested_model or explicit_route or (wake_id and not unpinned_wake):
                 specific["requireAppliedRoute"] = True
             if wake_id and not bound_wake and payload.get("turn_id"):
                 from .waits import WaitError, record_wake_route_turn
