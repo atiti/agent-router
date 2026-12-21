@@ -1,6 +1,6 @@
 # Master-to-worker synchronization
 
-AgentRoute can maintain setup and provider logins on one master and periodically push encrypted updates to unattended workers. The master makes outbound connections only. It does not open a port or serve an HTTP endpoint.
+AgentRoute can maintain setup and provider logins on one master and periodically push encrypted updates to unattended workers. The master makes outbound connections only. It does not open a port or serve an HTTP endpoint. Workers either receive through a transport command or run an authenticated listener.
 
 Each worker has its own encryption and receipt-signing keys. Enrollment exchanges public keys; private keys and OAuth refresh tokens stay on their owning machines. The master signs and encrypts each revision for its intended worker. The receiver validates it, stages owner-only files, atomically activates the revision, and returns a signed receipt. Uncertain deliveries resend the identical revision. Other workers can still synchronize if one is unavailable.
 
@@ -33,6 +33,38 @@ agentroute sync push
 agentroute sync status
 agentroute sync schedule --interval 300
 ```
+
+## Listener workers
+
+A worker can instead accept pushes on a private address, such as its Tailscale IP. Then the master
+needs no command transport, SSH access or tunnel into the worker:
+
+```sh
+# On the worker, under a service manager:
+agentroute sync listen --host 100.64.0.5 --port 8097
+
+# On the master:
+agentroute sync add worker-a worker-public.json --url http://100.64.0.5:8097
+```
+
+The listener accepts `POST /v1/fleet/receive` and `POST /v1/fleet/status` only, plus
+`GET /healthz`. Each snapshot is signed by the trusted master and encrypted for this worker, so an
+unauthenticated sender cannot install anything. A replayed or older generation is ignored or
+rejected, and the worker returns its usual signed receipt. Status requests carry the master's
+signature, the addressed worker ID, a timestamp within two minutes and a single-use nonce. The
+worker signs its report and binds it to that nonce. The listener never logs envelopes or reports.
+Bind it to a private interface and restrict the port to the master with your network policy.
+Plain HTTP is acceptable on an encrypted private network such as Tailscale because the payload
+is already end-to-end encrypted; use HTTPS through a proxy when crossing other networks.
+
+## Fleet status
+
+`agentroute sync fleet` on the master lists each worker with its transport, last push state, last
+successful sync and installed generation, followed by the published account readiness and
+expiry. `--live` asks listener workers for a signed report: the installed generation, AgentRoute
+version, account readiness and seven days of gateway usage per backend (requests, failures and
+token counts). `--json` prints the same data for scripts. Gateway usage contains counts only,
+never prompts, outputs or credentials. It is stored on the worker in `gateway-usage.db`.
 
 macOS uses a LaunchAgent and Linux uses a user systemd timer. `agentroute sync run` can also be supervised by another service manager. The master refreshes provider credentials before publication. When it returns from sleep, the next push catches workers up.
 
