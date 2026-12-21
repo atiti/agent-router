@@ -36,7 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import gateway_chatgpt
+from . import gateway_chatgpt, gateway_usage
 from .config import AppConfig, agentroute_home, codex_home, load_config
 from .grok_bridge import MissingCredential, open_upstream, read_managed_credential
 from .models import RouteContext
@@ -466,6 +466,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 upstream_request(body, target), timeout=UPSTREAM_TIMEOUT_SECONDS
             )
         except urllib.error.HTTPError as exc:
+            gateway_usage.record(target.backend, target.tier, target.model, ok=False)
             detail = exc.read(64 * 1024)
             self.send_response(exc.code)
             self.send_header("Content-Type", exc.headers.get("Content-Type", "application/json"))
@@ -475,12 +476,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
             self.wfile.write(detail)
             return
         except gateway_chatgpt.ChatGptLoginError as exc:
+            gateway_usage.record(target.backend, target.tier, target.model, ok=False)
             self._error(502, str(exc))
             return
         except ValueError as exc:
             self._error(400, str(exc))
             return
         except OSError as exc:
+            gateway_usage.record(target.backend, target.tier, target.model, ok=False)
             self._error(502, f"{target.backend} is unreachable: {exc}")
             return
         with upstream:
@@ -492,14 +495,26 @@ class GatewayHandler(BaseHTTPRequestHandler):
             self.send_header("Transfer-Encoding", "chunked")
             self.send_header("X-AgentRoute-Route", route)
             self.end_headers()
+            tail = bytearray()
+            completed = False
             try:
                 while chunk := upstream.read1(STREAM_CHUNK_BYTES):
+                    tail.extend(chunk)
+                    del tail[: max(0, len(tail) - gateway_usage.MAX_TAIL_BYTES)]
                     self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
                     self.wfile.flush()
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
+                completed = True
             except (BrokenPipeError, ConnectionResetError):
                 pass
+            gateway_usage.record(
+                target.backend,
+                target.tier,
+                target.model,
+                ok=completed and upstream.status < 400,
+                usage=gateway_usage.usage_from_tail(bytes(tail)),
+            )
 
 
 def serve(host: str = DEFAULT_GATEWAY_HOST, port: int = DEFAULT_GATEWAY_PORT) -> None:
