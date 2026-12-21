@@ -231,7 +231,8 @@ def test_add_with_login_scope_shows_in_the_fleet_view(tmp_path, monkeypatch):
     assert runner.invoke(app, [*args, "--accounts", "gpt/markster, claude"]).exit_code == 0
     rows = json.loads(runner.invoke(app, ["fleet", "--json"]).output)["workers"]
     assert rows[0]["accounts"] == ["claude", "gpt/markster"]
-    assert "claude, gpt/markster" in runner.invoke(app, ["fleet"]).output
+    table = runner.invoke(app, ["fleet"], env={"COLUMNS": "200"})
+    assert "claude, gpt/markster" in table.output
     # Adding again without a scope keeps it; --all-accounts widens it.
     assert runner.invoke(app, args).exit_code == 0
     assert json.loads(runner.invoke(app, ["fleet", "--json"]).output)["workers"][0]["accounts"]
