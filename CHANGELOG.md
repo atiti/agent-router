@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Serialize concurrent Claude profile refreshes across AgentRoute processes so a
+  second refresh does not reuse a rotating credential while the first is in progress.
+
 - Push fleet updates to workers over the network. `agentroute sync listen` serves signed,
   encrypted master pushes and status requests on a private address such as a Tailscale IP, and
   `agentroute sync add NAME ENROLLMENT --url http://HOST:PORT` enrolls it without SSH or a

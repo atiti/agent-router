@@ -149,6 +149,8 @@ The bridge renews an expired subscription token through Claude Code's own refres
 endpoint refuses, the error names the case: a dead refresh token asks you to run `claude` and
 `/login`, a Cloudflare block names the cause, and a throttle says to retry.
 `agentroute claude refresh` forces a renewal on demand.
+AgentRoute permits one refresh writer per profile. If another refresh is in
+progress, retry shortly. A valid cached token can still serve an ordinary request.
 
 The Claude backend's FAST tier uses Haiku 5.5. To route AgentRoute's default FAST tier through
 Claude, install the bridge and run:
