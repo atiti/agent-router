@@ -1070,7 +1070,7 @@ def test_unavailable_native_queue_fails_without_steering():
     assert "turn/start" not in client.methods()
 
 
-def test_native_rejection_after_route_hook_leaves_a_failed_receipt():
+def test_native_rejection_after_route_hook_requeues_the_unaccepted_wake():
     wait = waits.register(THREAD, "external", {}, fired_payload="dependency ready")
 
     class NativeRejectedClient(FakeClient):
@@ -1081,10 +1081,12 @@ def test_native_rejection_after_route_hook_leaves_a_failed_receipt():
                 return {"data": [{"id": "turn-1", "status": "failed", "items": []}]}
             return super().request(method, params)
 
-    assert waits.deliver(wait, NativeRejectedClient) == "undeliverable"
+    assert waits.deliver(wait, NativeRejectedClient) == "requeued"
     current = waits.find(wait["id"])[0]
-    assert current["delivery"]["state"] == "failed"
-    assert current["delivery"]["turn_id"] == "turn-1"
+    assert current["state"] == "fired"
+    assert current["delivery"]["state"] == "none"
+    assert current["delivery"]["last_unaccepted_turn_id"] == "turn-1"
+    assert "client_message_id" not in current["delivery"]
 
 
 def test_resolve_verifies_queued_admission_before_daemon_scan(monkeypatch):
@@ -1187,6 +1189,70 @@ def _submitted_wake(index: int, *, staged: bool = False, state: str = "queued"):
     if staged:
         waits.stage_recipient(wait["id"], thread, action="complete")
     return waits.lookup(wait["id"])
+
+
+class UnacceptedTurnClient(FakeClient):
+    """Finish each wake turn without recording its user message."""
+
+    def __init__(self, status="completed"):
+        super().__init__(goal=None)
+        self.status = status
+
+    def request(self, method, params=None):
+        if method == "thread/turns/list":
+            self.calls.append((method, params))
+            turn = f"turn-{self.methods().count('thread/queue/add')}"
+            return {"data": [{"id": turn, "status": self.status, "items": []}],
+                    "nextCursor": None}
+        return super().request(method, params)
+
+
+def _deliver_unaccepted(wait_id, client, now):
+    """Queue one wake, bind its turn as the hook does, then reconcile it."""
+    waits.deliver(waits.lookup(wait_id), lambda: client, now=now)
+    message_id = waits.lookup(wait_id)["delivery"]["client_message_id"]
+    turn = f"turn-{client.methods().count('thread/queue/add')}"
+    assert waits.record_wake_route_turn(
+        wait_id, THREAD, turn, client_message_id=message_id
+    )
+    return message_id, waits.deliver(waits.lookup(wait_id), lambda: client, now=now + 100)
+
+
+def test_unaccepted_wake_is_requeued_with_a_new_message_then_bounded():
+    wait = waits.register(THREAD, "external", {}, fired_payload="ready")
+    client = UnacceptedTurnClient()
+    base = 2_000_000_000
+    message_ids, results = [], []
+    for index in range(waits.MAX_UNACCEPTED_TURNS):
+        message_id, result = _deliver_unaccepted(wait["id"], client, base + index * 1000)
+        message_ids.append(message_id)
+        results.append(result)
+    assert results == ["requeued"] * (waits.MAX_UNACCEPTED_TURNS - 1) + ["undeliverable"]
+    assert len(set(message_ids)) == waits.MAX_UNACCEPTED_TURNS
+    current = waits.lookup(wait["id"])
+    assert current["state"] == "undeliverable"
+    assert current["delivery"]["state"] == "failed"
+    assert "before accepting its input" in current["delivery"]["last_error"]
+    assert client.methods().count("thread/queue/add") == waits.MAX_UNACCEPTED_TURNS
+
+
+def test_requeued_wake_is_delivered_once_accepted():
+    wait = waits.register(THREAD, "external", {}, fired_payload="ready")
+    _, result = _deliver_unaccepted(wait["id"], UnacceptedTurnClient(), 2_000_000_000)
+    assert result == "requeued"
+    accepting = FakeClient(goal=None)
+    waits.deliver(waits.lookup(wait["id"]), lambda: accepting, now=2_000_001_000)
+    waits.deliver(waits.lookup(wait["id"]), lambda: accepting, now=2_000_001_100)
+    assert waits.lookup(wait["id"])["state"] == "delivered"
+    assert accepting.methods().count("thread/queue/add") == 1
+
+
+def test_interrupted_wake_turn_is_not_requeued():
+    wait = waits.register(THREAD, "external", {}, fired_payload="ready")
+    client = UnacceptedTurnClient(status="interrupted")
+    _, result = _deliver_unaccepted(wait["id"], client, 2_000_000_000)
+    assert result == "undeliverable"
+    assert client.methods().count("thread/queue/add") == 1
 
 
 class ReceiptHistoryClient(FakeClient):
