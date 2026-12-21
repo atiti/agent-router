@@ -60,7 +60,7 @@ Your own deployments and saved mappings can differ.
 | Backend | Fast | Normal | Smart | Max |
 | --- | --- | --- | --- | --- |
 | GPT | 6 Luna | 6 Luna | 6.2 Sol | 6.2 Astra |
-| [Claude](claude-bridge.md) | Haiku 5.5 | Sonnet 5.5 | Sonnet 5.5 | Fable 5.2 |
+| [Claude](claude-bridge.md) | Haiku 5.5 | Sonnet 5.6 | Opus 5.6 | Fable 5.2 |
 | [Grok subscription](grok-bridge.md) | 4.7 Build Fast | 4.6 | 4.7 | 4.7 |
 | [Grok API](grok-bridge.md#public-xai-api-key) | 4.7 | 4.7 | 4.7 | 4.7 |
 | [DeepSeek](providers.md#deepseek) | Flash | Flash | Flash | Flash |

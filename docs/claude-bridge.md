@@ -243,7 +243,7 @@ agentroute claude serve --credential api-key --port 8091
 ## Routing Claude for some or all turns
 
 A prompt such as `@claude @smart explain this retry` selects the Claude backend
-and, with the default SMART mapping, Sonnet 5.5 at high effort. Claude stays selected
+and, with the default SMART mapping, Opus 5.6 at high effort. Claude stays selected
 for follow-ups until you switch provider or clear the preference.
 
 To change future defaults, choose one command in a terminal.
@@ -284,8 +284,8 @@ The bridge serves the tiers of the `claude` backend and advertises them through
 | Tier | Model | Input | Cached input | Cache write (5m) | Output |
 |---|---|---|---|---|---|
 | FAST (low effort) | `claude-haiku-5-5` | $0.10 / $0.50 | $0.01 / $0.05 | $0.125 / $0.625 | $0.50 / $2.50 |
-| NORMAL (medium effort) | `claude-sonnet-5-5` | $2 | $0.20 | $2.50 | $10 |
-| SMART (high effort) | `claude-sonnet-5-5` | $2 | $0.20 | $2.50 | $10 |
+| NORMAL (medium effort) | `claude-sonnet-5-6` | $2 | $0.10 | $2.50 | $10 |
+| SMART (high effort) | `claude-opus-5-6` | $4 | $0.20 | $5.00 | $20 |
 | MAX (high effort) | `claude-fable-5-2` | $8 | $0.20 | $10.00 | $40 |
 | Explicit `@fable` (high effort, every tier) | `claude-fable-5-2` | $8 | $0.20 | $10.00 | $40 |
 
@@ -316,8 +316,8 @@ Both routes use the same bridge and credential. Your account needs Fable access.
 On subscription plans its weekly scoped quota is distinct from the overall weekly limit.
 
 ```text
-@claude @normal continue               # Sonnet 5.5, medium effort
-@claude @smart continue                # Sonnet 5.5, high effort
+@claude @normal continue               # Sonnet 5.6, medium effort
+@claude @smart continue                # Opus 5.6, high effort
 @claude @max continue                  # Fable 5.2, high effort
 @fable @high solve this difficult task # Fable 5.2 on every tier, explicit opt-in
 @fable @ultra continue                 # Fable 5.2, Anthropic max effort
@@ -350,9 +350,9 @@ from numeric cache telemetry. Blocks are limited to 4 MiB and total stored conte
 128 MiB. Existing blocks are never evicted automatically. Missing, corrupt or unavailable
 storage produces an explicit error rather than silently discarding signed thinking.
 
-Fable 5.2 validates each signed thinking block against the exact system prompt, tools and
+Fable 5.2, Sonnet 5.6 and Opus 5.6 validate each signed thinking block against the exact system prompt, tools and
 history that preceded it, for every account. Codex edits that prefix legitimately between
-turns (compaction, routed instructions, tool catalog changes), so for `claude-fable-5-2` the
+turns (compaction, routed instructions, tool catalog changes), so for these models the
 bridge sends the `thinking-binding-controls-2026-08-01` beta with
 `prefix_mismatch_behavior: "drop_block"`. A mismatched block is then dropped by Anthropic and
 the turn continues without that block's reasoning continuity; the bridge log records any
@@ -360,7 +360,7 @@ reported `input_transformations`. Fable 5.1 and Opus 5.5 do not read Fable 5.2's
 blocks, so a session that moves off Fable 5.2 continues without them.
 
 Haiku 5.5 accepts native forced tool choices; thinking is skipped for those calls.
-Sonnet 5.5, Opus 5.5, Fable 5.1 and Fable 5.2 reject forced `tool_choice` modes. For required calls the
+Sonnet 5.5, Opus 5.5, Sonnet 5.6, Opus 5.6, Fable 5.1 and Fable 5.2 reject forced `tool_choice` modes. For required calls the
 bridge uses `auto` plus a tool-call instruction; for a named call it exposes only that tool.
 This is a prompting request, not a provider-enforced guarantee. Legacy models retain native
 forced tool choice. Execution sandbox and approval checks remain enforced by Codex.

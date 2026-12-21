@@ -99,7 +99,16 @@ def ensure_claude_bridge_backend(
                 "claude"
             ].tool_compatibility = "functions_and_apply_patch_preserve_reasoning"
         if update_models:
-            config.backends["claude"].tiers = tiers
+            backend = config.backends["claude"]
+            # Keep replaced models declared so explicit and resumed selections still work.
+            current = {target.model for target in tiers.values()}
+            for target in backend.tiers.values():
+                if target.model not in current:
+                    backend.models.setdefault(
+                        target.model,
+                        ModelTarget(model=target.model, context_window=1_000_000),
+                    )
+            backend.tiers = tiers
     # Separate backend: never added to backend_by_tier or a fallback chain.
     fable_tiers = {
         tier: ModelTarget(model=CLAUDE_FABLE_MODEL, reasoning_effort="high")

@@ -2934,8 +2934,8 @@ def bridge_install_command(
     )
     if update_models:
         console.print(
-            "✓ Updated Claude tiers: Haiku 5.5 low / Sonnet 5.5 medium / "
-            "Sonnet 5.5 high / Fable 5.2 high; @fable now Fable 5.2"
+            "✓ Updated Claude tiers: Haiku 5.5 low / Sonnet 5.6 medium / "
+            "Opus 5.6 high / Fable 5.2 high; @fable now Fable 5.2"
         )
     console.print(f"✓ Bridge service installed: {path}")
     console.print(f"✓ {detail}")
