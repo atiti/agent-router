@@ -205,9 +205,21 @@ On builds after v0.5.96, the daemon keeps a fired wake
 pending while the target thread is active or its status is unknown. Codex's native queue
 also dispatches only when the thread is idle, guarding against work starting after the status
 check. AgentRoute matches the queued message's ID in turn history before marking it delivered.
-The routing hook verifies the wake against the wait registry
-and preserves the previous model, provider and reasoning effort. If that route is unavailable,
-the hook stops the wake visibly. Earlier delivery records can show an active or queued turn.
+The routing hook verifies the wake against the wait registry and tries to
+preserve the previous model, provider and reasoning effort. If the exact route is
+unavailable, an identified queue submission can use a replacement selected by
+the routing policy in the same thread. The replacement keeps the previous tier
+and effort and honors explicit model, backend and Claude account selections.
+A different backend requires a configured fallback, unless the replacement
+restores the explicitly selected backend after a rejected override. YOLO wakes
+require the exact route. Opaque checkpoints and unverified replacements are held.
+The hook shows an allowed fallback in the route message and audit, and requires
+Codex to apply it before sampling.
+
+Check `delivery.last_error` in `wait show` for the reason a wake was held.
+Delivery means the queue input was admitted. Recipient read, next action and
+verified work have separate evidence. Historical failures stay available for
+operator reconciliation.
 
 After a transport timeout, the daemon checks for the exact client message ID or,
 for older records, the exact wake text. Missing history can leave `unknown_hold`
