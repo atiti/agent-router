@@ -2483,7 +2483,11 @@ def test_http_bridge_profiles_translated_request_without_prompt_text(
 
 
 @pytest.mark.parametrize(
-    "model", ["claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-1", "claude-fable-5-2"]
+    "model",
+    [
+        "claude-sonnet-5-5", "claude-opus-5-5", "claude-sonnet-5-6", "claude-opus-5-6",
+        "claude-fable-5-1", "claude-fable-5-2",
+    ],
 )
 @pytest.mark.parametrize(
     "effort,expected",
