@@ -835,43 +835,72 @@ def _repair_trailing_assistant(messages: list[dict[str, Any]]) -> dict[str, Any]
     return {"role": "user", "content": [{"type": "text", "text": "Continue."}]}
 
 
-def _drop_unpaired_search_blocks(messages: list[dict[str, Any]]) -> None:
-    """Remove hosted web search blocks whose partner was not restored.
+HOSTED_SEARCH_RESULTS = {
+    "web_search": "web_search_tool_result",
+    "tool_search_tool_regex": "tool_search_tool_result",
+}
 
-    A search call and its result are replayed as separate items, and each is only restored
-    when its prefix still matches. After compaction or a provider switch one half can be
-    lost, and Anthropic rejects a lone ``server_tool_use`` or result with a 400.
+
+def _drop_unpaired_search_blocks(messages: list[dict[str, Any]]) -> None:
+    """Remove hosted search blocks that Anthropic would reject as unpaired.
+
+    A call and its result normally share one assistant message. When Claude calls a client
+    tool in the same turn, Anthropic holds the search until a user message holding only the
+    client results, and answers it in the next assistant message. Keep both shapes. Drop
+    halves lost to compaction or a provider switch, and a pending call whose tool results
+    arrive with other content, such as steering text.
     """
-    for message in messages:
+    paired: set[tuple[int, str]] = set()  # (message index, call id)
+    for index, message in enumerate(messages):
         if message["role"] != "assistant":
             continue
         content = message["content"]
-        uses = {
-            str(b.get("id"))
-            for b in content
-            if b.get("type") == "server_tool_use" and b.get("name") == "web_search"
-        }
-        results = {
-            str(b.get("tool_use_id")) for b in content if b.get("type") == "web_search_tool_result"
-        }
-        paired = uses & results
-        kept = [
-            b
-            for b in content
-            if not (
-                (
-                    b.get("type") == "server_tool_use"
-                    and b.get("name") == "web_search"
-                    and str(b.get("id")) not in paired
+        following = messages[index + 1] if index + 1 < len(messages) else None
+        answer = messages[index + 2] if index + 2 < len(messages) else None
+        can_defer = any(block.get("type") == "tool_use" for block in content) and (
+            following is None
+            or all(block.get("type") == "tool_result" for block in following["content"])
+        )
+        for call in content:
+            if call.get("type") != "server_tool_use":
+                continue
+            result_type = HOSTED_SEARCH_RESULTS.get(call.get("name"))
+            use_id = call.get("id")
+            if not result_type or not use_id:
+                continue
+
+            def answered(candidate, result_type=result_type, use_id=use_id):
+                return candidate is not None and any(
+                    block.get("type") == result_type and block.get("tool_use_id") == use_id
+                    for block in candidate["content"]
                 )
-                or (
-                    b.get("type") == "web_search_tool_result"
-                    and str(b.get("tool_use_id")) not in paired
-                )
-            )
-        ]
+
+            if answered(message):
+                paired.add((index, use_id))
+            elif can_defer and answer is None:
+                paired.add((index, use_id))
+            elif can_defer and answered(answer):
+                paired.update({(index, use_id), (index + 2, use_id)})
+
+    result_types = set(HOSTED_SEARCH_RESULTS.values())
+    for index, message in enumerate(messages):
+        if message["role"] != "assistant":
+            continue
+        content = message["content"]
+        kept = []
+        for block in content:
+            if (
+                block.get("type") == "server_tool_use"
+                and block.get("name") in HOSTED_SEARCH_RESULTS
+            ):
+                if (index, block.get("id")) not in paired:
+                    continue
+            elif block.get("type") in result_types:
+                if (index, block.get("tool_use_id")) not in paired:
+                    continue
+            kept.append(block)
         if len(kept) != len(content):
-            log(f"dropped {len(content) - len(kept)} unpaired web search block(s) from history")
+            log(f"dropped {len(content) - len(kept)} unpaired search block(s) from history")
             message["content"] = kept or [{"type": "text", "text": "(earlier search omitted)"}]
 
 
@@ -899,8 +928,6 @@ def _normalize_tool_turns(messages: list[dict[str, Any]]) -> list[dict[str, Any]
             grouped[-1]["content"].extend(message["content"])
         else:
             grouped.append({"role": message["role"], "content": list(message["content"])})
-
-    _drop_unpaired_search_blocks(grouped)
 
     for index, message in enumerate(grouped):
         if message["role"] != "user":
@@ -952,6 +979,7 @@ def _normalize_tool_turns(messages: list[dict[str, Any]]) -> list[dict[str, Any]
             ]
             log(f"repaired {len(missing)} missing tool result(s) in replayed history")
         message["content"] = results + other
+    _drop_unpaired_search_blocks(grouped)
     return grouped
 
 

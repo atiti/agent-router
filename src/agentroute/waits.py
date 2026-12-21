@@ -1738,16 +1738,22 @@ def consume_events(now: float | None = None) -> int:
             if wait["state"] != "pending" or wait["kind"] != "event":
                 continue
             spec = wait["spec"]
-            if not spec.get("event_id"):
-                continue
+            # A wait without an event ID accepts the first keyed event published for its
+            # name after it registered. Older ones may belong to an earlier handoff.
             matches = [
                 e
                 for e in records.values()
                 if e["name"] == spec["name"]
-                and e["event_id"] == spec["event_id"]
+                and (
+                    e["event_id"] == spec["event_id"]
+                    if spec.get("event_id")
+                    else e["created_at"] >= wait["created_at"]
+                )
                 and e["target"] in {"", wait["thread_id"]}
                 and now - e["created_at"] <= EVENT_RETENTION_SECONDS
             ]
+            if not spec.get("event_id"):
+                matches = sorted(matches, key=lambda e: e["created_at"])[:1]
             event = next(
                 (e for e in matches if e["target"] == wait["thread_id"]),
                 matches[0] if matches else None,
