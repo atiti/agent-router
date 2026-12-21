@@ -1157,6 +1157,139 @@ def test_active_turn_stages_then_daemon_verifies_and_records(monkeypatch):
     assert recorded.get('pending_recipient') is None
 
 
+def _submitted_wake(index: int, *, staged: bool = False, state: str = "queued"):
+    thread = f"00000000-0000-0000-0000-{index:012d}"
+    wait = waits.register(thread, "external", {}, fired_payload="ready", now=1000)
+    waits.update(
+        wait["id"],
+        lambda w: w["delivery"].update(
+            state=state, client_message_id=f"message-{index}", hook_turn_id=f"turn-{index}",
+            attempts=1, at=1000,
+        ),
+    )
+    if staged:
+        waits.stage_recipient(wait["id"], thread, action="complete")
+    return waits.lookup(wait["id"])
+
+
+class ReceiptHistoryClient(FakeClient):
+    def __init__(self, visible=()):
+        super().__init__(goal=None)
+        self.visible = {wait["thread_id"]: wait["delivery"] for wait in visible}
+
+    def request(self, method, params=None):
+        assert method == "thread/turns/list"
+        self.calls.append((method, params))
+        delivery = self.visible.get(params["threadId"])
+        if delivery is None:
+            return {"data": [], "nextCursor": None}
+        return {
+            "data": [{"id": delivery["hook_turn_id"], "items": [
+                {"type": "userMessage", "clientId": delivery["client_message_id"]},
+            ]}],
+            "nextCursor": None,
+        }
+
+
+def test_staged_receipts_finish_behind_overload_and_preserve_general_progress():
+    general = [_submitted_wake(i, state="unknown") for i in range(100)]
+    staged = [_submitted_wake(i, staged=True) for i in range(100, 106)]
+    client = ReceiptHistoryClient(staged)
+    timeouts = []
+
+    def fast(timeout):
+        timeouts.append(timeout)
+        return client
+
+    waits.tick(lambda: client, now=1100, receipt_client_factory=fast)
+    first = waits.load()
+    assert sum(w.get("disposition") is not None for w in first) == 3
+    waits.tick(lambda: client, now=1105, receipt_client_factory=fast)
+    second = waits.load()
+    assert sum(w.get("disposition") is not None for w in second) == len(staged)
+    probed = [params["threadId"] for _, params in client.calls]
+    assert probed == [
+        *(w["thread_id"] for w in staged[:3]), general[0]["thread_id"],
+        *(w["thread_id"] for w in staged[3:]), general[1]["thread_id"],
+    ]
+    assert len(timeouts) == len(staged)
+    assert all(0 < timeout <= waits.WAKE_RECIPIENT_RPC_TIMEOUT for timeout in timeouts)
+    assert all(w["delivery"]["attempts"] == 1 for w in second)
+    assert all(w["state"] == "fired" and w["delivery"]["state"] == "unknown"
+               for w in second if w["thread_id"] in {g["thread_id"] for g in general})
+
+
+def test_priority_timeout_respects_budget_and_leaves_general_scan(monkeypatch):
+    general = _submitted_wake(0, state="unknown")
+    next_general = _submitted_wake(1, state="unknown")
+    slower = _submitted_wake(2, staged=True)
+    later = _submitted_wake(3, staged=True, state="unknown")
+    elapsed = [0.0]
+    monkeypatch.setattr(waits.time, "monotonic", lambda: elapsed[0])
+
+    class TimeoutClient(ReceiptHistoryClient):
+        def request(self, method, params=None):
+            elapsed[0] += waits.WAKE_RECIPIENT_SCAN_BUDGET
+            raise TimeoutError("history read timed out")
+
+    ordinary = ReceiptHistoryClient()
+    fast = TimeoutClient()
+    waits.tick(lambda: ordinary, now=1100, receipt_client_factory=lambda _: fast)
+    delays = {w["id"]: w for w in waits.load()}
+    assert [params["threadId"] for _, params in ordinary.calls] == [general["thread_id"]]
+    assert delays[slower["id"]]["delivery"]["last_error_phase"] == "reconcile"
+    assert delays[slower["id"]]["delivery"]["state"] == "queued"
+    assert delays[slower["id"]]["recipient_read"] is None
+    assert "reconciled_at" not in delays[later["id"]]["delivery"]
+
+    healthy = ReceiptHistoryClient([later])
+    waits.tick(lambda: ordinary, now=1105, receipt_client_factory=lambda _: healthy)
+    assert [params["threadId"] for _, params in ordinary.calls] == [
+        general["thread_id"], next_general["thread_id"],
+    ]
+    assert waits.lookup(later["id"])["disposition"]["action"] == "complete"
+    assert waits.lookup(slower["id"])["delivery"]["attempts"] == 1
+
+
+def test_priority_needs_native_message_even_with_hook_and_recipient():
+    _submitted_wake(0, state="unknown")
+    pending = _submitted_wake(1, staged=True)
+    wrong_message = {**pending, "delivery": {
+        **pending["delivery"], "client_message_id": "unrelated",
+    }}
+    client = ReceiptHistoryClient([wrong_message])
+    waits.tick(lambda: client, now=1100, receipt_client_factory=lambda _: client)
+    stored = waits.lookup(pending["id"])
+    assert stored["delivery"]["state"] == "queued"
+    assert stored["pending_recipient"] == pending["pending_recipient"]
+    assert stored["recipient_read"] is None and stored["disposition"] is None
+
+
+@pytest.mark.parametrize("concurrent_change", ["retire", "replace"])
+def test_priority_rechecks_submission_after_history_read(concurrent_change):
+    _submitted_wake(0, state="unknown")
+    pending = _submitted_wake(1, staged=True)
+
+    class RacingClient(ReceiptHistoryClient):
+        def request(self, method, params=None):
+            def change(wait):
+                if concurrent_change == "retire":
+                    wait["state"] = "cancelled"
+                    wait["delivery"]["state"] = "retired"
+                else:
+                    wait["delivery"]["client_message_id"] = "new-message"
+
+            waits.update(pending["id"], change)
+            return super().request(method, params)
+
+    ordinary = ReceiptHistoryClient()
+    native = RacingClient([pending])
+    waits.tick(lambda: ordinary, now=1100, receipt_client_factory=lambda _: native)
+    stored = waits.lookup(pending["id"])
+    assert stored["delivery"]["state"] == ("retired" if concurrent_change == "retire" else "queued")
+    assert stored["recipient_read"] is None and stored["disposition"] is None
+
+
 def test_pending_receipt_never_promoted_for_mismatched_turn():
     wait = waits.register(THREAD, 'external', {}, fired_payload='hello')
     waits.update(wait['id'], lambda w: w['delivery'].update(

@@ -27,6 +27,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from functools import partial
 from itertools import chain
 from pathlib import Path
 from typing import Any
@@ -45,6 +46,9 @@ MAX_DELIVERY_ATTEMPTS = 20
 WAKE_HISTORY_PAGE_SIZE = 5
 WAKE_HISTORY_MAX_PAGES = 2
 WAKE_RECONCILE_INTERVAL = 60
+WAKE_RECIPIENT_SCAN_LIMIT = 3
+WAKE_RECIPIENT_SCAN_BUDGET = 2.0
+WAKE_RECIPIENT_RPC_TIMEOUT = 0.5
 TICK_SECONDS = 5.0
 IDLE_EXIT_SECONDS = 60.0
 RETAIN_FINISHED_SECONDS = 7 * 24 * 3600
@@ -829,7 +833,8 @@ def _delivery_ready_at(delivery: dict[str, Any]) -> float:
 
 
 def deliver(
-    wait: dict[str, Any], client_factory: Callable[[], Any], now: float | None = None
+    wait: dict[str, Any], client_factory: Callable[[], Any], now: float | None = None,
+    *, defer_goal_release: bool = False,
 ) -> str:
     """Queue one idle-only wake and reactivate an owned pause after admission."""
     from .shared_server import SharedServerRpcError
@@ -910,10 +915,13 @@ def deliver(
                 turn_id = _scan_wake_history(client, wait, scan)
 
                 def reconcile(current: dict[str, Any]) -> None:
-                    # Preserve a retirement recorded while history was being read.
+                    # Preserve any retirement or replaced submission recorded during the read.
                     current_delivery = current["delivery"]
                     if (current["state"] != "fired"
-                            or current_delivery["state"] not in submitted_states):
+                            or current_delivery["state"] not in submitted_states
+                            or current["thread_id"] != wait["thread_id"]
+                            or current_delivery.get("client_message_id")
+                            != delivery.get("client_message_id")):
                         return
                     current_delivery.update(history_scan=scan, reconciled_at=now)
                     if turn_id:
@@ -940,6 +948,8 @@ def deliver(
         if wait["state"] != "delivered":
             # Recover a receipt written by older versions before the final state update.
             wait = update(wait["id"], lambda w: w.update(state="delivered"))
+        if defer_goal_release:
+            return "delivered"
         phase = "release_goal"
         release_goal(wait, client_factory, now)
         return "delivered"
@@ -954,6 +964,12 @@ def deliver(
             if current["state"] != "fired":
                 return
             current_delivery = current["delivery"]
+            if delivery["state"] in submitted_states and (
+                current["thread_id"] != wait["thread_id"]
+                or current_delivery["state"] not in submitted_states
+                or current_delivery.get("client_message_id") != delivery.get("client_message_id")
+            ):
+                return
             current_delivery.update(
                 last_error=message,
                 last_error_phase=phase,
@@ -1206,7 +1222,8 @@ def maybe_prune(last: float | None, clock: float | None = None) -> float | None:
 
 
 def tick(
-    client_factory: Callable[[], Any], runner: Runner = run_command, now: float | None = None
+    client_factory: Callable[[], Any], runner: Runner = run_command, now: float | None = None,
+    *, receipt_client_factory: Callable[[float], Any] | None = None,
 ) -> int:
     """One daemon pass. Returns the number of waits still needing attention."""
     consume_triggers()
@@ -1220,8 +1237,24 @@ def tick(
     due = (w for w in fired if w["delivery"]["state"] in {"unknown", "queued"}
            and now >= _delivery_ready_at(w["delivery"])
            and now - w["delivery"].get("reconciled_at", 0) >= WAKE_RECONCILE_INTERVAL)
-    for wait in sorted(due, key=lambda w: w["delivery"].get("reconciled_at", 0))[:1]:
-        deliver(wait, client_factory, now)
+    ordered = sorted(due, key=lambda w: w["delivery"].get("reconciled_at", 0))
+    # Reserve the oldest general scan. Exact staged receipts can also use a
+    # small independent budget so an old backlog does not delay their readback.
+    deadline = time.monotonic() + WAKE_RECIPIENT_SCAN_BUDGET
+    prioritized = [w for w in ordered[1:] if _staged_receipt_matches_submission(w)]
+    for wait in prioritized[:WAKE_RECIPIENT_SCAN_LIMIT]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.1:
+            break
+        if receipt_client_factory is None:
+            factory = client_factory
+        else:
+            # Budget connection, initialization, and each bounded history page.
+            timeout = min(WAKE_RECIPIENT_RPC_TIMEOUT, remaining / (2 + WAKE_HISTORY_MAX_PAGES))
+            factory = partial(receipt_client_factory, timeout)
+        deliver(wait, factory, now, defer_goal_release=True)
+    if ordered:
+        deliver(ordered[0], client_factory, now)
     for wait in load():
         if (wait.get("pending_recipient") and not wait.get("pending_recipient_error")
                 and wait["state"] == "delivered"):
@@ -1235,7 +1268,23 @@ def tick(
     )
 
 
-def run_daemon(client_factory: Callable[[], Any], once: bool = False) -> int:
+def _staged_receipt_matches_submission(wait: dict[str, Any]) -> bool:
+    pending = wait.get("pending_recipient") or {}
+    delivery = wait["delivery"]
+    return bool(
+        pending and not wait.get("pending_recipient_error")
+        and pending.get("thread") == wait["thread_id"]
+        and pending.get("client_message_id")
+        and pending["client_message_id"] == delivery.get("client_message_id")
+        and pending.get("turn_id")
+        and pending["turn_id"] == delivery.get("hook_turn_id")
+    )
+
+
+def run_daemon(
+    client_factory: Callable[[], Any], once: bool = False, *,
+    receipt_client_factory: Callable[[float], Any] | None = None,
+) -> int:
     directory = waits_dir()
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / "daemon.lock").open("a") as lock:
@@ -1248,7 +1297,7 @@ def run_daemon(client_factory: Callable[[], Any], once: bool = False) -> int:
         while True:
             last_prune = maybe_prune(last_prune)
             try:
-                remaining = tick(client_factory)
+                remaining = tick(client_factory, receipt_client_factory=receipt_client_factory)
             except Exception as error:  # noqa: BLE001 - the daemon must survive one bad pass
                 print(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} tick failed: {error}", flush=True)
                 remaining = 1
