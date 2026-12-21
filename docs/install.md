@@ -91,6 +91,14 @@ The default Cargo profile is `dev-small`. Set `AGENTROUTE_BUILD_PROFILE=release`
 for an optimized build if you have extra time and disk space. Only override
 `AGENTROUTE_CODE_MODE_HOST` with a verified compatible executable.
 
+On macOS, run source upgrades from an interactive login when a shared server is running.
+A new ad-hoc signature can trigger a Keychain prompt when Codex looks up MCP credentials.
+Before replacing the CLI, the installer runs `mcp list --json` with the installed and staged
+binaries from the Codex home directory. Each check has 30 seconds. A timeout, failed check,
+or missing previous OAuth connection stops the upgrade. Check the prompt and retry the
+installer before restarting the shared server. Project-specific credentials can still require
+approval when you reopen a conversation.
+
 ## Pause routing or remove it
 
 To keep recording decisions without applying overrides, run `agentroute observe`.

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Check MCP OAuth access before replacing a running shared server’s CLI during macOS
+  source upgrades. A blocked Keychain prompt now stops the upgrade while the server is live.
+
 - Fix automatic approval reviews on routed providers such as DeepSeek, which rejected the
   OpenAI-only `codex-auto-review` model name. The generated model catalog now names each
   backend's reviewer, and `agentroute backend review-model NAME [MODEL]` shows or changes it.
