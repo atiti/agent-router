@@ -833,8 +833,7 @@ def _delivery_ready_at(delivery: dict[str, Any]) -> float:
 
 
 def deliver(
-    wait: dict[str, Any], client_factory: Callable[[], Any], now: float | None = None,
-    *, defer_goal_release: bool = False,
+    wait: dict[str, Any], client_factory: Callable[[], Any], now: float | None = None
 ) -> str:
     """Queue one idle-only wake and reactivate an owned pause after admission."""
     from .shared_server import SharedServerRpcError
@@ -948,8 +947,6 @@ def deliver(
         if wait["state"] != "delivered":
             # Recover a receipt written by older versions before the final state update.
             wait = update(wait["id"], lambda w: w.update(state="delivered"))
-        if defer_goal_release:
-            return "delivered"
         phase = "release_goal"
         release_goal(wait, client_factory, now)
         return "delivered"
@@ -1238,10 +1235,17 @@ def tick(
            and now >= _delivery_ready_at(w["delivery"])
            and now - w["delivery"].get("reconciled_at", 0) >= WAKE_RECONCILE_INTERVAL)
     ordered = sorted(due, key=lambda w: w["delivery"].get("reconciled_at", 0))
-    # Reserve the oldest general scan. Exact staged receipts can also use a
-    # small independent budget so an old backlog does not delay their readback.
+    # Reserve the oldest general scan. For staged receipts, use a small
+    # independent budget to read the exact turn without fetching full history.
     deadline = time.monotonic() + WAKE_RECIPIENT_SCAN_BUDGET
-    prioritized = [w for w in ordered[1:] if _staged_receipt_matches_submission(w)]
+    general_id = ordered[0]["id"] if ordered else None
+    prioritized = sorted(
+        (w for w in fired
+         if w["id"] != general_id and w["delivery"]["state"] in {"unknown", "queued"}
+         and _staged_receipt_matches_submission(w)
+         and now - w["delivery"].get("recipient_probe_at", 0) >= WAKE_RECONCILE_INTERVAL),
+        key=lambda w: w["delivery"].get("recipient_probe_at", 0),
+    )
     for wait in prioritized[:WAKE_RECIPIENT_SCAN_LIMIT]:
         remaining = deadline - time.monotonic()
         if remaining <= 0.1:
@@ -1249,10 +1253,10 @@ def tick(
         if receipt_client_factory is None:
             factory = client_factory
         else:
-            # Budget connection, initialization, and each bounded history page.
-            timeout = min(WAKE_RECIPIENT_RPC_TIMEOUT, remaining / (2 + WAKE_HISTORY_MAX_PAGES))
+            # Budget connection, initialization, and one small read.
+            timeout = min(WAKE_RECIPIENT_RPC_TIMEOUT, remaining / 3)
             factory = partial(receipt_client_factory, timeout)
-        deliver(wait, factory, now, defer_goal_release=True)
+        _probe_staged_receipt(wait, factory, now)
     if ordered:
         deliver(ordered[0], client_factory, now)
     for wait in load():
@@ -1279,6 +1283,48 @@ def _staged_receipt_matches_submission(wait: dict[str, Any]) -> bool:
         and pending.get("turn_id")
         and pending["turn_id"] == delivery.get("hook_turn_id")
     )
+
+
+def _probe_staged_receipt(
+    wait: dict[str, Any], client_factory: Callable[[], Any], now: float
+) -> None:
+    """Confirm a staged receipt using a bounded read of its named turn."""
+    pending = wait["pending_recipient"]
+    thread_id = pending["thread"]
+    turn_id = pending["turn_id"]
+    message_id = pending["client_message_id"]
+    try:
+        with client_factory() as client:
+            page = client.request(
+                "thread/items/list",
+                {"threadId": thread_id, "turnId": turn_id, "limit": WAKE_HISTORY_PAGE_SIZE},
+            )
+        matched = any(
+            isinstance(row, dict) and row.get("turnId") == turn_id
+            and isinstance(row.get("item"), dict)
+            and row["item"].get("type") == "userMessage"
+            and row["item"].get("clientId") == message_id
+            for row in page["data"]
+        )
+    except Exception:  # noqa: BLE001 - older runtimes and slow reads use the general scan
+        matched = False
+
+    def reconcile(current: dict[str, Any]) -> None:
+        delivery = current["delivery"]
+        if (current["state"] != "fired" or delivery["state"] not in {"queued", "unknown"}
+                or current.get("pending_recipient") != pending
+                or not _staged_receipt_matches_submission(current)):
+            return
+        # A miss, outdated projection, or unsupported RPC is inconclusive.
+        # Keep the general scan's cursor, backoff, and position untouched.
+        delivery["recipient_probe_at"] = now
+        if matched:
+            delivery.update(
+                state="delivered", mode="recipient_verified_admission", turn_id=turn_id, at=now,
+            )
+            current["state"] = "delivered"
+
+    update(wait["id"], reconcile)
 
 
 def run_daemon(

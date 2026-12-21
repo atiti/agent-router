@@ -1178,45 +1178,59 @@ class ReceiptHistoryClient(FakeClient):
         self.visible = {wait["thread_id"]: wait["delivery"] for wait in visible}
 
     def request(self, method, params=None):
-        assert method == "thread/turns/list"
+        assert method in {"thread/items/list", "thread/turns/list"}
         self.calls.append((method, params))
         delivery = self.visible.get(params["threadId"])
         if delivery is None:
             return {"data": [], "nextCursor": None}
+        message = {"type": "userMessage", "clientId": delivery["client_message_id"]}
+        if method == "thread/items/list":
+            return {
+                "data": [{"turnId": delivery["hook_turn_id"], "item": message}],
+                "nextCursor": None,
+            }
         return {
-            "data": [{"id": delivery["hook_turn_id"], "items": [
-                {"type": "userMessage", "clientId": delivery["client_message_id"]},
-            ]}],
+            "data": [{"id": delivery["hook_turn_id"], "items": [message]}],
             "nextCursor": None,
         }
 
 
-def test_staged_receipts_finish_behind_overload_and_preserve_general_progress():
+def test_staged_receipts_finish_behind_overload_and_preserve_general_progress(monkeypatch):
     general = [_submitted_wake(i, state="unknown") for i in range(100)]
-    staged = [_submitted_wake(i, staged=True) for i in range(100, 106)]
-    client = ReceiptHistoryClient(staged)
+    staged = [_submitted_wake(i, staged=True) for i in range(100, 194)]
+    elapsed = [0.0]
+    monkeypatch.setattr(waits.time, "monotonic", lambda: elapsed[0])
+
+    class SlowHistoryClient(ReceiptHistoryClient):
+        def request(self, method, params=None):
+            elapsed[0] += 1.2 if method == "thread/turns/list" else 0.006
+            return super().request(method, params)
+
+    client = SlowHistoryClient(staged)
     timeouts = []
 
     def fast(timeout):
         timeouts.append(timeout)
         return client
 
-    waits.tick(lambda: client, now=1100, receipt_client_factory=fast)
-    first = waits.load()
-    assert sum(w.get("disposition") is not None for w in first) == 3
-    waits.tick(lambda: client, now=1105, receipt_client_factory=fast)
-    second = waits.load()
-    assert sum(w.get("disposition") is not None for w in second) == len(staged)
-    probed = [params["threadId"] for _, params in client.calls]
-    assert probed == [
-        *(w["thread_id"] for w in staged[:3]), general[0]["thread_id"],
-        *(w["thread_id"] for w in staged[3:]), general[1]["thread_id"],
-    ]
+    passes = 0
+    while elapsed[0] < 300 and passes * waits.WAKE_RECIPIENT_SCAN_LIMIT < len(staged):
+        waits.tick(lambda: client, now=1100 + elapsed[0], receipt_client_factory=fast)
+        passes += 1
+        elapsed[0] += waits.TICK_SECONDS
+    records = waits.load()
+    assert elapsed[0] < 300
+    assert sum(w.get("disposition") is not None for w in records) == len(staged)
     assert len(timeouts) == len(staged)
     assert all(0 < timeout <= waits.WAKE_RECIPIENT_RPC_TIMEOUT for timeout in timeouts)
-    assert all(w["delivery"]["attempts"] == 1 for w in second)
+    broad_reads = [
+        params["threadId"] for method, params in client.calls if method == "thread/turns/list"
+    ]
+    assert broad_reads == [w["thread_id"] for w in general[:passes]]
+    general_threads = {w["thread_id"] for w in general}
+    assert all(w["delivery"]["attempts"] == 1 for w in records)
     assert all(w["state"] == "fired" and w["delivery"]["state"] == "unknown"
-               for w in second if w["thread_id"] in {g["thread_id"] for g in general})
+               for w in records if w["thread_id"] in general_threads)
 
 
 def test_priority_timeout_respects_budget_and_leaves_general_scan(monkeypatch):
@@ -1237,10 +1251,12 @@ def test_priority_timeout_respects_budget_and_leaves_general_scan(monkeypatch):
     waits.tick(lambda: ordinary, now=1100, receipt_client_factory=lambda _: fast)
     delays = {w["id"]: w for w in waits.load()}
     assert [params["threadId"] for _, params in ordinary.calls] == [general["thread_id"]]
-    assert delays[slower["id"]]["delivery"]["last_error_phase"] == "reconcile"
+    assert delays[slower["id"]]["delivery"]["recipient_probe_at"] == 1100
+    assert "last_error_phase" not in delays[slower["id"]]["delivery"]
+    assert "reconciled_at" not in delays[slower["id"]]["delivery"]
     assert delays[slower["id"]]["delivery"]["state"] == "queued"
     assert delays[slower["id"]]["recipient_read"] is None
-    assert "reconciled_at" not in delays[later["id"]]["delivery"]
+    assert "recipient_probe_at" not in delays[later["id"]]["delivery"]
 
     healthy = ReceiptHistoryClient([later])
     waits.tick(lambda: ordinary, now=1105, receipt_client_factory=lambda _: healthy)
@@ -1263,6 +1279,39 @@ def test_priority_needs_native_message_even_with_hook_and_recipient():
     assert stored["delivery"]["state"] == "queued"
     assert stored["pending_recipient"] == pending["pending_recipient"]
     assert stored["recipient_read"] is None and stored["disposition"] is None
+
+
+@pytest.mark.parametrize("old_runtime", [False, True])
+def test_inconclusive_exact_read_keeps_general_fallback_due(old_runtime):
+    from agentroute.shared_server import SharedServerRpcError
+
+    general = _submitted_wake(0, state="unknown")
+    pending = _submitted_wake(1, staged=True, state="unknown")
+    ordinary = ReceiptHistoryClient([pending])
+
+    class InconclusiveClient(ReceiptHistoryClient):
+        def request(self, method, params=None):
+            assert method == "thread/items/list"
+            if old_runtime:
+                raise SharedServerRpcError(method, {"code": -32601, "message": "Method not found"})
+            return {
+                "data": [{"turnId": "wrong-turn", "item": {
+                    "type": "userMessage", "clientId": pending["delivery"]["client_message_id"],
+                }}],
+                "nextCursor": None,
+            }
+
+    client = InconclusiveClient()
+    waits.tick(lambda: ordinary, now=1100, receipt_client_factory=lambda _: client)
+    stored = waits.lookup(pending["id"])
+    assert stored["delivery"]["state"] == "unknown"
+    assert "reconciled_at" not in stored["delivery"]
+    assert stored["recipient_read"] is None and stored["disposition"] is None
+    waits.tick(lambda: ordinary, now=1105, receipt_client_factory=lambda _: client)
+    assert [params["threadId"] for _, params in ordinary.calls] == [
+        general["thread_id"], pending["thread_id"]
+    ]
+    assert waits.lookup(pending["id"])["disposition"]["action"] == "complete"
 
 
 @pytest.mark.parametrize("concurrent_change", ["retire", "replace"])
