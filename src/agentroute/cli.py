@@ -117,6 +117,7 @@ from .desktop import (
 from .doctor import run_doctor_report
 from .efficiency import efficiency_report
 from .fleet_cli import app as fleet_app
+from .fleet_cli import fleet_view
 from .gateway_cli import app as gateway_app
 from .gemini_cli import app as gemini_app
 from .grok_cli import app as grok_app
@@ -161,7 +162,7 @@ HELP_PANELS = {
         "server", "herdr", "zellij", "work", "sessions", "session-bridge", "voice", "dashboard",
         "desktop",
     ),
-    "Automation": ("wait", "wake", "maintenance", "approvals", "sync"),
+    "Automation": ("wait", "wake", "maintenance", "approvals", "sync", "fleet"),
     "Diagnostics and storage": ("context", "memory", "storage", "browser", "commands"),
     "Integration plumbing": (
         "gh-get", "packet-read", "hook", "hook-json", "install-hook", "codex-patch",
@@ -217,6 +218,7 @@ app.add_typer(capacity_app, name="capacity")
 app.add_typer(browser_app, name="browser")
 app.add_typer(account_app, name="account")
 app.add_typer(fleet_app, name="sync")
+app.command("fleet")(fleet_view)
 app.add_typer(context_app, name="context")
 app.add_typer(memory_app, name="memory")
 app.add_typer(grok_app, name="grok")
