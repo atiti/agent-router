@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Stop losing wait wakes when Codex refuses a model switch. Without an explicit model, account or
+  backend selection, the wake continues on the thread's current settings. A wake whose turn ended
+  before accepting its message is queued again, up to three turns.
+  See [recover unresolved wakes](docs/event-waits.md#recover-unresolved-wakes).
+
 - Limit what a fleet worker can receive. `agentroute sync add NAME ENROLLMENT --url URL --accounts
   gpt/markster` seals only the listed logins, their files and API keys for that worker, so a
   sandboxed service never holds the master's other credentials. An existing scope persists when a

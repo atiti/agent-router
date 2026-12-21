@@ -171,6 +171,14 @@ exact receipt in bounded pages, saving its cursor across passes and daemon resta
 It records the matching turn if found. If a history sweep finds no receipt, delivery
 stays uncertain. An uncertain wake is never sent again.
 
+If Codex finishes the wake's own turn without recording its message, the wake was provably
+not accepted. AgentRoute queues it again with a new message ID, up to three turns in total,
+then marks it undeliverable. An interrupted turn is not retried.
+
+A wake prefers the thread's previous route. If Codex refuses that route, the wake continues on
+the thread's current settings and shows `MODEL ROUTE NOT APPLIED`. Threads with an explicit
+model, account or backend selection keep it: their wake stops instead of using another model.
+
 When installed, the macOS maintenance schedule checks cleanup every minute. A new packet
 completion wait can opt in with `agentroute wait packet --namespace N --packet P
 --item I --retire-when-done`. Use this only when the wake has no separate follow-up.

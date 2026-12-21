@@ -43,6 +43,8 @@ MAX_PAYLOAD = 4000
 # GitHub responses are structured data, not user-visible payloads.
 MAX_STRUCTURED_OUTPUT = 2_000_000
 MAX_DELIVERY_ATTEMPTS = 20
+# Turns Codex may finish without accepting the wake before delivery gives up.
+MAX_UNACCEPTED_TURNS = 3
 WAKE_HISTORY_PAGE_SIZE = 5
 WAKE_HISTORY_MAX_PAGES = 2
 WAKE_RECONCILE_INTERVAL = 60
@@ -812,6 +814,7 @@ def _scan_wake_history(client: Any, wait: dict[str, Any], scan: dict) -> str | N
                 # The hook saw this turn, but native admission stopped before
                 # recording the user input. Do not leave it queued indefinitely.
                 scan["rejected_turn_id"] = turn["id"]
+                scan["rejected_turn_status"] = turn["status"]
                 return None
         next_cursor = page.get("nextCursor")
         if next_cursor and next_cursor == cursor:
@@ -939,11 +942,31 @@ def deliver(
                         )
                         current["state"] = "delivered"
                     elif rejected := scan.get("rejected_turn_id"):
+                        unaccepted = current_delivery.get("unaccepted_turns", 0) + 1
                         current_delivery.update(
-                            state="failed", turn_id=rejected, last_error_phase="route",
+                            unaccepted_turns=unaccepted, last_error_phase="route",
                             last_error="Codex ended the wake turn before accepting its input",
                         )
-                        current["state"] = "undeliverable"
+                        if (
+                            unaccepted < MAX_UNACCEPTED_TURNS
+                            # An interruption may be the user's choice.
+                            and scan.get("rejected_turn_status") != "interrupted"
+                            and not current.get("pending_recipient")
+                            and not current.get("recipient_read")
+                        ):
+                            # The finished turn proves this message was never accepted, so a
+                            # fresh submission cannot repeat work. Backoff uses `attempts`.
+                            for key in (
+                                "client_message_id", "hook_turn_id", "history_scan",
+                                "reconciled_at", "reconciliation",
+                            ):
+                                current_delivery.pop(key, None)
+                            current_delivery.update(
+                                state="none", at=now, last_unaccepted_turn_id=rejected
+                            )
+                        else:
+                            current_delivery.update(state="failed", turn_id=rejected)
+                            current["state"] = "undeliverable"
                     elif current_delivery["state"] == "unknown":
                         current_delivery["reconciliation"] = "unknown_hold"
 
@@ -951,6 +974,8 @@ def deliver(
                 if wait["state"] != "delivered":
                     if wait["state"] != "fired":
                         return wait["state"]
+                    if wait["delivery"]["state"] == "none":
+                        return "requeued"
                     return "queued" if wait["delivery"]["state"] == "queued" else "unknown_hold"
         if wait["state"] != "delivered":
             # Recover a receipt written by older versions before the final state update.

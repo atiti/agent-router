@@ -515,3 +515,55 @@ def test_wait_wake_preserves_persistent_route(tmp_path, monkeypatch, capacity_bl
         assert json.loads(current["selection_receipt"])["wait_resume"] == {
             "wait_id": wait["id"], "previous_route_id": previous["id"]
         }
+
+
+@pytest.mark.parametrize("prompt,pinned", [("@yolo work", False), ("@gpt @yolo work", True)])
+def test_wakes_survive_a_refused_route_unless_the_user_pinned_it(
+    tmp_path, monkeypatch, prompt, pinned
+):
+    from agentroute import waits
+
+    config = default_config()
+    config.enabled = True
+    config.policy.max_tier = "yolo"
+    config.backends["gpt"].tiers["yolo"] = ModelTarget(
+        model="gpt-6.3-astra", reasoning_effort="ultra"
+    )
+    store = AuditStore(tmp_path / "audit.db")
+
+    def refuse(turn_id):
+        route = store.latest_route("same-thread")
+        store.record_completion(
+            "same-thread", turn_id, "gpt-5.6-terra", actual_backend="gpt",
+            application_receipt={
+                "status": "rejected",
+                "requested": {
+                    "model": route["model"], "provider": route["model_provider"],
+                    "reasoning_effort": route["reasoning_effort"],
+                },
+                "actual": {
+                    "model": "gpt-5.6-terra", "provider": "openai", "reasoning_effort": "high",
+                },
+                "reason": "the destination changes the explicit Guardian reviewer model",
+            },
+        )
+        assert store.latest_route("same-thread")["route_application_state"] == "rejected"
+
+    assert invoke(config, store, prompt, turn_id="first")["continue"]
+    refuse("first")
+    for index in (1, 2):
+        wait = {
+            "id": f"w-aabb002{index}", "thread_id": "same-thread", "kind": "external",
+            "delivery": {"state": "unknown"},
+        }
+        monkeypatch.setattr(waits, "find", lambda _, wait=wait: [wait])
+        result = invoke(config, store, waits.wake_text(wait), turn_id=f"wake-{index}")
+        if pinned:
+            assert result["continue"] is False
+            assert "No substitute model was run" in result["stopReason"]
+            return
+        assert result["continue"] is True, result
+        specific = result["hookSpecificOutput"]
+        assert specific["model"] == "gpt-6.3-astra"
+        assert "requireAppliedRoute" not in specific
+        refuse(f"wake-{index}")
