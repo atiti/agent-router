@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Keep the quoting of `wait command` arguments. `wait command -- sh -c "a | b"` was saved without
+  the quotes, so it ran a different command and could wake only at its deadline.
+
 - Keep delivering wakes when one wait fails. An error while routing a single wait ended the whole
   pass, so every other session's wake stayed held until that wait was repaired. The failing wait
   now keeps its error in `wait show` and the rest go ahead. The same holds when checking a wait's

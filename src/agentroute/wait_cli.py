@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import time
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ wait_app = typer.Typer(
 
 THREAD = typer.Option("", "--thread", help="Codex thread ID; defaults to CODEX_THREAD_ID.")
 TIMEOUT = typer.Option("30m", "--timeout", help="Deadline after which the thread is woken anyway.")
+SHELL_OPERATORS = {"!", "|", "&&", "||", ";"}
 NOTE = typer.Option("", "--note", help="What to do on wake; returned by `wait show`.")
 
 
@@ -284,7 +286,12 @@ def wait_command(
     note: str = NOTE,
 ) -> None:
     """Wake when a shell command exits 0. Runs outside the sandbox: keep it read-only."""
-    command = " ".join(context.args).strip()
+    # One argument is shell text. Several are an argument list whose quoting the
+    # caller's shell already removed, so restore it. Bare operators keep working.
+    args = context.args
+    command = (args[0] if len(args) == 1 else " ".join(
+        arg if arg in SHELL_OPERATORS else shlex.quote(arg) for arg in args
+    )).strip()
     if not command:
         raise typer.BadParameter(
             "pass the command after --, for example: wait command -- test -f out.txt"
