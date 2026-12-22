@@ -193,10 +193,13 @@ def test_storage_failure_fails_stream_before_emitting_reference(store_path, monk
     assert stream.feed("message_stop", {}) == []
 
 
-def test_storage_failure_names_its_cause(tmp_path, monkeypatch):
+def test_storage_failure_names_its_code_without_local_paths(tmp_path, monkeypatch):
     from agentroute import claude_thinking_store as store
 
     monkeypatch.setenv("AGENTROUTE_HOME", str(tmp_path))
     store.thinking_store_path().mkdir(parents=True)
-    with pytest.raises(store.ThinkingReplayError, match=r"unavailable \(\w+Error: "):
-        store.store_thinking(b"{}")
+    for call in (lambda: store.store_thinking(b"{}"), lambda: store.load_thinking("0" * 64)):
+        expected = r"unavailable \(\w+Error \w+\)"
+        with pytest.raises(store.ThinkingReplayError, match=expected) as caught:
+            call()
+        assert str(tmp_path) not in str(caught.value)

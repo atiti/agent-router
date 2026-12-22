@@ -1,5 +1,6 @@
 """Durable private storage for signed thinking that cannot fit in a replay item."""
 
+import errno
 import hashlib
 import json
 import re
@@ -11,8 +12,6 @@ from .config import agentroute_home
 
 MAX_BLOCK_BYTES = 4 * 1024 * 1024
 MAX_STORE_BYTES = 128 * 1024 * 1024
-# Many sessions share one bridge and one file, so a writer may have to queue.
-LOCK_TIMEOUT_SECONDS = 30
 
 
 class ThinkingReplayError(ValueError):
@@ -20,9 +19,12 @@ class ThinkingReplayError(ValueError):
 
 
 def _cause(exc: Exception) -> str:
-    """Name the failure without the local path an OSError message carries."""
-    detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
-    return f"{type(exc).__name__}: {detail}"
+    """Name the failure by its code. Exception text can carry local paths."""
+    if isinstance(exc, OSError):
+        code = errno.errorcode.get(exc.errno or 0)
+    else:
+        code = getattr(exc, "sqlite_errorname", None)
+    return f"{type(exc).__name__} {code}" if code else type(exc).__name__
 
 
 def thinking_store_path() -> Path:
@@ -46,7 +48,7 @@ def store_thinking(raw: bytes) -> str:
             raise OSError("replay store must be a regular file")
         path.touch(mode=0o600, exist_ok=True)
         path.chmod(0o600)
-        with sqlite3.connect(path, timeout=LOCK_TIMEOUT_SECONDS) as db:
+        with sqlite3.connect(path, timeout=5) as db:
             db.execute("PRAGMA journal_mode=DELETE")
             db.execute("CREATE TABLE IF NOT EXISTS blocks (digest TEXT PRIMARY KEY, data BLOB)")
             db.execute("BEGIN IMMEDIATE")
@@ -73,7 +75,7 @@ def load_thinking(digest: str) -> dict[str, Any]:
     path = thinking_store_path()
     try:
         uri = path.resolve().as_uri() + "?mode=ro"
-        with sqlite3.connect(uri, uri=True, timeout=LOCK_TIMEOUT_SECONDS) as db:
+        with sqlite3.connect(uri, uri=True, timeout=5) as db:
             row = db.execute(
                 "SELECT data FROM blocks WHERE digest = ? AND length(data) <= ?",
                 (digest, MAX_BLOCK_BYTES),
