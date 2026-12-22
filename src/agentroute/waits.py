@@ -1326,6 +1326,19 @@ def maybe_prune(last: float | None, clock: float | None = None) -> float | None:
     return clock
 
 
+def _deliver_isolated(
+    wait: dict[str, Any], client_factory: Callable[[], Any], now: float | None
+) -> None:
+    """Deliver one wake; its failure must not stop the other waits in this pass."""
+    try:
+        deliver(wait, client_factory, now)
+    except Exception as error:  # noqa: BLE001 - one bad wait must not block the rest
+        message = f"{type(error).__name__}: {error}"[:300]
+        if wait["delivery"].get("last_error") != message:
+            print(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {wait['id']}: {message}", flush=True)
+            update(wait["id"], lambda w: w["delivery"].update(last_error=message))
+
+
 def tick(
     client_factory: Callable[[], Any], runner: Runner = run_command, now: float | None = None,
     *, receipt_client_factory: Callable[[float], Any] | None = None,
@@ -1337,7 +1350,7 @@ def tick(
     # Process due work before history reads. Old uncertain records cannot monopolize a pass.
     for wait in fired:
         if wait["delivery"]["state"] not in {"unknown", "queued"}:
-            deliver(wait, client_factory, now)
+            _deliver_isolated(wait, client_factory, now)
     now = time.time() if now is None else now
     due = (w for w in fired if w["delivery"]["state"] in {"unknown", "queued"}
            and now >= _delivery_ready_at(w["delivery"])
@@ -1366,7 +1379,7 @@ def tick(
             factory = partial(receipt_client_factory, timeout)
         _probe_staged_receipt(wait, factory, now)
     if ordered:
-        deliver(ordered[0], client_factory, now)
+        _deliver_isolated(ordered[0], client_factory, now)
     for wait in load():
         if (wait.get("pending_recipient") and not wait.get("pending_recipient_error")
                 and wait["state"] == "delivered"):
