@@ -14,6 +14,10 @@ Backends with an HTTP base URL are served directly. The ChatGPT subscription
 (``gpt``) is served from the Codex login: the gateway reads Codex's access token
 and has Codex refresh it, and never writes the login file.
 
+When a provider reports a usage limit (HTTP 429) on an ``agentroute/...``
+request, the gateway sends it to the next provider the router picks and leaves
+the limited one out for a while. Pinned models get the provider's 429 as is.
+
 Set ``AGENTROUTE_GATEWAY_GPT_HOMES`` to a JSON object mapping account names to
 absolute Codex home paths to expose ``gpt/<name>/<tier>`` on this server. Each
 home must have its own Codex file login. The gateway key grants access to all
@@ -28,9 +32,10 @@ import os
 import re
 import secrets
 import stat
+import time
 import urllib.error
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -52,6 +57,9 @@ GPT_HOMES_ENV = "AGENTROUTE_GATEWAY_GPT_HOMES"
 UPSTREAM_TIMEOUT_SECONDS = 600
 MAX_REQUEST_BYTES = 32 * 1024 * 1024
 STREAM_CHUNK_BYTES = 16 * 1024
+# How long a limited provider stays out of routing. Probing again is cheap, so cap it.
+DEFAULT_LIMIT_SECONDS = 60
+MAX_LIMIT_SECONDS = 900
 
 
 class GatewayRequestError(ValueError):
@@ -196,6 +204,21 @@ def backend_api_key(
         return None
 
 
+def limit_seconds(retry_after: str | None, detail: bytes) -> float:
+    """Read how long a 429 says the limit lasts, within our own bounds."""
+    seconds = None
+    try:
+        seconds = float(json.loads(detail)["error"]["resets_at"]) - time.time()
+    except (ValueError, KeyError, TypeError):
+        try:
+            seconds = float(retry_after or "")
+        except ValueError:
+            pass
+    if seconds is None or not seconds > 0:
+        seconds = DEFAULT_LIMIT_SECONDS
+    return min(seconds, MAX_LIMIT_SECONDS)
+
+
 def resolve_target(
     config: AppConfig,
     router: Router,
@@ -203,6 +226,7 @@ def resolve_target(
     body: dict[str, Any],
     gpt_homes: Mapping[str, Path] | None = None,
     credential_root: Path | None = None,
+    limited: frozenset[str] = frozenset(),
 ) -> GatewayTarget:
     prefix, _, tier = model.partition("/")
     if not tier:
@@ -236,15 +260,17 @@ def resolve_target(
                 provider="gateway",
                 latest_prompt=prompt,
                 failed_backends={
-                    name: "no HTTP endpoint for the gateway"
+                    name: "reached its usage limit"
+                    if name in limited
+                    else "no HTTP endpoint for the gateway"
                     for name in config.backends
-                    if name not in servable
+                    if name in limited or name not in servable
                 },
             )
         )
         backend_name, target_tier = decision.backend, decision.tier.name.lower()
         target_model, effort = decision.model, decision.reasoning_effort
-        if backend_name not in servable:
+        if backend_name not in servable or backend_name in limited:
             raise GatewayRequestError(
                 f"The router chose {backend_name}, which the gateway cannot serve"
             )
@@ -352,6 +378,8 @@ class GatewayServer(ThreadingHTTPServer):
         self.gpt_homes = named_gpt_homes()
         self.config = config or load_config()
         self.router = router or Router(self.config)
+        # Provider name to the time its usage limit stops keeping it out of routing.
+        self.limited: dict[str, float] = {}
         super().__init__((host, port), GatewayHandler)
 
 
@@ -450,16 +478,37 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     if name in config.capacity.profiles
                     and config.capacity.profiles[name].credential_home
                 }
-            target = resolve_target(config, router, model, body, gpt_homes, credential_root)
+            routed = model.partition("/")[0] == ROUTED_PREFIX
+            now = time.time()
+            limited = frozenset(
+                name for name, until in list(self.server.limited.items()) if routed and until > now
+            )
+
+            def resolve(skip: frozenset[str]) -> GatewayTarget:
+                return resolve_target(config, router, model, body, gpt_homes, credential_root, skip)
+
+            try:
+                target = resolve(limited)
+            except GatewayRequestError:
+                if not limited:
+                    raise
+                # Everything usable is limited: ask anyway and let the provider answer.
+                target = resolve(frozenset())
         except json.JSONDecodeError:
             self._error(400, "Request body is not valid JSON")
             return
         except GatewayRequestError as exc:
             self._error(400, str(exc))
             return
-        self._forward(body, target)
+        self._forward(body, target, resolve if routed else None, limited)
 
-    def _forward(self, body: dict[str, Any], target: GatewayTarget) -> None:
+    def _forward(
+        self,
+        body: dict[str, Any],
+        target: GatewayTarget,
+        reroute: Callable[[frozenset[str]], GatewayTarget] | None = None,
+        limited: frozenset[str] = frozenset(),
+    ) -> None:
         route = f"{target.backend}/{target.tier} {target.model}"
         try:
             upstream = open_upstream(
@@ -468,6 +517,18 @@ class GatewayHandler(BaseHTTPRequestHandler):
         except urllib.error.HTTPError as exc:
             gateway_usage.record(target.backend, target.tier, target.model, ok=False)
             detail = exc.read(64 * 1024)
+            # A 429 comes before any answer, so another provider can safely take the request.
+            if exc.code == 429 and reroute is not None:
+                seconds = limit_seconds(exc.headers.get("Retry-After"), detail)
+                self.server.limited[target.backend] = time.time() + seconds
+                limited |= {target.backend}
+                try:
+                    fallback = reroute(limited)
+                except GatewayRequestError:
+                    fallback = None
+                if fallback is not None:
+                    self._forward(body, fallback, reroute, limited)
+                    return
             self.send_response(exc.code)
             self.send_header("Content-Type", exc.headers.get("Content-Type", "application/json"))
             self.send_header("Content-Length", str(len(detail)))

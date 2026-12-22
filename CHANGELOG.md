@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The gateway now moves an `agentroute/...` request to another provider when the first one reports a
+  usage limit, instead of returning the 429 to the app.
+
 - Preserve older goal records when sending session history to Grok, so a missing tool-call ID
   no longer causes a 422 error.
 
