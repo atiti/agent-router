@@ -42,7 +42,7 @@ from .providers import (
     refresh_launch_catalog,
 )
 
-EXPECTED_RUNTIME_REVISION = "provider-routing-v79"
+EXPECTED_RUNTIME_REVISION = "provider-routing-v80"
 
 
 @dataclass(frozen=True)

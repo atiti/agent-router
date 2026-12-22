@@ -367,8 +367,12 @@ Saved history is unchanged and other providers are unaffected. The change is 93 
 ## Stable 0.177.2 port
 
 The runtime uses the exact upstream `rust-v0.177.2` commit
-`50f488a05be806686c5a512dd32044d8ded0b3ac`. Runtime v79 and the Code Mode host are
-built from fork commit `39ec67ce69356e5c60a3aabdbc41fae5c9cef1e9`. The package retains Codex's upstream version.
+`50f488a05be806686c5a512dd32044d8ded0b3ac`. Runtime v80 and the Code Mode host are
+built from fork commit `93f07a6ce2d8474b12244773ac3c328c0fbb17dd`. The package retains Codex's upstream version.
+
+Runtime v80 drops saved reasoning settings that the destination model does not support, so a
+session can continue after switching models. With `persistent` effort it uses the highest effort
+the model lists.
 
 Runtime v79 recognizes LiteLLM's confirmed context overflow envelope and attempts one
 plaintext summarizing compaction within the current model step before retrying it.
