@@ -4,7 +4,11 @@
 
 - Keep delivering wakes when one wait fails. An error while routing a single wait ended the whole
   pass, so every other session's wake stayed held until that wait was repaired. The failing wait
-  now keeps its error in `wait show` and the rest go ahead.
+  now keeps its error in `wait show` and the rest go ahead. The same holds when checking a wait's
+  condition fails.
+
+- Start the wait daemon with the user's tool directories on `PATH`. A background service could start
+  it with only the system directories, so waits that need `hc` or `gh` failed.
 
 - Wake sessions whose last turn failed. Codex keeps reporting an error after a session hits its
   usage limit, and AgentRoute treated that as busy, so its waits stayed held until someone typed in

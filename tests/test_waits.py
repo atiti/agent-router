@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from typing import Any
 
 import pytest
@@ -9,6 +10,7 @@ from typer.testing import CliRunner
 from agentroute import wait_cli, waits
 from agentroute.cli import app
 
+ENSURE_DAEMON = waits.ensure_daemon
 THREAD = "01a1bf89-2c42-7852-8687-e490794cb825"
 
 
@@ -1599,3 +1601,31 @@ def test_one_failing_delivery_does_not_block_the_other_waits(monkeypatch, capsys
     assert (held["state"], held["delivery"]["attempts"]) == ("fired", 0)
     assert held["delivery"]["last_error"] == "RuntimeError: tool is missing from PATH"
     assert capsys.readouterr().out.count("tool is missing from PATH") == 1
+
+
+def test_one_failing_check_does_not_block_the_other_waits(monkeypatch):
+    broken = waits.register("deadbeef-0000-7000-8000-000000000000", "command", {"argv": ["true"]})
+    healthy = waits.register(THREAD, "external", {}, fired_payload="ready")
+
+    def evaluate(wait, runner):
+        raise RuntimeError("hc is missing from PATH")
+
+    monkeypatch.setattr(waits, "evaluate", evaluate)
+    waits.tick(lambda: FakeClient(goal=None))
+
+    assert waits.lookup(healthy["id"])["delivery"]["attempts"] == 1
+    held = waits.lookup(broken["id"])
+    assert (held["state"], held["last_check"]["error"]) == ("pending", "hc is missing from PATH")
+
+
+def test_daemon_started_by_a_background_service_can_find_user_tools(monkeypatch):
+    started = {}
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setattr(waits, "daemon_running", lambda: False)
+    monkeypatch.setattr(waits.subprocess, "Popen", lambda argv, **options: started.update(options))
+
+    assert ENSURE_DAEMON()
+
+    path = started["env"]["PATH"].split(os.pathsep)
+    assert path[:2] == ["/usr/bin", "/bin"]
+    assert str(waits.Path.home() / ".local" / "bin") in path
