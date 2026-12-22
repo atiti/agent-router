@@ -57,6 +57,7 @@ class GrokCredential:
 
     def _read(self):
         from .fleet import managed_file
+
         managed = managed_file("grok/auth.json")
         path = Path(os.environ.get("GROK_AUTH_PATH", str(self.home / "auth.json")))
         if managed is not None:
@@ -612,8 +613,46 @@ def translate_request(body, *, copy_input=True):
     history = body.get("input", [])
     if isinstance(history, list):
         translated_history = []
+        used_call_ids = {
+            item.get("call_id")
+            for item in history
+            if isinstance(item, dict) and isinstance(item.get("call_id"), str)
+        }
         for item in history:
             kind = item.get("type") if isinstance(item, dict) else None
+            if (
+                kind == "function_call_output"
+                and not item.get("call_id")
+                and item.get("namespace") == "agent"
+                and item.get("name") == "goal_objective"
+                and isinstance(item.get("output"), str)
+            ):
+                # This Codex-internal history record has no corresponding call.
+                # Preserve it as tool output with an explicitly synthetic call;
+                # never promote tool content to a user or developer instruction.
+                suffix = len(translated_history)
+                call_id = f"agentroute_recovered_goal_{suffix}"
+                while call_id in used_call_ids:
+                    suffix += 1
+                    call_id = f"agentroute_recovered_goal_{suffix}"
+                used_call_ids.add(call_id)
+                translated_history.append(
+                    {
+                        "type": "function_call",
+                        "name": "agentroute_recovered_goal",
+                        "call_id": call_id,
+                        "arguments": json.dumps(
+                            {
+                                "note": "Synthetic history link; no call was executed."
+                            }
+                        ),
+                    }
+                )
+                item = {
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": item["output"],
+                }
             if kind == "configuration_update":
                 reasoning = item.get("reasoning")
                 if (

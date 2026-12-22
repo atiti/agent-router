@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Preserve older goal records when sending session history to Grok, so a missing tool-call ID
+  no longer causes a 422 error.
+
 - Build the installed runtime without debug assertions, so compaction ownership is kept in the
   system keychain across restarts.
 
