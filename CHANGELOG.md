@@ -9,6 +9,9 @@
 
 - Name the error type and code when Claude thinking replay storage is unavailable.
 
+- Pin runtime v80, which stops sessions failing with `reasoning.effort: disabled` after a switch to
+  a model that does not support it.
+
 - Use Sonnet 5.6 for Claude NORMAL and Opus 5.6 for SMART. Opus costs twice as much per token as
   Sonnet. Replaced 5.5 models stay selectable after `--update-models`, and the bridge asks
   Anthropic to drop thinking blocks whose earlier context changed instead of failing the turn.
