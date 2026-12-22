@@ -1577,3 +1577,25 @@ def test_errored_pending_receipt_retains_evidence_but_can_be_archived():
     current = waits.lookup(wait['id'])
     assert current['pending_recipient_error']
     assert waits.archivable(current, waits.last_activity(current) + 60, 60)
+
+
+def test_one_failing_delivery_does_not_block_the_other_waits(monkeypatch, capsys):
+    broken = waits.register(
+        "deadbeef-0000-7000-8000-000000000000", "external", {}, fired_payload="first"
+    )
+    healthy = waits.register(THREAD, "external", {}, fired_payload="second")
+
+    def inbox(wait, now):
+        if wait["id"] == broken["id"]:
+            raise RuntimeError("tool is missing from PATH")
+        return None
+
+    monkeypatch.setattr(waits, "deliver_supervisor_inbox", inbox)
+    waits.tick(lambda: FakeClient(goal=None))
+    waits.tick(lambda: FakeClient(goal=None))
+
+    assert waits.lookup(healthy["id"])["delivery"]["attempts"] == 1
+    held = waits.lookup(broken["id"])
+    assert (held["state"], held["delivery"]["attempts"]) == ("fired", 0)
+    assert held["delivery"]["last_error"] == "RuntimeError: tool is missing from PATH"
+    assert capsys.readouterr().out.count("tool is missing from PATH") == 1

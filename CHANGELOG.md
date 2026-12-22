@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Keep delivering wakes when one wait fails. An error while routing a single wait ended the whole
+  pass, so every other session's wake stayed held until that wait was repaired. The failing wait
+  now keeps its error in `wait show` and the rest go ahead.
+
 - Wake sessions whose last turn failed. Codex keeps reporting an error after a session hits its
   usage limit, and AgentRoute treated that as busy, so its waits stayed held until someone typed in
   the session. The wake now arrives after the limit resets.
