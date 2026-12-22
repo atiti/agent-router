@@ -279,6 +279,12 @@ def register(
         )
         if request_id and in_flight >= MAX_PENDING_PER_THREAD:
             raise WaitError("too many packet replies are still awaiting delivery to this session")
+        undelivered = sum(
+            w["thread_id"] == thread_id and w["state"] == "fired" and w["kind"] == "external"
+            and not w["spec"] for w in waits
+        )
+        if fired_payload is not None and not spec and undelivered >= MAX_PENDING_PER_THREAD:
+            raise WaitError(f"{undelivered} messages are still awaiting delivery to this thread")
         if fired_payload is None and len(pending_for(thread_id, waits)) >= MAX_PENDING_PER_THREAD:
             raise WaitError(f"thread already has {MAX_PENDING_PER_THREAD} pending waits")
         waits.append(wait)

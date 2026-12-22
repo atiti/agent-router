@@ -370,6 +370,24 @@ def test_hook_context_lists_pending_waits_and_hints_only_on_goal_continuation():
     assert "APPROVED" not in context
 
 
+def test_wake_reaches_a_thread_at_its_pending_wait_limit(monkeypatch):
+    monkeypatch.setattr(waits, "ensure_daemon", lambda: None)
+    for index in range(waits.MAX_PENDING_PER_THREAD):
+        waits.register(THREAD, "event", {"name": f"e{index}"})
+    for index in range(waits.MAX_PENDING_PER_THREAD):
+        result = CliRunner().invoke(app, ["wake", "--thread", THREAD, "--message", f"note {index}"])
+        assert result.exit_code == 0, result.output
+        wait = waits.find(json.loads(result.output)["id"])[0]
+        assert wait["state"] == "fired" and wait["outcome"]["evidence"] == f"note {index}"
+    assert len(waits.pending_for(THREAD)) == waits.MAX_PENDING_PER_THREAD
+
+    # Undelivered messages have their own limit, and delivering one frees a place.
+    refused = CliRunner().invoke(app, ["wake", "--thread", THREAD, "--message", "too many"])
+    assert refused.exit_code != 0
+    waits.update(wait["id"], lambda w: w.update(state="delivered"))
+    assert CliRunner().invoke(app, ["wake", "--thread", THREAD, "--message", "ok"]).exit_code == 0
+
+
 def test_limits_and_validation():
     for index in range(waits.MAX_PENDING_PER_THREAD):
         waits.register(THREAD, "event", {"name": f"e{index}"})
