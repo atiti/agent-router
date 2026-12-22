@@ -710,7 +710,7 @@ def check_pending(runner: Runner = run_command, now: float | None = None) -> Non
                         status, conclusion, _, head = json.loads(signature)
                         if status == "completed" and conclusion == "success" and head:
                             outcome["verified_head"] = head
-            except (WaitError, ValueError) as error:
+            except Exception as error:  # noqa: BLE001 - one bad check must not block the rest
                 check = {
                     "at": now,
                     "summary": last.get("summary"),
@@ -1492,6 +1492,16 @@ def daemon_running() -> bool:
     return False
 
 
+def _daemon_environment() -> dict[str, str]:
+    """Keep user tools reachable when a background service starts the daemon."""
+    current = os.environ.get("PATH", os.defpath).split(os.pathsep)
+    tools = [str(agentroute_home() / "bin"), str(Path.home() / ".local" / "bin"),
+             "/opt/homebrew/bin", "/usr/local/bin"]
+    return os.environ | {
+        "PATH": os.pathsep.join(current + [path for path in tools if path not in current])
+    }
+
+
 def ensure_daemon() -> bool:
     """Start the detached daemon when work exists and none is running."""
     if daemon_running():
@@ -1505,6 +1515,7 @@ def ensure_daemon() -> bool:
             stdout=stream,
             stderr=stream,
             start_new_session=True,
+            env=_daemon_environment(),
         )
     return True
 
