@@ -987,6 +987,60 @@ def test_wait_parks_old_goal_and_only_resumes_its_own_pause(
     )
 
 
+def _failed_rollout(path, error, *, completed_at, primary=None, secondary=None):
+    rows = [
+        {"type": "event_msg", "payload": {"type": "token_count", "rate_limits": {
+            "primary": primary, "secondary": secondary}}},
+        {"type": "event_msg", "payload": {
+            "type": "task_complete", "error": error, "completed_at": completed_at}},
+    ]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+
+@pytest.mark.parametrize(("error", "primary", "ready_at"), [
+    # An exhausted account holds the wake until its recorded reset.
+    ({"codex_error_info": "usage_limit_exceeded"},
+     {"used_percent": 100.0, "resets_at": 5000}, 5000 + 60),
+    ({"codex_error_info": "usage_limit_exceeded"},
+     {"used_percent": 40.0, "resets_at": 5000}, 1000 + 900),
+    ({"message": "stream disconnected"}, None, 1000 + 60),
+])
+def test_wake_reaches_a_session_whose_last_turn_failed(tmp_path, error, primary, ready_at):
+    rollout = tmp_path / "rollout.jsonl"
+    _failed_rollout(rollout, error, completed_at=1000, primary=primary,
+                    secondary={"used_percent": 30.0, "resets_at": 90000})
+    wait = waits.register(THREAD, "external", {}, fired_payload="dependency ready")
+
+    class FailedClient(FakeClient):
+        def request(self, method, params=None):
+            if method == "thread/read":
+                return {"thread": {"path": str(rollout), "status": {"type": "systemError"}}}
+            return super().request(method, params)
+
+    client = FailedClient()
+    assert waits.deliver(wait, lambda: client, now=ready_at - 1) == "session_error_hold"
+    held = waits.find(wait["id"])[0]
+    assert held["delivery"]["attempts"] == 0
+    assert held["delivery"]["held_until"] == ready_at
+    assert "failed" in held["delivery"]["last_error"]
+    assert "thread/queue/add" not in client.methods()
+
+    assert waits.deliver(held, lambda: client, now=ready_at) == "delivered"
+    assert client.methods().count("thread/queue/add") == 1
+
+
+def test_wake_reaches_a_failed_session_without_readable_history():
+    wait = waits.register(THREAD, "external", {}, fired_payload="dependency ready")
+
+    class FailedClient(FakeClient):
+        def request(self, method, params=None):
+            if method == "thread/read":
+                return {"thread": {"path": None, "status": {"type": "systemError"}}}
+            return super().request(method, params)
+
+    assert waits.deliver(wait, lambda: FailedClient()) in {"delivered", "queued"}
+
+
 @pytest.mark.parametrize("busy_status", ["active", "unknown"])
 def test_wake_defers_until_thread_is_idle(busy_status):
     wait = waits.register(THREAD, "external", {}, fired_payload="dependency ready")

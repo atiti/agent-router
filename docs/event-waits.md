@@ -216,6 +216,9 @@ On builds after v0.5.96, the daemon keeps a fired wake
 pending while the target thread is active or its status is unknown. Codex's native queue
 also dispatches only when the thread is idle, guarding against work starting after the status
 check. AgentRoute matches the queued message's ID in turn history before marking it delivered.
+A session whose last turn failed is not running, so it still receives its wake. After a usage
+limit, the daemon holds the wake until the reset time recorded in the session; `wait show`
+reports it as `delivery.held_until`. After other errors it waits one minute.
 The routing hook verifies the wake against the wait registry and tries to
 preserve the previous model, provider and reasoning effort. If the exact route is
 unavailable, an identified queue submission can use a replacement selected by
