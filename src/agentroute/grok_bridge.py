@@ -661,7 +661,6 @@ def translate_request(body, *, copy_input=True):
                         "arguments": json.dumps(
                             {
                                 "note": "Synthetic history link; no call was executed.",
-                                "original_tool": "agent.goal_objective",
                             }
                         ),
                     }
@@ -669,7 +668,9 @@ def translate_request(body, *, copy_input=True):
                 item = {
                     "type": "function_call_output",
                     "call_id": call_id,
-                    "output": item["output"],
+                    "output": (
+                        "[Recovered historical agent.goal_objective output]\n" + item["output"]
+                    ),
                 }
             if kind == "configuration_update":
                 reasoning = item.get("reasoning")
