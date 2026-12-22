@@ -16,14 +16,17 @@ def test_missing_goal_call_id_preserves_output_as_tool_data():
     existing = {
         "type": "function_call",
         "name": "other",
-        "call_id": "agentroute_recovered_goal_1",
+        "call_id": "agentroute_recovered_goal_0",
         "arguments": "{}",
     }
-    history = translate_request({"input": [existing, original]})["input"]
+    tool = {"type": "function", "name": "agentroute_recovered_goal", "parameters": {}}
+    history = translate_request({"input": [existing, original], "tools": [tool]})["input"]
     recovered, output = history[1:]
     assert recovered["type"] == "function_call"
     assert recovered["call_id"] == output["call_id"] != existing["call_id"]
     assert "Synthetic" in recovered["arguments"]
+    assert json.loads(recovered["arguments"])["original_tool"] == "agent.goal_objective"
+    assert recovered["name"] != tool["name"]
     assert output == {
         "type": "function_call_output",
         "call_id": recovered["call_id"],
