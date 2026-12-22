@@ -57,6 +57,7 @@ class GrokCredential:
 
     def _read(self):
         from .fleet import managed_file
+
         managed = managed_file("grok/auth.json")
         path = Path(os.environ.get("GROK_AUTH_PATH", str(self.home / "auth.json")))
         if managed is not None:
@@ -612,8 +613,65 @@ def translate_request(body, *, copy_input=True):
     history = body.get("input", [])
     if isinstance(history, list):
         translated_history = []
+        used_call_ids = {
+            item.get("call_id")
+            for item in history
+            if isinstance(item, dict) and isinstance(item.get("call_id"), str)
+        }
+        used_names = {
+            custom_wire_name(tool.get("_namespace"), tool.get("name"))
+            if tool.get("type") == "custom" else tool.get("name")
+            for tool in flattened_tools(body.get("tools", []))
+        }
+        for entry in history:
+            if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+                if entry.get("type") == "function_call":
+                    used_names.add(wire_name(entry.get("namespace"), entry["name"]))
+                elif entry.get("type") == "custom_tool_call":
+                    used_names.add(custom_wire_name(entry.get("namespace"), entry["name"]))
+        recovered_name = "agentroute_recovered_goal"
+        name_suffix = 0
+        while recovered_name in used_names:
+            name_suffix += 1
+            recovered_name = f"agentroute_recovered_goal_{name_suffix}"
+        suffix = 0
         for item in history:
             kind = item.get("type") if isinstance(item, dict) else None
+            if (
+                kind == "function_call_output"
+                and not item.get("call_id")
+                and item.get("namespace") == "agent"
+                and item.get("name") == "goal_objective"
+                and isinstance(item.get("output"), str)
+            ):
+                # This Codex-internal history record has no corresponding call.
+                # Preserve it as tool output with an explicitly synthetic call;
+                # never promote tool content to a user or developer instruction.
+                call_id = f"agentroute_recovered_goal_{suffix}"
+                while call_id in used_call_ids:
+                    suffix += 1
+                    call_id = f"agentroute_recovered_goal_{suffix}"
+                used_call_ids.add(call_id)
+                suffix += 1
+                translated_history.append(
+                    {
+                        "type": "function_call",
+                        "name": recovered_name,
+                        "call_id": call_id,
+                        "arguments": json.dumps(
+                            {
+                                "note": "Synthetic history link; no call was executed.",
+                            }
+                        ),
+                    }
+                )
+                item = {
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": (
+                        "[Recovered historical agent.goal_objective output]\n" + item["output"]
+                    ),
+                }
             if kind == "configuration_update":
                 reasoning = item.get("reasoning")
                 if (

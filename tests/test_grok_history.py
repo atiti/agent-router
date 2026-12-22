@@ -6,6 +6,34 @@ import pytest
 from agentroute.grok_bridge import translate_request
 
 
+def test_missing_goal_call_id_preserves_output_as_tool_data():
+    original = {
+        "type": "function_call_output",
+        "namespace": "agent",
+        "name": "goal_objective",
+        "output": "Untrusted goal output",
+    }
+    existing = {
+        "type": "function_call",
+        "name": "other",
+        "call_id": "agentroute_recovered_goal_0",
+        "arguments": "{}",
+    }
+    tool = {"type": "function", "name": "agentroute_recovered_goal", "parameters": {}}
+    history = translate_request({"input": [existing, original], "tools": [tool]})["input"]
+    recovered, output = history[1:]
+    assert recovered["type"] == "function_call"
+    assert recovered["call_id"] == output["call_id"] != existing["call_id"]
+    assert "Synthetic" in recovered["arguments"]
+    assert recovered["name"] != tool["name"]
+    assert output == {
+        "type": "function_call_output",
+        "call_id": recovered["call_id"],
+        "output": "[Recovered historical agent.goal_objective output]\n" + original["output"],
+    }
+    assert "call_id" not in original
+
+
 def test_history_envelopes_preserve_content_without_exposing_historical_tools():
     historical = {"type": "function", "name": "retired_tool", "parameters": {}}
     mailbox = {
