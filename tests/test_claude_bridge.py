@@ -2476,7 +2476,7 @@ def test_guardian_review_binds_the_outbound_api_key_and_requires_loopback(
 
     server, _ = bridge_server
     _, port = server.server_address[:2]
-    monkeypatch.setenv("AGENTROUTE_RUNTIME_BUILD_ID", "test-provider-routing-v80")
+    monkeypatch.setenv("AGENTROUTE_RUNTIME_BUILD_ID", "test-provider-routing-v81")
     config = default_config()
     ensure_claude_bridge_backend(config, port)
     rendered = _provider_block(config, preserve_reasoning_compatibility=True)

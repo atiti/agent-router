@@ -482,7 +482,7 @@ def test_new_account_model_can_back_routed_alias_without_bundled_descriptor(
     assert persisted["dev-gpt-6.1-terra"]["supports_search_tool"] is True
 
 
-@pytest.mark.parametrize("revision", [78, 79, 80])
+@pytest.mark.parametrize("revision", [79, 80, 81])
 def test_routed_models_get_their_configured_reviewer(tmp_path, monkeypatch, revision):
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     monkeypatch.setenv("AGENTROUTE_RUNTIME_BUILD_ID", f"test-provider-routing-v{revision}")
@@ -504,7 +504,7 @@ def test_routed_models_get_their_configured_reviewer(tmp_path, monkeypatch, revi
     models = json.loads(path.read_text())["models"]
     by_slug = {m["slug"]: m for m in models}
     assert by_slug["gpt-6-luna"].get("auto_review_model_override") is None
-    if revision < 80:
+    if revision < 81:
         assert by_slug["dev-gpt-6-luna"]["auto_review_model_override"] == "dev-gpt-6-luna"
         assert by_slug["deepseek-flash"]["auto_review_model_override"] == "deepseek-v4-pro"
     else:
@@ -517,7 +517,7 @@ def test_provider_aware_catalog_preserves_explicit_alias_reviewer_without_templa
     tmp_path, monkeypatch
 ):
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
-    monkeypatch.setenv("AGENTROUTE_RUNTIME_BUILD_ID", "test-provider-routing-v80")
+    monkeypatch.setenv("AGENTROUTE_RUNTIME_BUILD_ID", "test-provider-routing-v81")
     monkeypatch.setattr(
         "agentroute.providers._installed_codex_catalog",
         lambda source: {

@@ -46,7 +46,7 @@ SIGNED_REASONING_COMPATIBILITY_MIN_RUNTIME = 54
 # Native runtimes from this revision select automatic reviewers from the active
 # provider's approval_review_model. Older runtimes only read the model catalog's
 # auto_review_model_override, whose provider-specific value blocks model switches.
-PROVIDER_AWARE_REVIEWER_MIN_RUNTIME = 80
+PROVIDER_AWARE_REVIEWER_MIN_RUNTIME = 81
 
 
 def runtime_supports_signed_reasoning_compatibility(build_id: str | None = None) -> bool:

@@ -367,8 +367,12 @@ Saved history is unchanged and other providers are unaffected. The change is 93 
 ## Stable 0.177.2 port
 
 The runtime uses the exact upstream `rust-v0.177.2` commit
-`50f488a05be806686c5a512dd32044d8ded0b3ac`. Runtime v80 and the Code Mode host are
-built from fork commit `93f07a6ce2d8474b12244773ac3c328c0fbb17dd`. The package retains Codex's upstream version.
+`50f488a05be806686c5a512dd32044d8ded0b3ac`. Runtime v81 and the Code Mode host are
+built from fork commit `5811cbadcda7f3276d0d7e1574750f9b29f4ba37`. The package retains Codex's upstream version.
+
+Runtime v81 selects the automatic approval reviewer from the active provider, so switching
+providers no longer conflicts with a reviewer tied to the previous one. It saves a keychain record
+of which account produced each compaction summary; older summaries are never assigned to an account.
 
 Runtime v80 drops saved reasoning settings that the destination model does not support, so a
 session can continue after switching models. With `persistent` effort it uses the highest effort

@@ -70,7 +70,7 @@ def test_provider_context_window_requires_capable_runtime(
 
 
 @pytest.mark.parametrize(
-    "runtime,expected", [(79, None), (80, {"X-AgentRoute-Guardian-Bridge": "1"})]
+    "runtime,expected", [(80, None), (81, {"X-AgentRoute-Guardian-Bridge": "1"})]
 )
 def test_guardian_bridge_marker_only_applies_to_capable_claude_routes(
     monkeypatch, runtime, expected
@@ -482,7 +482,7 @@ def test_image_cap_is_explicit_or_absent_for_other_providers():
     [
         ("a" * 40 + "-provider-routing-v78", False),
         ("a" * 40 + "-provider-routing-v79", False),
-        ("a" * 40 + "-provider-routing-v80", True),
+        ("a" * 40 + "-provider-routing-v80", False),
         ("a" * 40 + "-provider-routing-v81", True),
         (None, False),
         ("unversioned", False),
