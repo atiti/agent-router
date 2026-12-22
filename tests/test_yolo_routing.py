@@ -517,11 +517,15 @@ def test_wait_wake_preserves_persistent_route(tmp_path, monkeypatch, capacity_bl
         }
 
 
-@pytest.mark.parametrize("prompt,pinned", [("@yolo work", False), ("@gpt @yolo work", True)])
+@pytest.mark.parametrize(
+    "prompt,pinned",
+    [("@yolo work", False), ("@gpt @yolo work", True), ("@claude work", False)],
+)
 def test_wakes_survive_a_refused_route_unless_the_user_pinned_it(
     tmp_path, monkeypatch, prompt, pinned
 ):
     from agentroute import waits
+    from agentroute.providers import ensure_claude_bridge_backend
 
     config = default_config()
     config.enabled = True
@@ -529,6 +533,7 @@ def test_wakes_survive_a_refused_route_unless_the_user_pinned_it(
     config.backends["gpt"].tiers["yolo"] = ModelTarget(
         model="gpt-6.3-astra", reasoning_effort="ultra"
     )
+    ensure_claude_bridge_backend(config, 8090)
     store = AuditStore(tmp_path / "audit.db")
 
     def refuse(turn_id):
@@ -550,6 +555,10 @@ def test_wakes_survive_a_refused_route_unless_the_user_pinned_it(
         assert store.latest_route("same-thread")["route_application_state"] == "rejected"
 
     assert invoke(config, store, prompt, turn_id="first")["continue"]
+    first = store.latest_route("same-thread")
+    requested = first["model"]
+    if prompt.startswith("@claude"):
+        assert first["sticky_backend"] == "claude"
     refuse("first")
     for index in (1, 2):
         wait = {
@@ -564,6 +573,6 @@ def test_wakes_survive_a_refused_route_unless_the_user_pinned_it(
             return
         assert result["continue"] is True, result
         specific = result["hookSpecificOutput"]
-        assert specific["model"] == "gpt-6.3-astra"
+        assert specific["model"] == requested
         assert "requireAppliedRoute" not in specific
         refuse(f"wake-{index}")

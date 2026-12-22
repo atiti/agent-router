@@ -840,12 +840,24 @@ def codex_user_prompt_submit(
             interrupted_route = None
         # Tier affinity may prefer a model, but only an explicit model, account or
         # backend selection forbids continuing on the thread's own settings.
+        preference = (
+            store.route_preference(session_id, route_scope, agent_id) if wake_id else None
+        )
+        # Codex refused the preferred Claude backend and left the thread elsewhere, so
+        # holding the wake cannot honour the preference. Typed follow-ups run there too.
+        refused_preference = bool(
+            preference == "claude"
+            and previous_route is not None
+            and previous_route["backend"] == preference
+            and previous_route["route_application_state"] == "rejected"
+            and previous_route["actual_backend"] not in {None, preference}
+        )
         unpinned_wake = bool(
             wake_id
             and previous_route is not None
             and claude_profile is None
             and not json.loads(previous_route["selection_receipt"] or "{}").get("explicit_model")
-            and store.route_preference(session_id, route_scope, agent_id) is None
+            and (preference is None or refused_preference)
         )
         interrupted_backend = None
         interrupted_model = None

@@ -5,6 +5,9 @@
 - Keep the quoting of `wait command` arguments. `wait command -- sh -c "a | b"` was saved without
   the quotes, so it ran a different command and could wake only at its deadline.
 
+- Deliver wakes on a session that prefers Claude when Codex has refused the switch to Claude.
+  They run on the session's current model with a route notice instead of being held.
+
 - Keep delivering wakes when one wait fails. An error while routing a single wait ended the whole
   pass, so every other session's wake stayed held until that wait was repaired. The failing wait
   now keeps its error in `wait show` and the rest go ahead. The same holds when checking a wait's

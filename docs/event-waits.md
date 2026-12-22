@@ -230,6 +230,10 @@ require the exact route. Opaque checkpoints and unverified replacements are held
 The hook shows an allowed fallback in the route message and audit, and requires
 Codex to apply it before sampling.
 
+One preference does not hold wakes. When a session prefers Claude and Codex has
+refused the switch to Claude, the wake runs on the session's current model and
+shows a route notice. An explicit model or Claude account selection still holds it.
+
 Check `delivery.last_error` in `wait show` for the reason a wake was held.
 Delivery means the queue input was admitted. Recipient read, next action and
 verified work have separate evidence. Historical failures stay available for
