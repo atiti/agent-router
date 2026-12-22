@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `agentroute wake` now reaches a thread that already has eight pending waits. It used to refuse the
+  message. Up to eight undelivered messages can queue for a thread.
+
 - The gateway now moves an `agentroute/...` request to another provider when the first one reports a
   usage limit, instead of returning the 429 to the app.
 

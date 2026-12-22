@@ -511,10 +511,16 @@ def wake(
     """
     try:
         target = _resolve_thread(thread, name)
-        wait = waits.register(target, "external", {}, timeout=waits.MAX_TIMEOUT)
+        # Stored as already fired, so a thread at its pending wait limit still gets the message.
+        wait = waits.register(
+            target,
+            "external",
+            {},
+            timeout=waits.MAX_TIMEOUT,
+            fired_payload=_payload(message, message_file),
+        )
     except (OSError, SharedServerError, waits.WaitError) as error:
         raise typer.BadParameter(str(error)) from error
-    waits.fire(wait["id"], _payload(message, message_file))
     waits.ensure_daemon()
     typer.echo(json.dumps({"id": wait["id"], "thread": target}))
 

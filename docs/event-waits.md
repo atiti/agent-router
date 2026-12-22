@@ -28,6 +28,7 @@ agentroute wait command --interval 2m -- test -s results.json
 Use `--note "what to do on wake"` to save a reminder. A timer takes its duration directly.
 For other waits, `--timeout` defaults to `30m`, or `8h` for named events and packets.
 The maximum duration is seven days. A thread can have up to eight pending waits.
+`agentroute wake` still reaches a thread at that limit, with up to eight undelivered messages.
 
 A timer wakes the thread with reason `timer`. If a condition is still unmet at the
 first deadline, the wake reason is `deadline`. On builds after v0.5.96, registering
