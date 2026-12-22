@@ -1629,3 +1629,21 @@ def test_daemon_started_by_a_background_service_can_find_user_tools(monkeypatch)
     path = started["env"]["PATH"].split(os.pathsep)
     assert path[:2] == ["/usr/bin", "/bin"]
     assert str(waits.Path.home() / ".local" / "bin") in path
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        (["sh", "-c", 'echo "a b" | grep -q "a b"'], 0),
+        (["sh", "-c", 'echo "a b" | grep -q "a c"'], 1),
+        (['echo "a b" | grep -q "a b"'], 0),
+        (["!", "test", "-e", "/missing path"], 0),
+        (["echo", "a b", "|", "grep", "-q", "a b"], 0),
+    ],
+)
+def test_wait_command_runs_what_the_caller_typed(arguments, expected):
+    result = CliRunner().invoke(app, ["wait", "command", "--", *arguments])
+
+    assert result.exit_code == 0, result.output
+    command = waits.load()[0]["spec"]["command"]
+    assert waits.run_command(["/bin/sh", "-c", command], 10, None)[0] == expected
