@@ -45,6 +45,10 @@ MAX_STRUCTURED_OUTPUT = 2_000_000
 MAX_DELIVERY_ATTEMPTS = 20
 # Turns Codex may finish without accepting the wake before delivery gives up.
 MAX_UNACCEPTED_TURNS = 3
+# Pauses before waking a session whose last turn failed.
+ERROR_RETRY_DELAY = 60
+LIMIT_RETRY_DELAY = 900
+ERROR_TAIL_BYTES = 1 << 20
 WAKE_HISTORY_PAGE_SIZE = 5
 WAKE_HISTORY_MAX_PAGES = 2
 WAKE_RECONCILE_INTERVAL = 60
@@ -835,6 +839,48 @@ def _delivery_ready_at(delivery: dict[str, Any]) -> float:
     return max(retry_at("attempts", "at"), retry_at("failures", "failed_at"))
 
 
+def _failed_session_ready_at(transcript: Any) -> float:
+    """When a session whose last turn failed can take a wake; 0 without evidence.
+
+    Codex reports `systemError` until the next turn starts, so an account that hit its
+    usage limit never becomes idle by itself, even after the limit resets.
+    """
+    try:
+        with Path(transcript).open("rb") as stream:
+            size = stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, size - ERROR_TAIL_BYTES))
+            lines = stream.read().splitlines()
+    except (OSError, TypeError, ValueError):
+        return 0
+    failure: dict[str, Any] | None = None
+    for line in reversed(lines):
+        try:
+            payload = json.loads(line)["payload"]
+            kind = payload.get("type")
+            if failure is None:
+                if kind in {"task_complete", "turn_complete"}:
+                    if not payload.get("error"):
+                        return 0
+                    failure = payload
+                    if failure["error"].get("codex_error_info") != "usage_limit_exceeded":
+                        return failure["completed_at"] + ERROR_RETRY_DELAY
+            elif kind == "token_count":
+                limits = payload.get("rate_limits") or {}
+                resets = [
+                    window["resets_at"]
+                    for window in (limits.get("primary"), limits.get("secondary"))
+                    if window and window.get("used_percent", 0) >= 100 and window.get("resets_at")
+                ]
+                if resets:
+                    return max(resets) + ERROR_RETRY_DELAY
+                break
+        except (AttributeError, KeyError, TypeError, ValueError):
+            continue
+    if failure is None:
+        return 0
+    return (failure.get("completed_at") or 0) + LIMIT_RETRY_DELAY
+
+
 def deliver(
     wait: dict[str, Any], client_factory: Callable[[], Any], now: float | None = None
 ) -> str:
@@ -877,7 +923,18 @@ def deliver(
                 before = client.request(
                     "thread/read", {"threadId": wait["thread_id"], "includeTurns": False}
                 ).get("thread") or {}
-                if (before.get("status") or {}).get("type") != "idle":
+                status = (before.get("status") or {}).get("type")
+                if status == "systemError":
+                    ready_at = _failed_session_ready_at(before.get("path"))
+                    if now < ready_at:
+                        if delivery.get("held_until") != ready_at:
+                            update(wait["id"], lambda w: w["delivery"].update(
+                                held_until=ready_at,
+                                last_error="the session's last turn failed; the wake is held "
+                                f"until {time.strftime('%Y-%m-%d %H:%MZ', time.gmtime(ready_at))}",
+                            ))
+                        return "session_error_hold"
+                elif status != "idle":
                     return "thread_busy"
                 phase = "write_intent"
                 message_id = secrets.token_hex(16)

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Wake sessions whose last turn failed. Codex keeps reporting an error after a session hits its
+  usage limit, and AgentRoute treated that as busy, so its waits stayed held until someone typed in
+  the session. The wake now arrives after the limit resets.
+  See [verify receipt and follow-up](docs/event-waits.md#verify-receipt-and-follow-up).
+
 - Use Sonnet 5.6 for Claude NORMAL and Opus 5.6 for SMART. Opus costs twice as much per token as
   Sonnet. Replaced 5.5 models stay selectable after `--update-models`, and the bridge asks
   Anthropic to drop thinking blocks whose earlier context changed instead of failing the turn.
