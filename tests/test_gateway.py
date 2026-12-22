@@ -188,6 +188,114 @@ def test_requests_are_authenticated_rewritten_and_streamed(monkeypatch):
         upstream.shutdown()
 
 
+class BackendOrderRouter:
+    """Picks the first of its backends that the gateway has not ruled out."""
+
+    def __init__(self, *order):
+        self.order = order
+
+    def route(self, context):
+        backend = next(
+            (name for name in self.order if name not in context.failed_backends), self.order[0]
+        )
+        return SimpleNamespace(
+            backend=backend, tier=Tier.SMART, model=f"{backend}-model", reasoning_effort="high"
+        )
+
+
+def test_usage_limit_moves_a_routed_request_to_the_next_provider(monkeypatch):
+    calls = []
+
+    class Upstream(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            model = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["model"]
+            calls.append(model)
+            limited = model.startswith("deepseek") or model == "pinned-limited"
+            payload = json.dumps(
+                {"error": {"type": "usage_limit_reached", "resets_at": time.time() + 3600}}
+                if limited
+                else {"ok": model}
+            ).encode()
+            self.send_response(429 if limited else 200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+    upstream_url = serve_in_thread(upstream)
+    config = deepseek_config(monkeypatch, f"{upstream_url}/v1")
+    config.backends["azure"].enabled = True
+    config.backends["azure"].base_url = f"{upstream_url}/v1"
+    monkeypatch.setattr(gateway, "servable_backends", lambda _config: ["deepseek", "azure"])
+    server = GatewayServer(
+        "127.0.0.1", 0, "client-key", config, BackendOrderRouter("deepseek", "azure")
+    )
+    url = serve_in_thread(server)
+
+    def post(model):
+        return urllib.request.urlopen(
+            urllib.request.Request(
+                f"{url}/v1/responses",
+                data=json.dumps({"model": model, "input": "hello"}).encode(),
+                headers={"Authorization": "Bearer client-key"},
+            ),
+            timeout=10,
+        )
+
+    try:
+        with post("agentroute/auto") as response:
+            assert response.headers["X-AgentRoute-Route"] == "azure/smart azure-model"
+        assert calls == ["deepseek-model", "azure-model"]
+        # The limited provider is left out of the next routed request.
+        with post("agentroute/auto") as response:
+            response.read()
+        assert calls[2:] == ["azure-model"]
+        # A pinned model keeps the provider's own answer.
+        with pytest.raises(urllib.error.HTTPError) as pinned:
+            post("deepseek/smart")
+        assert pinned.value.code == 429
+    finally:
+        server.shutdown()
+        upstream.shutdown()
+
+
+def test_usage_limit_is_passed_through_when_no_provider_is_left(monkeypatch):
+    class Upstream(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(429)
+            self.send_header("Retry-After", "5")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+    config = deepseek_config(monkeypatch, f"{serve_in_thread(upstream)}/v1")
+    server = GatewayServer("127.0.0.1", 0, "client-key", config, RecordingRouter())
+    url = serve_in_thread(server)
+    try:
+        for _ in range(2):
+            with pytest.raises(urllib.error.HTTPError) as limited:
+                urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{url}/v1/responses",
+                        data=b'{"model": "agentroute/auto", "input": "hello"}',
+                        headers={"Authorization": "Bearer client-key"},
+                    ),
+                    timeout=10,
+                )
+            assert limited.value.code == 429
+    finally:
+        server.shutdown()
+        upstream.shutdown()
+
+
 def fake_token(expires_in):
     claims = json.dumps({"exp": time.time() + expires_in}).encode()
     return "h." + base64.urlsafe_b64encode(claims).decode().rstrip("=") + ".s"
