@@ -482,21 +482,62 @@ def test_new_account_model_can_back_routed_alias_without_bundled_descriptor(
     assert persisted["dev-gpt-6.1-terra"]["supports_search_tool"] is True
 
 
-def test_routed_models_get_their_configured_reviewer(tmp_path, monkeypatch):
+@pytest.mark.parametrize("revision", [79, 80, 81])
+def test_routed_models_get_their_configured_reviewer(tmp_path, monkeypatch, revision):
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setenv("AGENTROUTE_RUNTIME_BUILD_ID", f"test-provider-routing-v{revision}")
     monkeypatch.setattr("agentroute.providers._installed_codex_catalog", lambda source: {
         "models": [
             {"slug": "gpt-6-luna", "context_window": 42, "max_context_window": 42},
+            {"slug": "provider-model", "context_window": 42, "max_context_window": 42},
         ]
     })
     config = default_config()
     config.backends["azure"].enabled = True
-    config.backends["azure"].tiers["fast"].model = "gpt-6-luna"
-    config.backends["azure"].review_model = "gpt-6-luna"
+    config.backends["azure"].tiers["fast"].model = "dev-gpt-6-luna"
+    config.backends["azure"].review_model = "dev-gpt-6-luna"
+    config.pricing.aliases["dev-gpt-6-luna"] = "gpt-6-luna"
     backend = config.backends["deepseek"]
     backend.enabled = True
     backend.review_model = "deepseek-v4-pro"
     path = refresh_launch_catalog(config)
-    by_slug = {m["slug"]: m for m in json.loads(path.read_text())["models"]}
-    assert by_slug["deepseek-flash"]["auto_review_model_override"] == "deepseek-v4-pro"
+    models = json.loads(path.read_text())["models"]
+    by_slug = {m["slug"]: m for m in models}
     assert by_slug["gpt-6-luna"].get("auto_review_model_override") is None
+    if revision < 81:
+        assert by_slug["dev-gpt-6-luna"]["auto_review_model_override"] == "dev-gpt-6-luna"
+        assert by_slug["deepseek-flash"]["auto_review_model_override"] == "deepseek-v4-pro"
+    else:
+        assert "auto_review_model_override" not in by_slug["dev-gpt-6-luna"]
+        assert "auto_review_model_override" not in by_slug["deepseek-flash"]
+        assert all("auto_review_model_override" not in model for model in models)
+
+
+def test_provider_aware_catalog_preserves_explicit_alias_reviewer_without_template_leak(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setenv("AGENTROUTE_RUNTIME_BUILD_ID", "test-provider-routing-v81")
+    monkeypatch.setattr(
+        "agentroute.providers._installed_codex_catalog",
+        lambda source: {
+            "models": [
+                {
+                    "slug": "canonical",
+                    "context_window": 42000,
+                    "max_context_window": 42000,
+                    "auto_review_model_override": "explicit-reviewer",
+                }
+            ]
+        },
+    )
+    config = default_config()
+    config.backends["azure"].enabled = True
+    config.backends["azure"].tiers["fast"].model = "dev-canonical"
+    config.pricing.aliases["dev-canonical"] = "canonical"
+    config.backends["deepseek"].enabled = True
+    models = json.loads(refresh_launch_catalog(config).read_text())["models"]
+    by_slug = {model["slug"]: model for model in models}
+    assert by_slug["canonical"]["auto_review_model_override"] == "explicit-reviewer"
+    assert by_slug["dev-canonical"]["auto_review_model_override"] == "explicit-reviewer"
+    assert "auto_review_model_override" not in by_slug["deepseek-flash"]

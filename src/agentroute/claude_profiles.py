@@ -149,6 +149,7 @@ class ProfileCredential(ClaudeCodeCredential):
             service += "-" + hashlib.sha256(normalized.encode()).hexdigest()[:8]
         super().__init__(keychain_service=service, **kwargs)
         self.profile_name = name
+        self.auth_generation = profile.auth_generation
         self.account_identity = profile_account_identity(profile)
         self.profile_scope = profile_scope(name, profile, self.account_identity)
         self._profile = profile

@@ -3,6 +3,7 @@ import copy
 import hashlib
 import io
 import json
+import os
 import re
 import threading
 import time
@@ -21,6 +22,8 @@ from agentroute.claude_bridge import (
     CLAUDE_PROGRESS_GUIDANCE,
     CREDENTIAL_EXPIRY_SKEW_MS,
     DEFAULT_MODEL,
+    GUARDIAN_PARENT_RESPONSE_HEADER,
+    GUARDIAN_PARENT_THREAD_HEADER,
     LONG_CONTEXT_BETA,
     RATE_LIMIT_EVENT,
     REFRESH_FAILURE_COOLDOWN_SECONDS,
@@ -51,7 +54,12 @@ from agentroute.claude_bridge import (
     translate_request,
 )
 from agentroute.claude_profile_pool import ClaudeProfilePool
-from agentroute.claude_profiles import profile_scope, profile_usage_path
+from agentroute.claude_profiles import (
+    model_for_profile,
+    profile_login_lock,
+    profile_scope,
+    profile_usage_path,
+)
 from agentroute.config import (
     ClaudeSubscriptionProfile,
     ExecutionBackendConfig,
@@ -2216,6 +2224,382 @@ def test_http_bridge_retries_first_thread_on_another_profile_after_quota_limit(
         else:
             assert "event: response.completed" in payload
     assert calls == (["default"] if failure == "after_start" else ["default", "second"])
+
+
+def test_guardian_review_uses_the_issuing_response_account(bridge_server, tmp_path, monkeypatch):
+    server, _ = bridge_server
+    config = default_config()
+    config.claude_subscriptions.auto_select = True
+    config.claude_subscriptions.active_profile = "default"
+    config.claude_subscriptions.profiles["second"] = ClaudeSubscriptionProfile(
+        config_dir=str(tmp_path / "second"), auth_generation="login-1"
+    )
+    second = config.claude_subscriptions.profiles["second"]
+    identities = {"default": "account-1", "second": "account-2"}
+    monkeypatch.setattr("agentroute.config.load_config", lambda: config)
+    monkeypatch.setattr("agentroute.claude_profile_pool.load_config", lambda: config)
+
+    def identity(profile):
+        return identities["second" if profile.config_dir else "default"]
+
+    monkeypatch.setattr("agentroute.claude_profile_pool.profile_account_identity", identity)
+
+    def credential(name, profile):
+        account = identity(profile)
+        return SimpleNamespace(
+            mode="claude-code",
+            profile_name=name,
+            profile_scope=profile_scope(name, profile, account),
+            account_identity=account,
+            auth_generation=profile.auth_generation,
+            usage_path=profile_usage_path(name, account, profile.auth_generation),
+            token=lambda: account,
+            _read_keychain=lambda: {"claudeAiOauth": {"refreshToken": "available"}},
+        )
+
+    monkeypatch.setattr("agentroute.claude_profile_pool.ProfileCredential", credential)
+    BridgeHandler.credentials = ClaudeProfilePool()
+    calls = []
+    upstream = "normal"
+    finish_actor = threading.Event()
+    failure_frame_ready = threading.Event()
+    write_failure_frame = threading.Event()
+    original_chunk = BridgeHandler._chunk
+
+    def gate_failure_frame(handler, chunk):
+        if (
+            upstream == "actor-open"
+            and handler.path == "/v1/responses"
+            and chunk.startswith(b"event: response.failed\n")
+        ):
+            failure_frame_ready.set()
+            assert write_failure_frame.wait(timeout=10)
+        return original_chunk(handler, chunk)
+
+    monkeypatch.setattr(BridgeHandler, "_chunk", gate_failure_frame)
+
+    def fake_stream(credentials, payload):
+        calls.append((credentials.profile_name, credentials.token(), payload["model"]))
+        if upstream == "quota" and credentials.profile_name == "default":
+            raise UpstreamRateLimitError("quota", None)
+        if upstream == "review-quota":
+            raise UpstreamRateLimitError("quota", None)
+        yield "message_start", {"message": {"usage": {"input_tokens": 5}}}
+        if upstream == "actor-open" and payload["model"] == actor_model:
+            assert finish_actor.wait(timeout=10)
+            yield "error", {"error": {"type": "actor_failed"}}
+            return
+        if upstream == "login-in-progress":
+            with profile_login_lock(second, login=True):
+                yield "message_stop", {}
+            return
+        if upstream == "change-during-review":
+            second.auth_generation = "login-2"
+        yield "message_stop", {}
+
+    BridgeHandler.stream_factory = staticmethod(fake_stream)
+    host, port = server.server_address[:2]
+
+    def request(path, model, headers=None):
+        return urllib.request.Request(
+            f"http://{host}:{port}/v1/{path}",
+            data=json.dumps({
+                "model": model,
+                "input": [{"type": "message", "role": "user", "content": "review evidence"}],
+            }).encode(),
+            headers={
+                "content-type": "application/json",
+                "thread-id": "reviewer" if path == "guardian/review" else "actor",
+                **({"x-openai-subagent": "guardian"} if path == "guardian/review" else {}),
+                **(headers or {}),
+            },
+            method="POST",
+        )
+
+    def post(path, model, headers=None):
+        with urllib.request.urlopen(request(path, model, headers), timeout=10) as response:
+            return [
+                json.loads(line.removeprefix("data: "))
+                for line in response.read().decode().splitlines() if line.startswith("data: ")
+            ]
+
+    def receipt(events):
+        return next(e["response"]["id"] for e in events if e["type"] == "response.completed")
+
+    def headers(response_id, thread="actor"):
+        return {
+            GUARDIAN_PARENT_RESPONSE_HEADER: response_id,
+            GUARDIAN_PARENT_THREAD_HEADER: thread,
+        }
+
+    def verify(binding, data=b""):
+        request = urllib.request.Request(
+            f"http://{host}:{port}/v1/guardian/review/verify",
+            data=data,
+            headers={"x-openai-subagent": "guardian", **binding},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            assert (response.status, response.read()) == (204, b"")
+
+    actor_model = "claude-haiku-5-5"
+    reviewer_model = "claude-sonnet-5-5"
+    pinned = receipt(post("responses", model_for_profile(actor_model, "second")))
+    receipt(post("responses", model_for_profile(actor_model, "default")))
+    upstream = "quota"
+    failover = receipt(post("responses", actor_model))
+    assert calls == [
+        ("second", "account-2", actor_model),
+        ("default", "account-1", actor_model),
+        ("default", "account-1", actor_model),
+        ("second", "account-2", actor_model),
+    ]
+
+    upstream = "normal"
+    receipt(post("responses", model_for_profile(actor_model, "default")))
+    for parent in (pinned, failover):
+        assert receipt(post("guardian/review", reviewer_model, headers(parent)))
+        assert calls[-1] == ("second", "account-2", reviewer_model)
+    dispatched = len(calls)
+    verify(headers(pinned))
+    for rejected_binding, data in (
+        ({}, b""),
+        (headers(pinned, "different-thread"), b""),
+        ({**headers(pinned), "x-openai-subagent": "review"}, b""),
+        (headers(pinned), b"{}"),
+    ):
+        with pytest.raises(urllib.error.HTTPError) as rejected:
+            verify(rejected_binding, data)
+        assert rejected.value.code == 400
+        assert json.load(rejected.value)["error"]["code"] == "guardian_binding_unavailable"
+    for path, invalid_headers in (
+        ("guardian/review", {}),
+        ("guardian/review", {GUARDIAN_PARENT_RESPONSE_HEADER: pinned}),
+        ("guardian/review", headers("invalid")),
+        ("guardian/review", headers("resp_" + "0" * 24)),
+        ("guardian/review", headers(pinned, "different-thread")),
+        ("guardian/review", {**headers(pinned), "x-openai-subagent": "review"}),
+        ("responses", headers(pinned)),
+    ):
+        with pytest.raises(urllib.error.HTTPError) as rejected:
+            post(path, reviewer_model, invalid_headers)
+        assert rejected.value.code == 400
+        assert json.load(rejected.value)["error"]["code"] == "guardian_binding_unavailable"
+    assert len(calls) == dispatched
+    with pytest.raises(urllib.error.HTTPError) as rejected:
+        post("guardian/review", model_for_profile(reviewer_model, "default"), headers(pinned))
+    assert json.load(rejected.value)["error"]["code"] == "guardian_binding_unavailable"
+    assert len(calls) == dispatched
+
+    upstream = "actor-open"
+    try:
+        with urllib.request.urlopen(
+            request("responses", model_for_profile(actor_model, "second")), timeout=10
+        ) as actor_response:
+            assert actor_response.readline() == b"event: response.created\n"
+            created = json.loads(actor_response.readline().removeprefix(b"data: "))
+            parent_id = created["response"]["id"]
+            assert receipt(post("guardian/review", reviewer_model, headers(parent_id)))
+            assert calls[-1] == ("second", identities["second"], reviewer_model)
+            verify(headers(parent_id))
+            finish_actor.set()
+            assert failure_frame_ready.wait(timeout=10)
+            dispatched = len(calls)
+            with pytest.raises(urllib.error.HTTPError) as rejected:
+                verify(headers(parent_id))
+            assert rejected.value.code == 400
+            assert json.load(rejected.value)["error"]["code"] == "guardian_binding_unavailable"
+            assert len(calls) == dispatched
+            write_failure_frame.set()
+            assert b"event: response.failed" in actor_response.read()
+    finally:
+        finish_actor.set()
+        write_failure_frame.set()
+    dispatched = len(calls)
+    with pytest.raises(urllib.error.HTTPError) as rejected:
+        post("guardian/review", reviewer_model, headers(parent_id))
+    assert json.load(rejected.value)["error"]["code"] == "guardian_binding_unavailable"
+    assert len(calls) == dispatched
+
+    upstream = "review-quota"
+    with pytest.raises(urllib.error.HTTPError) as rejected:
+        post("guardian/review", reviewer_model, headers(pinned))
+    assert rejected.value.code == 429
+    assert calls[dispatched:] == [("second", "account-2", reviewer_model)]
+
+    for upstream in ("login-in-progress", "change-during-review"):
+        if upstream == "login-in-progress" and os.name == "nt":
+            continue
+        events = post("guardian/review", reviewer_model, headers(pinned))
+        assert not any(e["type"] == "response.completed" for e in events)
+        failure = next(e["response"]["error"] for e in events if e["type"] == "response.failed")
+        assert failure["code"] == "guardian_binding_unavailable"
+
+    upstream = "normal"
+    dispatched = len(calls)
+    # Even signing back into the same account under the same profile invalidates older receipts.
+    with pytest.raises(urllib.error.HTTPError) as rejected:
+        post("guardian/review", reviewer_model, headers(failover))
+    assert json.load(rejected.value)["error"]["code"] == "guardian_binding_unavailable"
+    with pytest.raises(urllib.error.HTTPError) as rejected:
+        verify(headers(pinned))
+    assert rejected.value.code == 400
+    assert json.load(rejected.value)["error"]["code"] == "guardian_binding_unavailable"
+    assert len(calls) == dispatched
+
+    replacement = receipt(post("responses", model_for_profile(actor_model, "second")))
+    BridgeHandler.credentials = ClaudeProfilePool()
+    dispatched = len(calls)
+    with pytest.raises(urllib.error.HTTPError) as rejected:
+        post("guardian/review", reviewer_model, headers(replacement))
+    assert json.load(rejected.value)["error"]["code"] == "guardian_binding_unavailable"
+    assert len(calls) == dispatched
+
+    replacement = receipt(post("responses", model_for_profile(actor_model, "second")))
+    identities["second"] = "account-3"
+    dispatched = len(calls)
+    with pytest.raises(urllib.error.HTTPError) as rejected:
+        post("guardian/review", reviewer_model, headers(replacement))
+    assert json.load(rejected.value)["error"]["code"] == "guardian_binding_unavailable"
+    assert len(calls) == dispatched
+
+
+def test_guardian_review_binds_the_outbound_api_key_and_requires_loopback(
+    bridge_server, monkeypatch
+):
+    try:
+        import tomllib
+    except ImportError:
+        import tomli as tomllib
+
+    from agentroute.providers import _provider_block, ensure_claude_bridge_backend
+
+    server, _ = bridge_server
+    _, port = server.server_address[:2]
+    monkeypatch.setenv("AGENTROUTE_RUNTIME_BUILD_ID", "test-provider-routing-v81")
+    config = default_config()
+    ensure_claude_bridge_backend(config, port)
+    rendered = _provider_block(config, preserve_reasoning_compatibility=True)
+    provider = tomllib.loads(rendered)["model_providers"]["agentroute-claude"]
+    assert provider["http_headers"] == {"X-AgentRoute-Guardian-Bridge": "1"}
+    BridgeHandler.credentials = resolve_credential("api-key", api_key="fixed-key")
+
+    managed_key = None
+    monkeypatch.setattr(
+        "agentroute.fleet.managed_file", lambda _: "managed" if managed_key else None
+    )
+    monkeypatch.setattr("agentroute.fleet.managed_api_key", lambda _: managed_key)
+    actual_calls = []
+    rotate_after_dispatch = None
+
+    def fake_stream(credentials, payload):
+        nonlocal managed_key
+        actual_calls.append((credentials.token(), payload["model"]))
+        if rotate_after_dispatch is not None and payload["model"] == actor_model:
+            managed_key = rotate_after_dispatch
+        yield "message_start", {"message": {"usage": {"input_tokens": 1}}}
+        if rotate_after_dispatch is not None:
+            managed_key = rotate_after_dispatch
+        yield "message_stop", {}
+
+    BridgeHandler.stream_factory = staticmethod(fake_stream)
+    actor_model = config.backends["claude"].tiers["normal"].model
+    reviewer_model = provider["approval_review_model"]
+
+    def request(path, binding=None):
+        headers = {"thread-id": "actor", **provider["http_headers"]}
+        if binding:
+            headers.update({
+                "thread-id": "reviewer",
+                "x-openai-subagent": "guardian",
+                GUARDIAN_PARENT_THREAD_HEADER: "actor",
+                GUARDIAN_PARENT_RESPONSE_HEADER: binding,
+            })
+        if path.endswith("/verify"):
+            data = b""
+        else:
+            headers["content-type"] = "application/json"
+            data = json.dumps({
+                "model": reviewer_model if binding else actor_model,
+                "input": [{"type": "message", "role": "user", "content": "API key review"}],
+            }).encode()
+        return urllib.request.Request(
+            f"{provider['base_url']}/{path}", data=data, headers=headers, method="POST",
+        )
+
+    def post(path, binding=None):
+        with urllib.request.urlopen(request(path, binding), timeout=10) as response:
+            return response.status, [
+                json.loads(line.removeprefix("data: "))
+                for line in response.read().decode().splitlines() if line.startswith("data: ")
+            ]
+
+    def actor_receipt():
+        _, events = post("responses")
+        return next(e["response"]["id"] for e in events if e["type"] == "response.completed")
+
+    def rejected(path, binding):
+        with pytest.raises(urllib.error.HTTPError) as error:
+            post(path, binding)
+        assert error.value.code == 400
+        result = json.load(error.value)["error"]
+        assert result["code"] == "guardian_binding_unavailable"
+        return result["message"]
+
+    fixed = actor_receipt()
+    assert post("guardian/review/verify", fixed) == (204, [])
+    assert any(e["type"] == "response.completed" for e in post("guardian/review", fixed)[1])
+    assert actual_calls == [("fixed-key", actor_model), ("fixed-key", reviewer_model)]
+
+    # Rotation after token selection but before acceptance must not recast the actor
+    # as using the replacement key when its receipt is recorded.
+    managed_key = "managed-key-one"
+    rotate_after_dispatch = "managed-key-two"
+    stale = actor_receipt()
+    rotate_after_dispatch = None
+    dispatched = len(actual_calls)
+    assert actual_calls[-1] == ("managed-key-one", actor_model)
+    rejected("guardian/review/verify", stale)
+    rejected("guardian/review", fixed)
+    assert len(actual_calls) == dispatched
+
+    current = actor_receipt()
+    rotate_after_dispatch = "managed-key-three"
+    _, events = post("guardian/review", current)
+    rotate_after_dispatch = None
+    assert actual_calls[-1] == ("managed-key-two", reviewer_model)
+    assert not any(e["type"] == "response.completed" for e in events)
+    failed = next(e["response"]["error"] for e in events if e["type"] == "response.failed")
+    assert failed["code"] == "guardian_binding_unavailable"
+    rejected("guardian/review/verify", current)
+    managed_key = "managed-key-two"
+    rejected("guardian/review/verify", current)
+
+    original_chunk = BridgeHandler._chunk
+
+    def disconnect_before_completion(handler, chunk):
+        if handler.path == "/v1/responses" and chunk.startswith(b"event: response.completed\n"):
+            return False
+        return original_chunk(handler, chunk)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(BridgeHandler, "_chunk", disconnect_before_completion)
+        _, events = post("responses")
+    disconnected = next(e["response"]["id"] for e in events if e["type"] == "response.created")
+    rejected("guardian/review/verify", disconnected)
+
+    current = actor_receipt()
+    assert post("guardian/review/verify", current) == (204, [])
+    dispatched = len(actual_calls)
+    original_finish_request = server.finish_request
+
+    def deliver_as_remote_peer(sock, _address):
+        original_finish_request(sock, ("192.0.2.18", 4321))
+
+    monkeypatch.setattr(server, "finish_request", deliver_as_remote_peer)
+    for path in ("guardian/review", "guardian/review/verify"):
+        assert "loopback" in rejected(path, current)
+    assert len(actual_calls) == dispatched
 
 
 def test_http_bridge_serves_models_and_health(bridge_server, monkeypatch):

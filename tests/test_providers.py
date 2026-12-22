@@ -17,6 +17,7 @@ from agentroute.providers import (
     effective_review_model,
     ensure_claude_bridge_backend,
     import_backend_credential,
+    runtime_supports_provider_aware_reviewer,
     runtime_supports_signed_reasoning_compatibility,
     sync_codex_providers,
 )
@@ -66,6 +67,31 @@ def test_provider_context_window_requires_capable_runtime(
     assert provider.get("capabilities", {}).get("context_windows", {}).get(
         "deepseek-flash"
     ) == expected
+
+
+@pytest.mark.parametrize(
+    "runtime,expected", [(80, None), (81, {"X-AgentRoute-Guardian-Bridge": "1"})]
+)
+def test_guardian_bridge_marker_only_applies_to_capable_claude_routes(
+    monkeypatch, runtime, expected
+):
+    try:
+        import tomllib
+    except ImportError:
+        import tomli as tomllib
+
+    from agentroute.providers import _provider_block
+
+    monkeypatch.setenv("AGENTROUTE_RUNTIME_BUILD_ID", f"test-provider-routing-v{runtime}")
+    config = default_config()
+    ensure_claude_bridge_backend(config, 8091)
+    config.backends["azure"].enabled = True
+    config.backends["azure"].base_url = "https://example.openai.azure.com/openai/v1"
+    rendered = _provider_block(config, preserve_reasoning_compatibility=True)
+    providers = tomllib.loads(rendered)["model_providers"]
+    assert providers["agentroute-claude"].get("http_headers") == expected
+    assert providers["agentroute-claude-fable"].get("http_headers") == expected
+    assert "http_headers" not in providers[config.backends["azure"].codex_provider]
 
 
 def test_provider_applies_context_for_review_only_model_without_widening_worker(
@@ -449,3 +475,18 @@ def test_image_cap_is_explicit_or_absent_for_other_providers():
     )
     config.backends["azure"] = azure
     assert _rendered_capabilities(config, "azure")["max_input_images"] == 80
+
+
+@pytest.mark.parametrize(
+    "build_id,expected",
+    [
+        ("a" * 40 + "-provider-routing-v78", False),
+        ("a" * 40 + "-provider-routing-v79", False),
+        ("a" * 40 + "-provider-routing-v80", False),
+        ("a" * 40 + "-provider-routing-v81", True),
+        (None, False),
+        ("unversioned", False),
+    ],
+)
+def test_provider_aware_reviewer_requires_native_runtime_capability(build_id, expected):
+    assert runtime_supports_provider_aware_reviewer(build_id) is expected

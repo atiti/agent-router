@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Pin runtime v81 so a session can switch to Claude while automatic approval review stays on. Each
+  provider reviews with its own configured model. Sessions compacted before this release keep
+  approval review only until restart.
+
 - Keep the quoting of `wait command` arguments. `wait command -- sh -c "a | b"` was saved without
   the quotes, so it ran a different command and could wake only at its deadline.
 

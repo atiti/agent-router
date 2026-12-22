@@ -8,11 +8,15 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from yaml import YAMLError
+
 from .claude_bridge import (
+    MAX_GUARDIAN_RESPONSE_RECEIPTS,
     MAX_REASONING_ITEM_CHARS,
     REASONING_ITEM_PREFIX,
     CredentialError,
@@ -24,6 +28,7 @@ from .claude_bridge import (
 from .claude_profiles import (
     ProfileCredential,
     profile_account_identity,
+    profile_login_lock,
     profile_scope,
     profile_usage_path,
     split_profile_model,
@@ -32,6 +37,49 @@ from .config import ClaudeSubscriptionProfile, load_config
 from .context_profile import request_identity
 
 MAX_THREAD_AFFINITY = 7_000
+
+
+@dataclass(frozen=True)
+class _GuardianResponseReceipt:
+    response_id: str
+    thread_id: str
+    profile_name: str
+    account_identity: str
+    auth_generation: str
+    profile_scope: str
+
+
+class _GuardianReviewCredential:
+    """Keep the saved actor identity binding on the actual upstream request."""
+
+    mode = "claude-code"
+
+    def __init__(
+        self,
+        pool: "ClaudeProfilePool",
+        receipt: _GuardianResponseReceipt,
+        credential: ProfileCredential,
+        profile: ClaudeSubscriptionProfile,
+    ) -> None:
+        self._pool = pool
+        self._receipt = receipt
+        self._credential = credential
+        self._profile = profile
+        self.profile_name = credential.profile_name
+        self.profile_scope = credential.profile_scope
+        self.usage_path = credential.usage_path
+
+    def verify_current(self) -> None:
+        self._pool._verify_guardian_receipt(self._receipt, self._profile)
+
+    def token(self) -> str:
+        self.verify_current()
+        token = self._credential.token()
+        self.verify_current()
+        return token
+
+    def invalidate(self) -> None:
+        self._credential.invalidate()
 
 
 class ClaudeProfilePool:
@@ -47,6 +95,96 @@ class ClaudeProfilePool:
         )
         self._threads = self._load_threads()
         self._accepted_order: dict[str, int] = {}
+        self._review_receipts: OrderedDict[str, _GuardianResponseReceipt] = OrderedDict()
+
+    def record_guardian_response(
+        self, response_id: str, thread_id: str, credential: ProfileCredential
+    ) -> None:
+        """Record the account accepted upstream before exposing any actor output."""
+        identity = getattr(credential, "account_identity", None)
+        generation = getattr(credential, "auth_generation", None)
+        if not isinstance(identity, str) or not isinstance(generation, str):
+            return
+        receipt = _GuardianResponseReceipt(
+            response_id, thread_id, credential.profile_name, identity, generation,
+            credential.profile_scope,
+        )
+        with self._lock:
+            self._review_receipts[response_id] = receipt
+            if len(self._review_receipts) > MAX_GUARDIAN_RESPONSE_RECEIPTS:
+                self._review_receipts.popitem(last=False)
+
+    def forget_guardian_response(self, response_id: str) -> None:
+        """Invalidate an accepted receipt when its actor response fails."""
+        with self._lock:
+            self._review_receipts.pop(response_id, None)
+
+    def _verify_guardian_receipt(
+        self, receipt: _GuardianResponseReceipt, profile: ClaudeSubscriptionProfile
+    ) -> None:
+        try:
+            with profile_login_lock(profile):
+                self._guardian_profile(receipt)
+                with self._lock:
+                    if self._review_receipts.get(receipt.response_id) is not receipt:
+                        raise ProfileIdentityChangedError(
+                            "Claude issuing response is unavailable for Guardian review"
+                        )
+        except (CredentialError, OSError) as exc:
+            raise ProfileIdentityChangedError(
+                "Claude issuing account is unavailable for Guardian review"
+            ) from exc
+
+    @staticmethod
+    def _guardian_profile(receipt: _GuardianResponseReceipt) -> ClaudeSubscriptionProfile:
+        try:
+            profile = load_config().claude_subscriptions.profiles.get(receipt.profile_name)
+        except (OSError, ValueError, YAMLError) as exc:
+            raise ProfileIdentityChangedError(
+                "Claude issuing account configuration is unavailable for Guardian review"
+            ) from exc
+        if (
+            profile is not None
+            and profile.enabled
+            and profile.auth_generation == receipt.auth_generation
+        ):
+            identity = profile_account_identity(profile)
+            if identity == receipt.account_identity and (
+                profile_scope(receipt.profile_name, profile, identity) == receipt.profile_scope
+            ):
+                return profile
+        raise ProfileIdentityChangedError("Claude issuing account changed before Guardian review")
+
+    def _guardian_receipt(self, response_id: str, thread_id: str) -> _GuardianResponseReceipt:
+        with self._lock:
+            receipt = self._review_receipts.get(response_id)
+        if receipt is None or receipt.thread_id != thread_id:
+            raise ProfileIdentityChangedError(
+                "Claude issuing response is unavailable for Guardian review"
+            )
+        return receipt
+
+    def verify_guardian_response(self, response_id: str, thread_id: str) -> None:
+        """Check the issuing account and receipt without loading or using a credential."""
+        receipt = self._guardian_receipt(response_id, thread_id)
+        self._verify_guardian_receipt(receipt, self._guardian_profile(receipt))
+
+    def guardian_review_credential(
+        self, response_id: str, thread_id: str, requested_profile: str | None
+    ) -> _GuardianReviewCredential:
+        receipt = self._guardian_receipt(response_id, thread_id)
+        if requested_profile is not None and requested_profile != receipt.profile_name:
+            raise ProfileIdentityChangedError(
+                "Claude reviewer profile differs from the issuing profile"
+            )
+        profile = self._guardian_profile(receipt)
+        with self._lock:
+            credential = self._credential(receipt.profile_name, profile)
+        if credential.profile_scope != receipt.profile_scope:
+            raise ProfileIdentityChangedError(
+                "Claude issuing account changed before Guardian review"
+            )
+        return _GuardianReviewCredential(self, receipt, credential, profile)
 
     def _load_threads(self) -> OrderedDict[str, tuple[str, str, bool]]:
         try:
