@@ -1,5 +1,6 @@
 """Durable private storage for signed thinking that cannot fit in a replay item."""
 
+import errno
 import hashlib
 import json
 import re
@@ -15,6 +16,15 @@ MAX_STORE_BYTES = 128 * 1024 * 1024
 
 class ThinkingReplayError(ValueError):
     """A signed block cannot be preserved or replayed without losing data."""
+
+
+def _cause(exc: Exception) -> str:
+    """Name the failure by its code. Exception text can carry local paths."""
+    if isinstance(exc, OSError):
+        code = errno.errorcode.get(exc.errno or 0)
+    else:
+        code = getattr(exc, "sqlite_errorname", None)
+    return f"{type(exc).__name__} {code}" if code else type(exc).__name__
 
 
 def thinking_store_path() -> Path:
@@ -52,7 +62,9 @@ def store_thinking(raw: bytes) -> str:
                 )
             db.execute("INSERT INTO blocks VALUES (?, ?)", (digest, raw))
     except (OSError, sqlite3.Error) as exc:
-        raise ThinkingReplayError("Claude thinking replay storage is unavailable.") from exc
+        raise ThinkingReplayError(
+            f"Claude thinking replay storage is unavailable ({_cause(exc)})."
+        ) from exc
     return digest
 
 
@@ -62,14 +74,16 @@ def load_thinking(digest: str) -> dict[str, Any]:
         raise ThinkingReplayError("Claude thinking replay reference is invalid.")
     path = thinking_store_path()
     try:
-        with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5) as db:
+        uri = path.resolve().as_uri() + "?mode=ro"
+        with sqlite3.connect(uri, uri=True, timeout=5) as db:
             row = db.execute(
                 "SELECT data FROM blocks WHERE digest = ? AND length(data) <= ?",
                 (digest, MAX_BLOCK_BYTES),
             ).fetchone()
     except (OSError, sqlite3.Error) as exc:
         raise ThinkingReplayError(
-            "Claude thinking replay storage is unavailable; restore the local replay store."
+            f"Claude thinking replay storage is unavailable ({_cause(exc)}); "
+            "restore the local replay store."
         ) from exc
     if row is None:
         raise ThinkingReplayError(
