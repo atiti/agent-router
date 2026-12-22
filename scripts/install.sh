@@ -17,6 +17,9 @@ cleanup_build() {
 }
 trap cleanup_build EXIT HUP INT TERM
 AGENTROUTE_BUILD_PROFILE=${AGENTROUTE_BUILD_PROFILE:-dev-small}
+# Debug assertions make the runtime skip the system keychain for compaction
+# ownership records and accept a test-only directory in its place.
+export CARGO_PROFILE_DEV_SMALL_DEBUG_ASSERTIONS=false
 # Cargo's built-in profiles use directory names different from their profile names.
 case "$AGENTROUTE_BUILD_PROFILE" in
     dev|test) AGENTROUTE_ARTIFACT_DIR=debug ;;

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Build the installed runtime without debug assertions, so compaction ownership is kept in the
+  system keychain across restarts.
+
 - Pin runtime v81 so a session can switch to Claude while automatic approval review stays on. Each
   provider reviews with its own configured model. Sessions compacted before this release keep
   approval review only until restart.
