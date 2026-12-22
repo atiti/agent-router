@@ -481,7 +481,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             routed = model.partition("/")[0] == ROUTED_PREFIX
             now = time.time()
             limited = frozenset(
-                name for name, until in self.server.limited.items() if routed and until > now
+                name for name, until in list(self.server.limited.items()) if routed and until > now
             )
 
             def resolve(skip: frozenset[str]) -> GatewayTarget:
