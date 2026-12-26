@@ -180,6 +180,18 @@ the interrupted route, with any new tags changing their respective settings.
 Use `@auto` to clear the route preference and interrupted-turn state. Omit
 explicit model tags when using `@auto`.
 
+To keep the tier and any explicit effort for replies on a pinned provider,
+set `keep_explicit_tier: true` under `routing` in your configuration. The
+default is off. For example, after `@azure @smart compare two palettes`,
+replying `blue` keeps SMART on Azure, even while the turn is running.
+A new tier replaces it. Use `@auto` to release the preference before a new task.
+
+This applies to ordinary user replies on the same provider after an applied
+turn or during that turn. A provider tag alone does not select a tier. A
+retained tier follows the same policy as a manual tier, including the policy
+cap and budget checks. Its audit reason is `TIER_AFFINITY`. Workers, goals,
+wakes, interrupted turns, direct model requests and YOLO keep their own rules.
+
 Short replies such as `ok do it` use the preceding task or its prior tier. An
 agent can also end a response with two visible lines requesting a new tier.
 
