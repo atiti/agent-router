@@ -426,3 +426,30 @@ def test_rejected_switch_preserves_explicit_model_on_plain_replies(monkeypatch, 
         assert "stripPromptPrefixBytes" not in result
     invoke(config, store, "@auto reset", turn_id="two")
     assert store.route_preference("direct-session") is None
+
+
+@pytest.mark.parametrize("family", ["astra", "terra", "sol", "luna", "haiku", "sonnet", "opus"])
+def test_family_default_is_source_scoped_and_exact_ids_still_win(monkeypatch, family):
+    config = configured(monkeypatch)
+    source = config.backends["azure"]
+    first, second = (f"example-{family}-{v}" for v in ("one", "two"))
+    for model in (first, second):
+        source.models[model] = ModelTarget(model=model, context_window=32000)
+    source.family_defaults[family] = second
+    assert resolve_model(config, "azure", family).model == second
+    assert resolve_model(config, "azure", first).model == first
+    source.family_defaults[family] = "missing"
+    with pytest.raises(DirectModelError, match="not available"):
+        resolve_model(config, "azure", family)
+    assert resolve_model(config, "azure", first).model == first
+
+
+def test_family_default_cannot_leak_across_account_catalogs(monkeypatch):
+    config = configured(monkeypatch)
+    config.capacity.profiles["limited"] = SubscriptionProfileConfig()
+    backend = config.backends["gpt"]
+    backend.models["extra-luna"] = ModelTarget(model="extra-luna", context_window=32000)
+    backend.family_defaults["luna"] = "extra-luna"
+    assert resolve_model(config, "gpt", "luna").model == "extra-luna"
+    with pytest.raises(DirectModelError, match="not available"):
+        resolve_model(config, "gpt", "luna", "limited")

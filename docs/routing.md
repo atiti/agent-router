@@ -156,7 +156,12 @@ before sending the task. Use at most one tag from each row.
   skips automatic risk floors and switching delays. The policy cap still
   applies. [YOLO](yolo-tier.md) requires explicit admission and never changes
   tool permissions.
-- **Model.** A family tag first looks at the selected source's tier mappings.
+- **Model.** A family tag looks only at the selected source and account.
+  To choose between versions, set a mapping such as
+  `family_defaults: {luna: gpt-6-luna}` inside the backend in your YAML.
+  A preferred model must be declared and match the family. An unavailable
+  preference stops selection. Exact IDs remain available independently.
+  Without a preference, the router checks the tier mappings first.
   A single matching ordinary tier deployment takes precedence over a version
   configured only for YOLO. If several ordinary deployments match, specify
   the exact ID. An ambiguous or undeclared

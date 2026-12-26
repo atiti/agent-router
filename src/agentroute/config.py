@@ -52,6 +52,7 @@ class ExecutionBackendConfig(BaseModel):
     max_input_images: int | None = Field(default=None, ge=0)
     tiers: dict[str, ModelTarget]
     models: dict[str, ModelTarget] = Field(default_factory=dict)
+    family_defaults: dict[str, str] = Field(default_factory=dict)
     # The bundled YOLO target merged in memory. It is never written by save_config
     # unless the operator changed it, so older releases can still read the file.
     _bundled_yolo: ModelTarget | None = PrivateAttr(default=None)

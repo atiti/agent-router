@@ -4,7 +4,8 @@
 
 - A family selector now prefers a unique ordinary tier deployment over a
   YOLO-only version. Rejected model selectors keep the previous route and
-  no longer consume the completion receipt of a running turn.
+  no longer consume the completion receipt of a running turn. Set a backend’s
+  optional `family_defaults` to choose a declared version for a family tag.
 
 ## 0.5.100 — 2026-12-26
 

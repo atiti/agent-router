@@ -47,6 +47,16 @@ def resolve_model(
             for model in models
             if re.search(rf"(?:^|[-_/]){re.escape(family)}(?:$|[-_/])", model, re.I)
         ]
+        # A preference must already be admitted on this exact source/profile.
+        # Never silently switch versions when a configured default is unavailable.
+        preferred = backend.family_defaults.get(family)
+        if preferred is not None:
+            if preferred not in matches:
+                raise DirectModelError(
+                    f"Preferred @{family} model is not available on {backend_name}. "
+                    "Choose an admitted @model:EXACT_ID."
+                )
+            return models[preferred]
         # Configured deployment aliases take precedence over extra admitted versions.
         backend = config.backends[backend_name]
         profile = (
