@@ -235,3 +235,9 @@ def test_update_refuses_to_downgrade_newer_source_install():
 def test_update_allows_same_or_newer_release():
     release._ensure_not_downgrade("0.5.20", "0.5.20")
     release._ensure_not_downgrade("0.5.21", "0.5.20")
+
+
+def test_installer_uses_the_pinned_source_v8_artifacts_before_building():
+    installer = (Path(__file__).parents[1] / "scripts" / "install.sh").read_text()
+
+    assert installer.index("resolve_codex_v8_cargo_env") < installer.index("cargo build --locked")

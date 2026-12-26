@@ -2,9 +2,15 @@
 
 ## Unreleased
 
-## 0.5.98 — 2026-12-26
+## 0.5.99 — 2026-12-26
 
-This is the first published release since 0.5.96 and also includes the 0.5.97 changes below.
+This is the first published release since 0.5.96 and also includes the 0.5.98 and 0.5.97 changes
+below.
+
+- Fix source installs and release builds failing to download V8. The installer now uses the
+  checksum-verified artifacts published for the pinned Codex source.
+
+## 0.5.98 — 2026-12-26
 
 - Set `routing.keep_explicit_tier` to retain a chosen tier on a pinned provider
   across untagged replies and steering. The default routing behavior is unchanged.
