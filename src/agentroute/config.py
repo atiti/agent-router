@@ -245,6 +245,7 @@ class AgentRequestConfig(BaseModel):
 
 
 class RoutingConfig(BaseModel):
+    keep_explicit_tier: bool = False
     mode: Literal["heuristic", "hybrid", "llm"] = "hybrid"
     progress_review_live_switching: bool = False
     progress_review_backend: str | None = None

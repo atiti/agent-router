@@ -478,6 +478,33 @@ def _previous_response_usage(
         return {}
 
 
+def _can_retain_tier(row: Any, backend: str | None, turn_id: str | None) -> bool:
+    """A pending choice is usable for steering only within its own turn."""
+    if (
+        row is None
+        or not backend
+        or row["sticky_backend"] != backend
+        or row["backend"] != backend
+        or row["actual_backend"] not in (None, backend)
+        or row["capacity_blocked"]
+        or row["selected_tier"] == "yolo"
+    ):
+        return False
+    if row["turn_outcome"] == "pending":
+        if not turn_id or row["turn_id"] != turn_id or row["route_application_state"] != "pending":
+            return False
+    elif row["turn_outcome"] != "completed" or row["route_application_state"] != "applied":
+        return False
+    try:
+        codes = json.loads(row["reason_codes"])
+    except (TypeError, ValueError):
+        return False
+    return isinstance(codes, list) and (
+        (row["manual_override"] and ReasonCode.MANUAL_OVERRIDE.value in codes)
+        or ReasonCode.TIER_AFFINITY.value in codes
+    )
+
+
 def _effective_current_tier(
     config: AppConfig, model: str, provider: str, row: Any
 ) -> tuple[Tier, str]:
@@ -982,6 +1009,15 @@ def codex_user_prompt_submit(
                 config, store, session_id, payload.get("transcript_path")
             )
             agent_request_auto = agent_request is not None
+        retain_tier = (
+            config.enabled
+            and config.routing.keep_explicit_tier
+            and route_scope == "root"
+            and not (tier_override or requested_model or claude_profile or agent_request)
+            and not backend_override
+            and not (goal_id or wake_id or interrupted_route or failed_backends)
+            and _can_retain_tier(previous_route, sticky_backend, payload.get("turn_id"))
+        )
         # Spend affects API budget routing only while capacity management is enabled.
         daily_spend, monthly_spend = {}, {}
         if config.capacity.enabled:
@@ -1022,6 +1058,14 @@ def codex_user_prompt_submit(
             route_scope=route_scope,
             agent_id=agent_id,
             latest_prompt=routing_input,
+            retained_tier=Tier.parse(previous_route["selected_tier"]) if retain_tier else None,
+            retained_effort=(
+                previous_route["reasoning_effort"]
+                if retain_tier and previous_route["reasoning_effort_source"] in {
+                    "manual", "tier_affinity",
+                }
+                else None
+            ),
             sticky_backend=sticky_backend,
             explicit_backend=backend_override,
             requested_backend=requested_backend,
@@ -1442,7 +1486,10 @@ def codex_user_prompt_submit(
             specific["modelProvider"] = decision.model_provider
             # Codex drops the input when a required route is refused. An unpinned wake
             # continues on the thread's settings instead, with a visible route notice.
-            if decision.requested_model or explicit_route or (wake_id and not unpinned_wake):
+            if (
+                decision.requested_model or explicit_route or retain_tier
+                or (wake_id and not unpinned_wake)
+            ):
                 specific["requireAppliedRoute"] = True
             if wake_id and not bound_wake and payload.get("turn_id"):
                 from .waits import WaitError, record_wake_route_turn

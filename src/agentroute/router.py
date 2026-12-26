@@ -207,7 +207,25 @@ class Router:
         # Where an explicit YOLO choice came from. Without one, YOLO is never selected.
         yolo_opt_in: str | None = None
 
-        if manual:
+        retained = (
+            self.config.routing.keep_explicit_tier
+            and context.route_scope == "root"
+            and context.retained_tier in ORDINARY_TIERS
+            and bool(context.sticky_backend)
+            and not (manual or backend_override or override)
+        )
+        if retained:
+            # Apply the same tier policy as the original tag without rewriting the
+            # prompt or counting this reply as a second manual correction.
+            manual = True
+            proposed = context.retained_tier
+            confidence = 1.0
+            classification_source = "session_affinity"
+            contributions.append(ScoreContribution(
+                code=ReasonCode.TIER_AFFINITY, weight=0,
+                detail=f"retained explicit {proposed} tier on {context.sticky_backend}",
+            ))
+        elif manual:
             matching_tiers = (
                 [
                     name
@@ -1084,7 +1102,8 @@ class Router:
             else None
         )
         yolo_explicit_effort = reasoning_effort_override or yolo_carried_effort
-        selected_reasoning_effort = reasoning_effort_override or (
+        retained_effort = context.retained_effort if retained else None
+        selected_reasoning_effort = reasoning_effort_override or retained_effort or (
             (yolo_carried_effort or target.reasoning_effort)
             if proposed is Tier.YOLO
             else target.reasoning_effort
@@ -1113,6 +1132,8 @@ class Router:
             reasoning_effort_source = (
                 "manual"
                 if reasoning_effort_override
+                else "tier_affinity"
+                if retained_effort
                 else "yolo_preset"
                 if proposed is Tier.YOLO and not yolo_carried_effort
                 else "inheritance"
@@ -1423,8 +1444,8 @@ class Router:
             session_id=context.session_id,
             turn_id=context.turn_id,
             prompt_hash=digest,
-            manual_override=manual,
-            inherited=inherited,
+            manual_override=manual and not retained,
+            inherited=inherited or retained,
             switched=(
                 proposed != comparison_tier
                 or backend.codex_provider != context.current_model_provider

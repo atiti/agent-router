@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -1126,6 +1127,130 @@ def test_enabled_mode_emits_native_override_and_keeps_session_history(tmp_path, 
     )
     assert second["hookSpecificOutput"]["model"] == "gpt-6.2-sol"
     assert len(store.history("same-thread")) == 2
+
+
+@pytest.fixture
+def tier_config(monkeypatch):
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "test-key")
+    config = default_config()
+    config.enabled = True
+    config.routing.mode = "heuristic"
+    config.routing.classifier.enabled = False
+    config.backends["azure"].enabled = True
+    config.backends["azure"].base_url = "https://example.invalid/v1"
+    return config
+
+
+@pytest.mark.parametrize("tier", ["smart", "max"])
+def test_tier_retention_is_opt_in(tmp_path, tier_config, tier):
+    store = AuditStore(tmp_path / "audit.db")
+    invoke(tier_config, store, f"@azure @{tier} compare two palettes")
+    invoke(tier_config, store, "blue")
+    row = store.latest_route("same-thread")
+    assert row["backend"] == "azure"
+    assert row["selected_tier"] == "normal"
+
+
+@pytest.mark.parametrize("tier", ["smart", "max"])
+def test_retain_tier_during_steering_and_after_resume(tmp_path, tier_config, tier):
+    tier_config.routing.keep_explicit_tier = True
+    store = AuditStore(tmp_path / "audit.db")
+    first = invoke(tier_config, store, f"@azure @{tier} compare two palettes")
+    # A steer can arrive before the current turn has a completion receipt.
+    steer = invoke(tier_config, store, "blue")
+    assert steer["hookSpecificOutput"]["model"] == first["hookSpecificOutput"]["model"]
+    assert "stripPromptPrefixBytes" not in steer["hookSpecificOutput"]
+    row = store.latest_route("same-thread")
+    assert row["selected_tier"] == tier
+    assert row["inherited"] and not row["manual_override"]
+    assert row["classifier_status"] == "skipped"
+    assert "TIER_AFFINITY" in json.loads(row["reason_codes"])
+    assert row["prompt_hash"] == hashlib.sha256(b"blue").hexdigest()
+    with store.connection() as db:
+        db.execute(
+            "UPDATE routing_decisions SET route_application_state='applied', "
+            "actual_backend='azure', turn_outcome='completed' WHERE id=?", (row["id"],)
+        )
+    store = AuditStore(store.path)
+    invoke(tier_config, store, "Use the lighter shade.", turn_id="turn-2")
+    resumed = store.latest_route("same-thread")
+    assert resumed["selected_tier"] == tier
+    assert resumed["backend"] == "azure"
+
+
+def test_retain_tier_replacement_and_reset(tmp_path, tier_config):
+    tier_config.routing.keep_explicit_tier = True
+    store = AuditStore(tmp_path / "audit.db")
+    invoke(tier_config, store, "@azure @smart @high compare two palettes")
+    invoke(tier_config, store, "blue")
+    row = store.latest_route("same-thread")
+    assert row["reasoning_effort"] == "high"
+    assert row["reasoning_effort_source"] == "tier_affinity"
+    assert json.loads(row["selection_receipt"])["policy"]["reasoning_effort_source"] == (
+        "tier_affinity"
+    )
+    invoke(tier_config, store, "@max compare contrast")
+    invoke(tier_config, store, "blue")
+    row = store.latest_route("same-thread")
+    assert row["selected_tier"] == "max" and row["backend"] == "azure"
+    invoke(tier_config, store, "@auto start over")
+    assert store.route_preference("same-thread") is None
+    invoke(tier_config, store, "blue")
+    assert "TIER_AFFINITY" not in store.latest_route("same-thread")["reason_codes"]
+
+
+@pytest.mark.parametrize("change", ["@gpt compare", "@azure @model:gpt-6.2-sol compare"])
+def test_retain_tier_respects_new_provider_or_model(tmp_path, tier_config, change):
+    tier_config.routing.keep_explicit_tier = True
+    tier_config.backends["azure"].tiers["smart"].model = "gpt-6.2-sol"
+    store = AuditStore(tmp_path / "audit.db")
+    invoke(tier_config, store, "@azure @max compare two palettes")
+    invoke(tier_config, store, change)
+    row = store.latest_route("same-thread")
+    assert "TIER_AFFINITY" not in row["reason_codes"]
+    assert row["sticky_backend"] == change.split()[0][1:]
+    if "@model:" in change:
+        assert row["model"] == "gpt-6.2-sol"
+
+
+@pytest.mark.parametrize(
+    ("first", "turn", "state"),
+    [
+        ("@azure compare", "turn-1", "pending"),
+        ("@azure @max compare", "different-turn", "pending"),
+        ("@azure @max compare", "turn-1", "rejected"),
+        ("@azure @max compare", "turn-1", "not_requested"),
+    ],
+)
+def test_retain_tier_requires_eligible_choice(tmp_path, tier_config, first, turn, state):
+    tier_config.routing.keep_explicit_tier = True
+    store = AuditStore(tmp_path / "audit.db")
+    invoke(tier_config, store, first)
+    with store.connection() as db:
+        db.execute("UPDATE routing_decisions SET route_application_state=?", (state,))
+    invoke(tier_config, store, "blue", turn_id=turn)
+    assert "TIER_AFFINITY" not in store.latest_route("same-thread")["reason_codes"]
+
+
+def test_retain_tier_keeps_policy_cap(tmp_path, tier_config):
+    tier_config.routing.keep_explicit_tier = True
+    store = AuditStore(tmp_path / "audit.db")
+    invoke(tier_config, store, "@azure @max compare two palettes")
+    tier_config.policy.max_tier = "smart"
+    invoke(tier_config, store, "blue")
+    assert store.latest_route("same-thread")["selected_tier"] == "smart"
+
+
+def test_retain_tier_keeps_budget_checks(tmp_path, tier_config):
+    tier_config.routing.keep_explicit_tier = True
+    store = AuditStore(tmp_path / "audit.db")
+    invoke(tier_config, store, "@azure @smart compare two palettes")
+    tier_config.capacity.enabled = True
+    tier_config.backends["azure"].daily_budget_usd = 1
+    with patch("agentroute.hook.backend_spend", return_value=({"azure": 1.5}, {})):
+        output = invoke(tier_config, store, "blue")
+    assert output["continue"] is False
+    assert "daily budget" in output["stopReason"]
 
 
 def test_explicit_backend_is_sticky_and_directive_is_hidden_from_model(tmp_path, monkeypatch):

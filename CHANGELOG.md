@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Set `routing.keep_explicit_tier` to retain a chosen tier on a pinned provider
+  across untagged replies and steering. The default routing behavior is unchanged.
+
 - `agentroute wake` now reaches a thread that already has eight pending waits. It used to refuse the
   message. Up to eight undelivered messages can queue for a thread.
 

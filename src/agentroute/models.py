@@ -65,6 +65,7 @@ class ReasonCode(str, Enum):
     CONTINUATION_CAPABILITY_FLOOR = "CONTINUATION_CAPABILITY_FLOOR"
     RISK_FLOOR = "RISK_FLOOR"
     SESSION_AFFINITY = "SESSION_AFFINITY"
+    TIER_AFFINITY = "TIER_AFFINITY"
     PROVIDER_INHERITANCE = "PROVIDER_INHERITANCE"
     PROVIDER_SELECTION = "PROVIDER_SELECTION"
     PROVIDER_SELECTION_BLOCKED = "PROVIDER_SELECTION_BLOCKED"
@@ -118,6 +119,8 @@ class RouteContext(BaseModel):
     current_tier: Tier = Tier.NORMAL
     downgrade_streak: int = 0
     previous_task_tier: Tier | None = None
+    retained_tier: Tier | None = None
+    retained_effort: str | None = None
     # Source recorded when the previous route entered YOLO; continuation keeps YOLO
     # only when this is present, so stale session affinity cannot enroll a task.
     previous_yolo_opt_in: str | None = None
