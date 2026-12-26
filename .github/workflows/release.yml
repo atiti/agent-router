@@ -50,6 +50,11 @@ jobs:
 
   build:
     needs: draft
+    # A manual run from a branch builds and checks all platforms without a draft or upload.
+    if: >-
+      ${{ !cancelled() && github.repository == 'atiti/agent-router' &&
+      (needs.draft.result == 'success' ||
+      (github.event_name == 'workflow_dispatch' && needs.draft.result == 'skipped')) }}
     permissions:
       contents: write
       id-token: write
@@ -112,9 +117,11 @@ jobs:
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
         run: ./scripts/build_release_artifact.sh dist
       - uses: actions/attest@v4
+        if: startsWith(github.ref, 'refs/tags/v')
         with:
           subject-path: dist/*.tar.gz
       - name: Upload signed or attested payload to draft
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

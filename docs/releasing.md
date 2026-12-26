@@ -25,7 +25,10 @@ see [Maintaining the Codex fork](codex-fork.md).
    binary. The official frontend may be on a different release line; rebuild should warn and
    continue by default, so exercise Desktop and mobile-remote behavior rather than treating
    matching version strings as a protocol guarantee.
-6. Update the AgentRoute version and changelog, commit, and tag `vX.Y.Z`.
+6. Update the AgentRoute version and changelog and commit. When the runtime pin, installer or
+   release workflow changed since the last published release, dry-run the four platform builds first
+   with `gh workflow run release.yml --ref <branch>`. A branch run uploads and publishes nothing.
+7. Tag `vX.Y.Z`.
 
 Pushing a release tag on a commit already on `main` creates a draft GitHub Release. Each
 platform job uploads its archive and checksum directly to the draft. The publish job checks the

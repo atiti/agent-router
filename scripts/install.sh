@@ -108,9 +108,32 @@ if [ ! -x "$AGENTROUTE_BIN_DIR/codex-bin" ] \
         export AR="${AR:-/usr/bin/ar}" RANLIB="${RANLIB:-/usr/bin/ranlib}"
         export CARGO_TARGET_DIR="$AGENTROUTE_CODEX_TARGET" CARGO_INCREMENTAL=0
         export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
+        AGENTROUTE_RUST_TOOLCHAIN=
         if command -v rustup >/dev/null 2>&1; then
             AGENTROUTE_RUST_TOOLCHAIN=$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml)
             test -n "$AGENTROUTE_RUST_TOOLCHAIN"
+        fi
+        # The V8 crate's default download has no sandboxed prebuilt. Use the
+        # artifacts the pinned source publishes and verifies by checksum.
+        if [ -f ../scripts/codex_package/v8.py ]; then
+            if [ -n "$AGENTROUTE_RUST_TOOLCHAIN" ]; then
+                AGENTROUTE_RUST_HOST=$(rustup run --install "$AGENTROUTE_RUST_TOOLCHAIN" rustc -vV)
+            else
+                AGENTROUTE_RUST_HOST=$(rustc -vV)
+            fi
+            AGENTROUTE_RUST_HOST=$(printf '%s\n' "$AGENTROUTE_RUST_HOST" | sed -n 's/^host: //p')
+            AGENTROUTE_V8_ENV=$(CODEX_REPO_ROOT="$(cd .. && pwd)" \
+                PYTHONPATH="$(cd .. && pwd)/scripts" PYTHONDONTWRITEBYTECODE=1 \
+                "$AGENTROUTE_HOME_DIR/venv/bin/python" -c '
+import shlex, sys
+from codex_package.targets import TARGET_SPECS
+from codex_package.v8 import resolve_codex_v8_cargo_env
+for name, value in resolve_codex_v8_cargo_env(TARGET_SPECS[sys.argv[1]]).items():
+    print(f"export {name}={shlex.quote(value)}")
+' "$AGENTROUTE_RUST_HOST")
+            eval "$AGENTROUTE_V8_ENV"
+        fi
+        if [ -n "$AGENTROUTE_RUST_TOOLCHAIN" ]; then
             rustup run --install "$AGENTROUTE_RUST_TOOLCHAIN" cargo build \
                 --locked --profile "$AGENTROUTE_BUILD_PROFILE" "$@"
         else
