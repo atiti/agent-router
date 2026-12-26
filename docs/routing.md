@@ -196,7 +196,9 @@ This applies to ordinary user replies on the same provider after an applied
 turn or during that turn. A provider tag alone does not select a tier. A
 retained tier follows the same policy as a manual tier, including the policy
 cap and budget checks. Its audit reason is `TIER_AFFINITY`. Workers, goals,
-wakes, interrupted turns, direct model requests and YOLO keep their own rules.
+wakes, interrupted turns and YOLO keep their own rules. On a pinned provider,
+this option also retains a directly selected deployment and effort on plain
+replies. Selecting another provider, tier or model takes precedence.
 
 Short replies such as `ok do it` use the preceding task or its prior tier. An
 agent can also end a response with two visible lines requesting a new tier.

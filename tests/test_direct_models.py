@@ -408,3 +408,21 @@ def test_rejection_on_upgraded_database_does_not_change_prior_route(monkeypatch,
     assert store.latest()["turn_outcome"] == "rejected"
     invoke(config, store, "continue", turn_id="next")
     assert store.history("direct-session")[2]["turn_outcome"] == "superseded"
+
+
+def test_rejected_switch_preserves_explicit_model_on_plain_replies(monkeypatch, tmp_path):
+    config = configured(monkeypatch)
+    config.routing.keep_explicit_tier = True
+    config.backends["azure"].tiers["max"] = ModelTarget(model="gpt-6.3-astra")
+    store = AuditStore(tmp_path / "routes.db")
+    invoke(config, store, "@azure @astra @ultra compare two palettes", turn_id="one")
+    first = store.latest()
+    assert not invoke(config, store, "@model:missing blue", turn_id="one")["continue"]
+    for text in ["The second palette.", "Prefer a darker shade."]:
+        result = invoke(config, store, text, turn_id="one")["hookSpecificOutput"]
+        assert result["modelProvider"] == "agentroute-azure"
+        assert result["model"] == first["model"] == "gpt-6.3-astra"
+        assert result["reasoningEffort"] == "ultra"
+        assert "stripPromptPrefixBytes" not in result
+    invoke(config, store, "@auto reset", turn_id="two")
+    assert store.route_preference("direct-session") is None

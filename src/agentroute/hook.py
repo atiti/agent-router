@@ -810,13 +810,33 @@ def codex_user_prompt_submit(
             previous_tier = None
             previous_reasoning_effort = None
         inherited_yolo_model = False
+        # A family tag is a model choice, not a tier tag. Retain its exact
+        # deployment only under the existing opt-in and on its pinned source.
+        pinned_model = (
+            config.enabled
+            and config.routing.keep_explicit_tier
+            and route_scope == "root"
+            and not (wake_id or payload.get("goal_id"))
+            and previous_route is not None
+            and previous_route["sticky_backend"] == previous_route["backend"]
+            and previous_route["actual_backend"] in (None, previous_route["backend"])
+            and previous_route["selected_tier"] != "yolo"
+            and (
+                (previous_route["turn_outcome"] == "completed"
+                 and previous_route["route_application_state"] == "applied")
+                or (previous_route["turn_outcome"] == "pending"
+                    and previous_route["route_application_state"] == "pending"
+                    and bool(payload.get("turn_id"))
+                    and previous_route["turn_id"] == payload["turn_id"])
+            )
+        )
         if (
             requested_model is None
             and tier_override is None
             and backend_override is None
             and previous_route is not None
             and not previous_route["capacity_blocked"]
-            and continues_previous_task(routed_prompt)
+            and (continues_previous_task(routed_prompt) or pinned_model)
         ):
             previous_receipt = json.loads(previous_route["selection_receipt"] or "{}")
             explicit_model = previous_receipt.get("explicit_model") or {}
