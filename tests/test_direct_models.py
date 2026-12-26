@@ -453,3 +453,36 @@ def test_family_default_cannot_leak_across_account_catalogs(monkeypatch):
     assert resolve_model(config, "gpt", "luna").model == "extra-luna"
     with pytest.raises(DirectModelError, match="not available"):
         resolve_model(config, "gpt", "luna", "limited")
+
+
+@pytest.mark.parametrize("selector", ["@luna", "@model:gpt-6-luna", "@fast"])
+@pytest.mark.parametrize("effort,expected", [("low", "xhigh"), ("ultra", "ultra")])
+def test_gpt_profile_keeps_final_model_effort_floor(
+    monkeypatch, tmp_path, selector, effort, expected,
+):
+    from unittest.mock import patch
+
+    from agentroute.capacity import CapacityState
+    from agentroute.profiles import ProfileStatus, TurnProfileSelection
+
+    config = configured(monkeypatch)
+    config.backends["gpt"].tiers["fast"] = ModelTarget(model="gpt-6.1-terra")
+    luna = ModelTarget(model="gpt-6-luna", reasoning_effort="xhigh")
+    config.capacity.profiles["test"] = SubscriptionProfileConfig(tiers={"fast": luna})
+    status = ProfileStatus("test", str(tmp_path), 0, True, True, "hash",
+                           CapacityState("gpt", "healthy", "healthy"))
+    picked = TurnProfileSelection("test", status, status, False, "account_match", False)
+    store = AuditStore(tmp_path / "audit.db")
+    with patch("agentroute.hook.select_turn_profile", return_value=picked):
+        result = invoke(config, store, f"@gpt {selector} @{effort} sample")
+    assert result["continue"]
+    assert result["hookSpecificOutput"]["model"] == luna.model
+    assert result["hookSpecificOutput"]["reasoningEffort"] == expected
+    row = store.latest()
+    assert row["reasoning_effort"] == expected
+    receipt = json.loads(row["selection_receipt"])
+    assert receipt["selected"]["reasoning_effort"] == expected
+    assert receipt["policy"]["minimum_model_reasoning_effort"] == "xhigh"
+    assert receipt["policy"]["reasoning_effort_source"] == (
+        "model_floor" if effort == "low" else "manual"
+    )
