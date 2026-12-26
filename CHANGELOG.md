@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.5.98 — 2026-12-26
+
+This is the first published release since 0.5.96 and also includes the 0.5.97 changes below.
+
 - Set `routing.keep_explicit_tier` to retain a chosen tier on a pinned provider
   across untagged replies and steering. The default routing behavior is unchanged.
 
