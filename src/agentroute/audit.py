@@ -24,7 +24,7 @@ class AuditDatabaseBusy(sqlite3.OperationalError):
     """SQLite contention in the audit database after the wait budget ran out."""
 
 
-AUDIT_SCHEMA_VERSION = 1
+AUDIT_SCHEMA_VERSION = 2
 SCHEMA = (
     """
 CREATE TABLE IF NOT EXISTS routing_decisions (
@@ -200,7 +200,12 @@ class AuditStore:
                     return
                 # Serialize upgrades and recheck after acquiring the write lock.
                 connection.execute("BEGIN IMMEDIATE")
-                if connection.execute("PRAGMA user_version").fetchone()[0] >= AUDIT_SCHEMA_VERSION:
+                version = connection.execute("PRAGMA user_version").fetchone()[0]
+                if version >= AUDIT_SCHEMA_VERSION:
+                    return
+                if version == 1:
+                    # The existing columns suffice. Do not rewrite old audit receipts.
+                    self._install_route_trigger(connection)
                     return
                 for statement in SCHEMA:
                     connection.execute(statement)
@@ -276,6 +281,7 @@ class AuditStore:
                     "usage_status = 'missing' WHERE turn_outcome = 'pending' "
                     "AND turn_completed_at IS NULL AND EXISTS ("
                     "SELECT 1 FROM routing_decisions AS newer WHERE newer.id > old.id "
+                    "AND newer.turn_outcome != 'rejected' "
                     "AND newer.session_id = old.session_id "
                     "AND newer.route_scope = old.route_scope "
                     "AND (newer.agent_id = old.agent_id OR "
@@ -290,26 +296,32 @@ class AuditStore:
                     WHERE turn_outcome = 'pending' AND turn_completed_at IS NULL
                     """
                 )
-                connection.execute(
-                    """
-                    CREATE TRIGGER IF NOT EXISTS supersede_pending_routing_decisions
-                    AFTER INSERT ON routing_decisions
-                    BEGIN
-                        UPDATE routing_decisions
-                        SET turn_outcome = 'superseded',
-                            completion_source = COALESCE(completion_source, 'next_prompt'),
-                            usage_status = 'missing'
-                        WHERE session_id = NEW.session_id AND route_scope = NEW.route_scope
-                            AND agent_id IS NEW.agent_id AND id < NEW.id
-                            AND turn_outcome = 'pending' AND turn_completed_at IS NULL;
-                    END
-                    """
-                )
-                connection.execute(f"PRAGMA user_version = {AUDIT_SCHEMA_VERSION}")
+                self._install_route_trigger(connection)
         except sqlite3.OperationalError as error:
             # A sandboxed or read-only caller can still query an existing store.
             if "readonly" not in str(error).lower():
                 raise
+
+    @staticmethod
+    def _install_route_trigger(connection: sqlite3.Connection) -> None:
+        connection.execute("DROP TRIGGER IF EXISTS supersede_pending_routing_decisions")
+        connection.execute(
+            """
+            CREATE TRIGGER supersede_pending_routing_decisions
+            AFTER INSERT ON routing_decisions
+            WHEN NEW.turn_outcome != 'rejected'
+            BEGIN
+                UPDATE routing_decisions
+                SET turn_outcome = 'superseded',
+                    completion_source = COALESCE(completion_source, 'next_prompt'),
+                    usage_status = 'missing'
+                WHERE session_id = NEW.session_id AND route_scope = NEW.route_scope
+                    AND agent_id IS NEW.agent_id AND id < NEW.id
+                    AND turn_outcome = 'pending' AND turn_completed_at IS NULL;
+            END
+            """
+        )
+        connection.execute(f"PRAGMA user_version = {AUDIT_SCHEMA_VERSION}")
 
     @contextmanager
     def connection(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
@@ -369,12 +381,17 @@ class AuditStore:
             decision.selection_receipt, sort_keys=True, separators=(",", ":")
         )
         summary = self._task_summary(task_summary) if task_summary is not None else None
+        # Failed parsing is diagnostic only. It neither replaces the pending
+        # turn nor labels the previous automatic choice as a user correction.
+        rejected = application_state == "not_requested" and bool(
+            (decision.selection_receipt.get("explicit_model") or {}).get("rejection")
+        )
         with self.connection(write=True) as connection:
-            if decision.manual_override:
+            if decision.manual_override and not rejected:
                 previous = connection.execute(
                     "SELECT id, manual_override FROM routing_decisions "
                     "WHERE session_id = ? AND route_scope = ? AND agent_id IS ? "
-                    "ORDER BY id DESC LIMIT 1",
+                    "AND turn_outcome != 'rejected' ORDER BY id DESC LIMIT 1",
                     (decision.session_id, decision.route_scope, decision.agent_id),
                 ).fetchone()
                 if previous is not None and not previous["manual_override"]:
@@ -405,9 +422,10 @@ class AuditStore:
                     classifier_reason_hash, selection_receipt, selection_receipt_hash
                     ,capacity_status, capacity_detail, capacity_trigger,
                     capacity_requested_backend, capacity_account_id, capacity_blocked,
-                    route_application_state, task_summary
+                    route_application_state, task_summary, turn_outcome, usage_status
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?,
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 """,
@@ -469,6 +487,8 @@ class AuditStore:
                     int(decision.capacity_blocked),
                     application_state,
                     summary,
+                    "rejected" if rejected else "pending",
+                    "missing" if rejected else "pending",
                 ),
             )
             if goal_route is not None:
@@ -495,6 +515,7 @@ class AuditStore:
             row = connection.execute(
                 "SELECT id, created_at, turn_outcome, turn_completed_at, turn_duration_ms "
                 "FROM routing_decisions WHERE session_id = ? AND turn_id = ? "
+                "AND turn_outcome != 'rejected' "
                 f"AND route_scope = ? AND {agent_clause} ORDER BY id DESC LIMIT 1",
                 tuple(params),
             ).fetchone()
@@ -534,6 +555,7 @@ class AuditStore:
             connection.execute(
                 "UPDATE routing_decisions SET execution_receipt = ? WHERE id = ("
                 "SELECT id FROM routing_decisions WHERE session_id = ? AND turn_id = ? "
+                "AND turn_outcome != 'rejected' "
                 "AND route_scope = ? AND agent_id IS ? ORDER BY id DESC LIMIT 1)",
                 (json.dumps(receipt, sort_keys=True), session_id, turn_id, route_scope, agent_id),
             )
@@ -568,6 +590,7 @@ class AuditStore:
                 "route_application_state, route_application_reason, actual_backend, "
                 "actual_model_provider, actual_model, actual_reasoning_effort "
                 "FROM routing_decisions WHERE session_id = ? AND turn_id = ? "
+                "AND turn_outcome != 'rejected' "
                 f"{scope_clause} ORDER BY id DESC LIMIT 1",
                 tuple(params),
             ).fetchone()
@@ -802,7 +825,7 @@ class AuditStore:
     def latest_route(
         self, session_id: str, route_scope: str = "root", agent_id: str | None = None
     ) -> sqlite3.Row | None:
-        """Return the latest decision for one root or subagent route."""
+        """Return the last route, excluding selector errors. History retains all attempts."""
         return self._latest_for_route(session_id, route_scope, agent_id)
 
     def history(self, session_id: str | None = None, limit: int = 20) -> list[sqlite3.Row]:
@@ -871,7 +894,7 @@ class AuditStore:
             return connection.execute(
                 "SELECT * FROM routing_decisions "
                 f"WHERE session_id = ? AND route_scope = ? AND {predicate} "
-                "ORDER BY id DESC LIMIT 1",
+                "AND turn_outcome != 'rejected' ORDER BY id DESC LIMIT 1",
                 params,
             ).fetchone()
 
@@ -952,7 +975,7 @@ class AuditStore:
             row = connection.execute(
                 "SELECT sticky_backend FROM routing_decisions "
                 f"WHERE session_id = ? AND route_scope = ? AND {predicate} "
-                "ORDER BY id DESC LIMIT 1",
+                "AND turn_outcome != 'rejected' ORDER BY id DESC LIMIT 1",
                 params,
             ).fetchone()
         return str(row["sticky_backend"]) if row and row["sticky_backend"] else None
@@ -1002,7 +1025,7 @@ class AuditStore:
             row = connection.execute(
                 "SELECT strip_provider_state FROM routing_decisions "
                 f"WHERE session_id = ? AND route_scope = ? AND {predicate} "
-                "ORDER BY id DESC LIMIT 1",
+                "AND turn_outcome != 'rejected' ORDER BY id DESC LIMIT 1",
                 params,
             ).fetchone()
         return bool(row and row["strip_provider_state"])

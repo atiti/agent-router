@@ -52,12 +52,15 @@ def resolve_model(
         profile = (
             config.capacity.profiles.get(profile_name or "") if backend_name == "gpt" else None
         )
-        tier_models = {
-            (profile.target(Tier.parse(name), target) if profile else target).model
+        # A different version configured only for the opt-in YOLO tier must
+        # not make a unique ordinary family ambiguous. Keep exact IDs above.
+        tiers = {
+            name: (profile.target(Tier.parse(name), target) if profile else target).model
             for name, target in backend.tiers.items()
         }
-        configured = [model for model in matches if model in tier_models]
-        matches = configured or matches
+        ordinary = {model for name, model in tiers.items() if name != str(Tier.YOLO)}
+        configured = [model for model in matches if model in tiers.values()]
+        matches = [model for model in configured if model in ordinary] or configured or matches
         if len(matches) == 1:
             return models[matches[0]]
         if matches:

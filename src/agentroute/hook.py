@@ -1725,7 +1725,7 @@ def codex_user_prompt_submit(
             (store or AuditStore()).record(rejected, Tier.NORMAL, application_state="not_requested")
         except Exception:
             pass  # Explicit rejection stays fail-closed even if audit is unavailable.
-        json.dump({"continue": False, "stopReason": str(error), "systemMessage": str(error)}, sink)
+        json.dump({"continue": False, "stopReason": str(error)}, sink)
         sink.write("\n")
         return 0
     except Exception as error:  # Hooks must not make Codex unusable.

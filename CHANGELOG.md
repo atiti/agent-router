@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A family selector now prefers a unique ordinary tier deployment over a
+  YOLO-only version. Rejected model selectors keep the previous route and
+  no longer consume the completion receipt of a running turn.
+
 ## 0.5.100 — 2026-12-26
 
 - Set `routing.keep_explicit_provider` to keep a typed provider choice on delegated tasks that
