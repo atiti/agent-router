@@ -478,6 +478,17 @@ def _previous_response_usage(
         return {}
 
 
+def _explicit_provider(row: Any) -> str | None:
+    """Return the provider the user typed, while that root route still holds it."""
+    if row is None or row["route_application_state"] == "rejected":
+        return None
+    try:
+        chosen = json.loads(row["selection_receipt"] or "{}").get("explicit_provider")
+    except (TypeError, ValueError, AttributeError):
+        return None
+    return chosen if chosen and row["sticky_backend"] == chosen else None
+
+
 def _can_retain_tier(row: Any, backend: str | None, turn_id: str | None) -> bool:
     """A pending choice is usable for steering only within its own turn."""
     if (
@@ -746,6 +757,8 @@ def codex_user_prompt_submit(
             claude_profile,
             routed_prompt,
         ) = model_route_overrides(prompt, config.backends)
+        # Only a provider the user typed counts as a deliberate choice for delegation.
+        typed_backend = backend_override or ("claude" if claude_profile else None)
         explicit_route = bool(
             backend_override or claude_profile or (tier_override and tier_override != "auto")
             or requested_model or reasoning_effort_override
@@ -975,6 +988,34 @@ def codex_user_prompt_submit(
             inherited_backend = None
         elif backend_override:
             sticky_backend = backend_override
+        # An unqualified child keeps the root's typed provider only when its sender is
+        # on that provider, so nested or concurrent workers elsewhere are unaffected.
+        parent_choice = None
+        if (
+            config.enabled
+            and config.routing.keep_explicit_provider
+            and route_scope == "subagent"
+            and not (tier_override == "auto" or backend_override or requested_backend)
+            and not (spawn_model_explicit or requested_model or claude_profile)
+            and sticky_backend is None
+        ):
+            chosen = _explicit_provider(store.latest_route(session_id))
+            sender = str(
+                payload.get("inherited_model_provider")
+                or payload.get("model_provider", "openai")
+            )
+            # A child that already ran elsewhere without being bound made its own
+            # choice, for example a qualified model at spawn. Leave it there.
+            own_route = bool(
+                previous_route is not None
+                and previous_route["backend"] != chosen
+                and "inherited_provider_choice" not in (previous_route["selection_receipt"] or "")
+            )
+            if (
+                chosen and not own_route
+                and _backend_for_model_provider(config, sender) == chosen
+            ):
+                parent_choice = requested_backend = chosen
         if (
             requested_model is None
             and spawn_model_explicit
@@ -1069,6 +1110,7 @@ def codex_user_prompt_submit(
             sticky_backend=sticky_backend,
             explicit_backend=backend_override,
             requested_backend=requested_backend,
+            requested_backend_inherited=parent_choice is not None,
             requested_reasoning_effort=reasoning_effort_override,
             requested_model=requested_model,
             inherited_yolo_model=inherited_yolo_model,
@@ -1349,6 +1391,14 @@ def codex_user_prompt_submit(
                 and claude_profile != current_claude_profile
             )
         )
+        if parent_choice:
+            # Re-read the root's choice on every child turn, so @auto there releases it.
+            decision.sticky_backend = None
+            decision.selection_receipt["inherited_provider_choice"] = parent_choice
+        elif config.routing.keep_explicit_provider and route_scope == "root":
+            chosen = typed_backend or _explicit_provider(previous_route)
+            if chosen and tier_override != "auto" and decision.sticky_backend == chosen:
+                decision.selection_receipt["explicit_provider"] = chosen
         # @auto clears affinity even though the router's ordinary backend choice may be GPT.
         if tier_override == "auto":
             decision.sticky_backend = None
@@ -1487,7 +1537,7 @@ def codex_user_prompt_submit(
             # Codex drops the input when a required route is refused. An unpinned wake
             # continues on the thread's settings instead, with a visible route notice.
             if (
-                decision.requested_model or explicit_route or retain_tier
+                decision.requested_model or explicit_route or retain_tier or parent_choice
                 or (wake_id and not unpinned_wake)
             ):
                 specific["requireAppliedRoute"] = True

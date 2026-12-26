@@ -217,6 +217,20 @@ this situation. In the current source, an explicit provider, model, effort or
 tier request stops with an explanation. Ordinary untagged turns still defer
 to Codex.
 
+### Keep your chosen provider for delegated work
+
+Set `keep_explicit_provider: true` under `routing`. The default is off. After you
+type a provider tag such as `@azure`, a child without its own choice stays on
+that provider, including under adaptive selection. This applies while the agent
+that spawns it is on the same provider.
+
+A child with its own provider, backend or model keeps that choice. Limits still
+apply: if the chosen provider is unavailable or over budget, the child is
+stopped and AgentRoute does not substitute another. `@auto` or a new provider tag
+on the parent ends the old binding for later child turns. Automatic provider
+selections never bind children. Enable the setting before typing the tag. The
+audit reason is `PROVIDER_AFFINITY`.
+
 ### Send a subtask to a different provider
 
 A child gets a separate routing decision before its first model call. It

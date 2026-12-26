@@ -67,6 +67,7 @@ class ReasonCode(str, Enum):
     SESSION_AFFINITY = "SESSION_AFFINITY"
     TIER_AFFINITY = "TIER_AFFINITY"
     PROVIDER_INHERITANCE = "PROVIDER_INHERITANCE"
+    PROVIDER_AFFINITY = "PROVIDER_AFFINITY"
     PROVIDER_SELECTION = "PROVIDER_SELECTION"
     PROVIDER_SELECTION_BLOCKED = "PROVIDER_SELECTION_BLOCKED"
     DOWNGRADE_HYSTERESIS = "DOWNGRADE_HYSTERESIS"
@@ -107,6 +108,8 @@ class RouteContext(BaseModel):
     sticky_backend: str | None = None
     explicit_backend: str | None = None
     requested_backend: str | None = None
+    # The requested backend came from the user's typed choice on the root task.
+    requested_backend_inherited: bool = False
     requested_reasoning_effort: str | None = None
     requested_model: str | None = None
     spawn_model_explicit: bool = False
