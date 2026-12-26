@@ -3144,13 +3144,20 @@ def test_bound_child_reports_unavailable_provider(tmp_path, adaptive_config, mon
     assert row["capacity_blocked"]
 
 
-def test_child_with_own_qualified_model_is_not_moved_on_followup(tmp_path, adaptive_config):
+def test_child_with_own_qualified_model_is_not_moved_on_followup(
+    tmp_path, adaptive_config, monkeypatch
+):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    adaptive_config.backends["deepseek"].enabled = True
+    model = adaptive_config.backends["deepseek"].tiers["fast"].model
     store = AuditStore(tmp_path / "audit.db")
     invoke(adaptive_config, store, "@azure compare two palettes")
     _, first = spawn(
-        adaptive_config, store, model="gpt-5.6-terra", spawn_model_explicit=True,
-        model_provider="openai",
+        adaptive_config, store, model=model, spawn_model_explicit=True,
+        model_provider="agentroute-deepseek",
     )
-    assert first["backend"] == "gpt"
-    _, followup = spawn(adaptive_config, store, turn_id="child-turn-2", model_provider="openai")
+    assert first["backend"] == "deepseek"
+    _, followup = spawn(
+        adaptive_config, store, turn_id="child-turn-2", model_provider="agentroute-deepseek"
+    )
     assert "PROVIDER_AFFINITY" not in followup["reason_codes"]
