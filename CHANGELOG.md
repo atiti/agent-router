@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.5.100 — 2026-12-26
+
+- Set `routing.keep_explicit_provider` to keep a typed provider choice on delegated tasks that
+  make no choice of their own. The default routing behavior is unchanged.
+
 ## 0.5.99 — 2026-12-26
 
 This is the first published release since 0.5.96 and also includes the 0.5.98 and 0.5.97 changes

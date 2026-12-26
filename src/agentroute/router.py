@@ -693,6 +693,12 @@ class Router:
         elif context.requested_backend:
             contributions.append(
                 ScoreContribution(
+                    code=ReasonCode.PROVIDER_AFFINITY,
+                    weight=0,
+                    detail=f"child kept the task's explicit {context.requested_backend} provider",
+                )
+                if context.requested_backend_inherited
+                else ScoreContribution(
                     code=ReasonCode.SPAWN_BACKEND_OVERRIDE,
                     weight=0,
                     detail=f"explicit child {context.requested_backend} backend override",
@@ -889,7 +895,10 @@ class Router:
             capacity_trigger = "spawn_backend_unavailable"
             capacity_requested_backend = unavailable_requested_backend
             capacity_detail = (
-                f"explicit child backend {unavailable_requested_backend} is unavailable. "
+                f"{unavailable_requested_backend}, chosen for this task, is unavailable. "
+                "Choose another provider or @auto on the parent task."
+                if context.requested_backend_inherited
+                else f"explicit child backend {unavailable_requested_backend} is unavailable. "
                 "Choose a configured, ready backend or omit backend to inherit the parent."
             )
             contributions.append(

@@ -3072,3 +3072,85 @@ def test_custom_backend_without_transcript_does_not_run_previous_model(tmp_path)
     payload = {"session_id": "same-thread", "prompt": "@ollama continue"}
     codex_user_prompt_submit(io.StringIO(json.dumps(payload)), sink, config=config)
     assert json.loads(sink.getvalue())["continue"] is False
+
+
+@pytest.fixture
+def adaptive_config(tier_config):
+    tier_config.routing.provider_selection.mode = "adaptive"
+    tier_config.routing.provider_selection.candidates = ["gpt", "azure"]
+    tier_config.routing.keep_explicit_provider = True
+    return tier_config
+
+
+def spawn(config, store, **kwargs):
+    kwargs.setdefault("model_provider", "agentroute-azure")
+    kwargs.setdefault("inherited_model_provider", "agentroute-azure")
+    output = invoke(
+        config, store, kwargs.pop("prompt", "Review the retry tests"),
+        flat_agent_id=kwargs.pop("agent", "child-1"), flat_agent_type="worker", **kwargs,
+    )
+    return output, store.latest_route("same-thread", "subagent", "child-1")
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_child_keeps_typed_provider_only_when_enabled(tmp_path, adaptive_config, enabled):
+    adaptive_config.routing.keep_explicit_provider = enabled
+    store = AuditStore(tmp_path / "audit.db")
+    invoke(adaptive_config, store, "@azure @smart compare two palettes")
+    for turn in ("child-turn-1", "child-turn-2"):
+        output, row = spawn(adaptive_config, store, turn_id=turn)
+        assert ("PROVIDER_AFFINITY" in row["reason_codes"]) is enabled
+        if enabled:
+            assert row["backend"] == "azure" and row["sticky_backend"] is None
+            assert output["hookSpecificOutput"]["requireAppliedRoute"] is True
+
+
+def test_child_choice_survives_untagged_replies_and_auto_releases_it(tmp_path, adaptive_config):
+    store = AuditStore(tmp_path / "audit.db")
+    invoke(adaptive_config, store, "@azure compare two palettes")
+    invoke(adaptive_config, store, "blue")
+    assert spawn(adaptive_config, store)[1]["backend"] == "azure"
+    invoke(adaptive_config, store, "@auto start over")
+    assert "PROVIDER_AFFINITY" not in spawn(adaptive_config, store)[1]["reason_codes"]
+
+
+@pytest.mark.parametrize("child", [
+    {"requested_backend": "gpt"},
+    {"prompt": "@gpt review"},
+    {"spawn_model_explicit": True},
+    {"model_provider": "openai", "inherited_model_provider": "openai"},
+])
+def test_child_own_choice_or_other_sender_is_not_bound(tmp_path, adaptive_config, child):
+    store = AuditStore(tmp_path / "audit.db")
+    invoke(adaptive_config, store, "@azure compare two palettes")
+    assert "PROVIDER_AFFINITY" not in spawn(adaptive_config, store, **child)[1]["reason_codes"]
+
+
+def test_automatic_parent_selection_does_not_bind_child(tmp_path, adaptive_config):
+    store = AuditStore(tmp_path / "audit.db")
+    invoke(adaptive_config, store, "compare two palettes")
+    _, row = spawn(
+        adaptive_config, store, model_provider="openai", inherited_model_provider="openai"
+    )
+    assert "PROVIDER_AFFINITY" not in row["reason_codes"]
+
+
+def test_bound_child_reports_unavailable_provider(tmp_path, adaptive_config, monkeypatch):
+    store = AuditStore(tmp_path / "audit.db")
+    invoke(adaptive_config, store, "@azure compare two palettes")
+    monkeypatch.delenv("AZURE_OPENAI_API_KEY")
+    output, row = spawn(adaptive_config, store)
+    assert output["continue"] is False and "chosen for this task" in output["stopReason"]
+    assert row["capacity_blocked"]
+
+
+def test_child_with_own_qualified_model_is_not_moved_on_followup(tmp_path, adaptive_config):
+    store = AuditStore(tmp_path / "audit.db")
+    invoke(adaptive_config, store, "@azure compare two palettes")
+    _, first = spawn(
+        adaptive_config, store, model="gpt-5.6-terra", spawn_model_explicit=True,
+        model_provider="openai",
+    )
+    assert first["backend"] == "gpt"
+    _, followup = spawn(adaptive_config, store, turn_id="child-turn-2", model_provider="openai")
+    assert "PROVIDER_AFFINITY" not in followup["reason_codes"]
