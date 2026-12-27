@@ -975,3 +975,91 @@ def test_default_context_window_upgrade_keeps_operator_choices():
     assert upgraded.capabilities.models["grok-4.7"].context_window == 450000
     assert upgraded.capabilities.models["grok-4.7-build-fast"].context_window == 450000
     assert upgraded.capabilities.models["grok-4.5"].context_window == 128000
+
+
+def test_health_and_models_do_not_start_cli_and_version_timeout_is_recoverable(monkeypatch):
+    import threading
+    import urllib.error
+    import urllib.request
+    from unittest.mock import Mock
+
+    from agentroute import grok_bridge
+
+    lookup = Mock(side_effect=[subprocess.TimeoutExpired("grok", 10), "1.0.70"])
+    credential = GrokCredential("grok")
+    monkeypatch.setattr(credential, "version", lookup)
+    monkeypatch.setattr(grok_bridge, "read_managed_credential", lambda *_: None)
+    with grok_bridge.GrokServer(0, credential) as server:
+        runner = threading.Thread(target=server.serve_forever, daemon=True)
+        runner.start()
+        base = f"http://127.0.0.1:{server.server_port}"
+        try:
+            for path in ("/healthz", "/v1/models"):
+                with urllib.request.urlopen(base + path, timeout=2) as response:
+                    assert response.status == 200
+            lookup.assert_not_called()
+            with pytest.raises(urllib.error.HTTPError) as failed:
+                urllib.request.urlopen(base + "/usage", timeout=2)
+            assert failed.value.code == 503
+            assert server.cli_version == "1.0.70"
+            assert server.cli_version == "1.0.70"
+            assert lookup.call_count == 2
+        finally:
+            server.shutdown()
+            runner.join(timeout=2)
+
+
+def test_grok_simultaneous_version_lookups_share_one_call(monkeypatch):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest.mock import Mock
+
+    from agentroute import grok_bridge
+
+    lookup = Mock(side_effect=lambda: (time.sleep(0.05), "1.2.3")[1])
+    credential = GrokCredential("grok")
+    monkeypatch.setattr(credential, "version", lookup)
+    monkeypatch.setattr(grok_bridge, "read_managed_credential", lambda *_: None)
+    with grok_bridge.GrokServer(0, credential) as server, ThreadPoolExecutor(6) as pool:
+        lookup.assert_not_called()
+        assert list(pool.map(lambda _: server.cli_version, range(6))) == ["1.2.3"] * 6
+        lookup.assert_called_once_with()
+
+
+@pytest.mark.parametrize("port", [None, 9111])
+def test_grok_status_uses_one_startup_budget(tmp_path, monkeypatch, port, capsys):
+    from unittest.mock import Mock
+
+    from agentroute import bridge_service, grok_cli
+    from agentroute.bridge_service import BridgeHealth
+
+    unit = tmp_path / "grok.service"
+    unit.write_text("ExecStart=agentroute grok serve --port 9001\n")
+    monkeypatch.setattr(grok_cli, "unit_path", lambda: unit)
+    monkeypatch.setattr(grok_cli.platform, "system", lambda: "Linux")
+    clock = Mock()
+    clock.monotonic.side_effect = [0.0, 7.5, 7.75]
+    monkeypatch.setattr(bridge_service, "time", clock)
+    probe = Mock(side_effect=[
+        BridgeHealth("unreachable", "starting"),
+        BridgeHealth("healthy", "ready", {"provider": "grok"}),
+    ])
+    monkeypatch.setattr(bridge_service, "probe_health", probe)
+    grok_cli.status(port)
+    assert json.loads(capsys.readouterr().out)["status"] == "healthy"
+    first, second = probe.call_args_list
+    assert first.args[0] == second.args[0] == (port or 9001)
+    assert first.kwargs["response_timeout"] == 8
+    assert second.kwargs["response_timeout"] == 0.25
+
+
+def test_grok_status_rejects_non_object_health_payload(monkeypatch, tmp_path):
+    import typer
+
+    from agentroute import grok_cli
+
+    monkeypatch.setattr(grok_cli, "unit_path", lambda: tmp_path / "absent")
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **kw: BytesIO(b'["grok"]'))
+    with pytest.raises(typer.Exit) as result:
+        grok_cli.status()
+    assert result.value.exit_code == 1
