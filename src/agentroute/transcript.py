@@ -124,3 +124,52 @@ def turn_token_usage(transcript_path: object, turn_id: object) -> dict[str, int]
             and value >= 0
         }
     return None
+
+
+def refused_model_switch(path: object, session: str, turn: str, provider: str, model: str) -> bool:
+    """Match the native refusal notice and terminal event of the same unsent turn."""
+    if not isinstance(path, str) or not path or not turn:
+        return False
+    try:
+        with Path(path).open("rb") as stream:
+            stream.seek(0, 2)
+            offset = max(0, stream.tell() - MAX_TRANSCRIPT_TAIL_BYTES)
+            stream.seek(offset)
+            if offset:
+                stream.readline(MAX_TRANSCRIPT_TAIL_BYTES)
+            data = stream.read(MAX_TRANSCRIPT_TAIL_BYTES)
+    except (OSError, ValueError):
+        return False
+    prefix = (
+        f"◆ MODEL ROUTE NOT APPLIED · requested {provider}/{model} · "
+        "current turn settings kept · "
+    )
+    ended = False
+    for line in reversed(data.splitlines()):
+        try:
+            event = json.loads(line)
+        except (ValueError, UnicodeError):
+            return False
+        if not isinstance(event, dict) or event.get("type") != "event_msg":
+            continue
+        row = event.get("payload")
+        if not isinstance(row, dict) or row.get("turn_id") != turn:
+            continue
+        if row.get("type") == "task_complete":
+            if row.get("error") or row.get("last_agent_message"):
+                return False
+            ended = True
+        if row.get("type") != "item_completed" or not ended:
+            continue
+        item = row.get("item")
+        if not isinstance(item, dict) or item.get("id") != f"agentroute-route-{turn}":
+            continue
+        content = item.get("content")
+        return (
+            row.get("thread_id") == session
+            and item.get("type") == "AgentMessage" and item.get("phase") == "commentary"
+            and isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict)
+            and content[0].get("type") == "Text"
+            and str(content[0].get("text", "")).startswith(prefix)
+        )
+    return False

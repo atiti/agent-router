@@ -818,6 +818,34 @@ def codex_user_prompt_submit(
             and not previous_route["capacity_blocked"]
             and continues_previous_task(routed_prompt)
         ):
+            # A required switch can end before Stop runs. Only a matching native
+            # refusal and a confirmed same-provider predecessor can restore it.
+            if (
+                route_scope == "root" and not (wake_id or payload.get("goal_id"))
+                and previous_route["turn_outcome"] == "pending"
+                and previous_route["route_application_state"] == "pending"
+                and payload.get("turn_id") and previous_route["turn_id"] != payload["turn_id"]
+                and previous_route["model_provider"] == payload.get("model_provider")
+                and previous_route["model"] != current_model
+                and previous_tier is not Tier.YOLO and previous_route["manual_override"]
+            ):
+                from .transcript import refused_model_switch
+
+                if refused_model_switch(
+                    checkpoint_path, session_id, previous_route["turn_id"],
+                    previous_route["model_provider"], previous_route["model"],
+                ):
+                    prior = store.confirmed_predecessor(session_id, previous_route["id"])
+                    if (
+                        prior is not None and prior["actual_model"] == current_model
+                        and prior["actual_model_provider"] == payload["model_provider"]
+                        and prior["backend"] == previous_route["backend"]
+                        and prior["selected_tier"] != "yolo"
+                    ):
+                        previous_route = prior
+                        previous_tier = current_tier = Tier.parse(prior["selected_tier"])
+                        current_tier_source = "matching_applied_route"
+                        previous_reasoning_effort = prior["reasoning_effort"]
             previous_receipt = json.loads(previous_route["selection_receipt"] or "{}")
             explicit_model = previous_receipt.get("explicit_model") or {}
             if explicit_model.get("requested") and not explicit_model.get("rejection"):

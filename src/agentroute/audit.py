@@ -1006,6 +1006,25 @@ class AuditStore:
                     return False
         return False
 
+    def confirmed_predecessor(self, session_id: str, pending_id: int) -> sqlite3.Row | None:
+        """Never skip a reset or a newer decision to find a preferred route."""
+        with self.connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM routing_decisions WHERE session_id=? AND route_scope='root' "
+                "AND agent_id IS NULL AND turn_outcome!='rejected' ORDER BY id DESC LIMIT 2",
+                (session_id,),
+            ).fetchall()
+        if len(rows) != 2 or rows[0]["id"] != pending_id:
+            return None
+        prior = rows[1]
+        if (
+            prior["turn_outcome"] == "completed" and prior["route_application_state"] == "applied"
+            and not prior["capacity_blocked"] and prior["sticky_backend"] == prior["backend"]
+            and prior["actual_backend"] in (None, prior["backend"])
+        ):
+            return prior
+        return None
+
     def previous_backend(
         self, session_id: str, route_scope: str = "root", agent_id: str | None = None
     ) -> str | None:
