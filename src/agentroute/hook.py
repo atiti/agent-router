@@ -8,7 +8,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 from typing import Any, TextIO
 
-from . import __version__
+from . import __version__, providers
 from .audit import AuditDatabaseBusy, AuditStore
 from .bridge_service import service_credential
 from .capacity import backend_spend, fallback_chain, local_time_description, subscription_state
@@ -1379,6 +1379,19 @@ def codex_user_prompt_submit(
             prior_model_choice = prior_receipt.get("explicit_model")
             if prior_model_choice and not prior_model_choice.get("rejection"):
                 decision.selection_receipt["explicit_model"] = prior_model_choice
+        if (
+            config.enabled and not decision.capacity_blocked and not wake_id
+            and (decision.requested_model or explicit_route or requested_backend)
+            and providers.review_settings_conflict(current_model, decision.model)
+        ):
+            # A new audit decision would supersede the pending turn being steered.
+            message = (
+                f"{decision.model} needs different tool review settings. "
+                "Start a new thread with that model selected or keep the current model."
+            )
+            json.dump({"continue": False, "stopReason": message}, sink)
+            sink.write("\n")
+            return 0
         decision.strip_provider_state = (
             store.provider_state_is_mixed(session_id, route_scope, agent_id)
             or decision.model_provider != context.current_model_provider

@@ -128,6 +128,70 @@ def test_ambiguous_model_family_requires_exact_id(monkeypatch):
         resolve_model(config, "azure", "sol")
 
 
+def review_catalog(monkeypatch, tmp_path):
+    from agentroute.providers import _launch_model_catalog_path
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setenv("AGENTROUTE_RUNTIME_BUILD_ID", "a" * 40 + "-provider-routing-v81")
+    path = tmp_path / "config.toml"
+    catalog = _launch_model_catalog_path(path)
+    path.write_text(f"model_catalog_json = {json.dumps(str(catalog))}\n")
+    return catalog, [
+        {"slug": "gpt-6.1-sol", "node_repl_auto_review_required": True},
+        {"slug": "gpt-6.1-terra", "node_repl_auto_review_required": False},
+    ]
+
+
+@pytest.mark.parametrize("command", ["@terra", "@model:gpt-6.1-terra", "@fast"])
+@pytest.mark.parametrize("required", [True, False])
+def test_incompatible_review_preserves_pending_route(monkeypatch, tmp_path, command, required):
+    config = configured(monkeypatch)
+    config.backends["azure"].tiers["fast"] = ModelTarget(model="gpt-6.1-terra")
+    catalog, rows = review_catalog(monkeypatch, tmp_path)
+    rows[0]["node_repl_auto_review_required"] = required
+    rows[1]["node_repl_auto_review_required"] = not required
+    catalog.write_text(json.dumps({"models": rows}))
+    store = AuditStore(tmp_path / "audit.db")
+    assert invoke(config, store, "@azure @normal sample", turn_id="same")["continue"]
+    previous = dict(store.latest_route("direct-session"))
+    assert previous["turn_outcome"] == "pending"
+    assert previous["sticky_backend"] == "azure"
+    stopped = invoke(config, store, f"@azure {command} sample", turn_id="same")
+    assert stopped["continue"] is False
+    assert "tool review" in stopped["stopReason"]
+    assert "hookSpecificOutput" not in stopped
+    assert dict(store.latest_route("direct-session")) == previous
+    assert len(store.history("direct-session")) == 1
+    assert invoke(config, store, f"@azure {command} sample", model="gpt-6.1-terra")["continue"]
+
+
+@pytest.mark.parametrize("case", [
+    "same", "missing", "duplicate", "invalid", "guardian", "unmanaged", "malformed", "absent",
+])
+def test_compatible_or_uncertain_review_defers_to_codex(monkeypatch, tmp_path, case):
+    config = configured(monkeypatch)
+    catalog, rows = review_catalog(monkeypatch, tmp_path)
+    if case == "same":
+        rows[1]["node_repl_auto_review_required"] = True
+    elif case == "missing":
+        rows[1].pop("node_repl_auto_review_required")
+    elif case == "duplicate":
+        rows.append(rows[1])
+    elif case == "invalid":
+        rows[1]["node_repl_auto_review_required"] = 0
+    elif case == "guardian":
+        rows[0]["guardian"] = {}
+    elif case == "unmanaged":
+        (tmp_path / "config.toml").write_text('model_catalog_json = "custom.json"\n')
+        (tmp_path / "custom.json").write_text(json.dumps({"models": rows}))
+    if case != "absent":
+        catalog.write_text("{" if case == "malformed" else json.dumps({"models": rows}))
+    output = invoke(config, AuditStore(tmp_path / "audit.db"), "@azure @terra sample")
+    assert output["continue"]
+    assert output["hookSpecificOutput"]["model"] == "gpt-6.1-terra"
+    assert output["hookSpecificOutput"]["requireAppliedRoute"] is True
+
+
 def test_selected_gpt_profile_cannot_use_another_profiles_declared_model(monkeypatch):
     config = configured(monkeypatch)
     config.capacity.profiles = {

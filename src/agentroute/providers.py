@@ -621,6 +621,37 @@ def _write_model_catalog(
     return path
 
 
+def review_settings_conflict(current: str, destination: str) -> bool:
+    """Detect incompatible legacy tool review flags in the active managed catalog.
+
+    Native review remains authoritative for custom catalogs, Guardian policies
+    and any ambiguous or missing metadata.
+    """
+    if not current or not destination or current == destination:
+        return False
+    path = codex_home() / "config.toml"
+    try:
+        configured = tomllib.loads(path.read_text(encoding="utf-8")).get("model_catalog_json")
+        catalog = _launch_model_catalog_path(path)
+        if not isinstance(configured, str) or path.parent / configured != catalog:
+            return False
+        rows = json.loads(catalog.read_text(encoding="utf-8"))["models"]
+        if not isinstance(rows, list):
+            return False
+        flags = {}
+        for row in rows:
+            slug = row["slug"]
+            if slug not in (current, destination):
+                continue
+            flag = row.get("node_repl_auto_review_required")
+            if slug in flags or row.get("guardian") is not None or not isinstance(flag, bool):
+                return False
+            flags[slug] = flag
+        return len(flags) == 2 and flags[current] != flags[destination]
+    except (OSError, KeyError, ValueError, TypeError):
+        return False
+
+
 def refresh_launch_catalog(config: AppConfig) -> Path | None:
     """Repair managed metadata before Codex freezes its catalog at startup.
 
