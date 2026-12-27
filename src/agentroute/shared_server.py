@@ -21,7 +21,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from websockets.exceptions import WebSocketException
+from websockets.exceptions import ConnectionClosedError, WebSocketException
 from websockets.sync.client import unix_connect
 
 from .config import AppConfig, agentroute_home, codex_home
@@ -378,6 +378,7 @@ def proxy_stdio(endpoint: Path) -> None:
         str(endpoint), open_timeout=10, close_timeout=1, max_size=64 * 1024 * 1024
     ) as connection:
         errors: list[Exception] = []
+        input_finished = threading.Event()
 
         def input_loop() -> None:
             try:
@@ -386,15 +387,26 @@ def proxy_stdio(endpoint: Path) -> None:
                         connection.send(line.rstrip("\n"))
             except Exception as error:
                 errors.append(error)
+            else:
+                input_finished.set()
             finally:
                 connection.close()
 
         threading.Thread(target=input_loop, daemon=True).start()
-        for message in connection:
-            if isinstance(message, bytes):
-                message = message.decode("utf-8")
-            sys.stdout.write(message + "\n")
-            sys.stdout.flush()
+        try:
+            for message in connection:
+                if isinstance(message, bytes):
+                    message = message.decode("utf-8")
+                sys.stdout.write(message + "\n")
+                sys.stdout.flush()
+        except ConnectionClosedError as exc:
+            # The local owner can drop its socket without acknowledging a
+            # normal close after Desktop has finished writing to stdin.
+            if (
+                not input_finished.is_set() or exc.sent is None
+                or exc.sent.code != 1000 or exc.rcvd is not None
+            ):
+                raise
         if errors:
             raise SharedServerError(f"Desktop stdio proxy failed: {errors[0]}")
 

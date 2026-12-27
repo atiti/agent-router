@@ -466,3 +466,41 @@ supports_websockets = false
         finally:
             stop_server(force=True)
             http.shutdown()
+
+
+@pytest.mark.parametrize("sent,received,expect_error", [
+    (1000, None, False), (1011, None, True), (1000, 1008, True), (None, None, True),
+])
+def test_desktop_eof_only_tolerates_missing_normal_close_ack(
+    monkeypatch, tmp_path, sent, received, expect_error
+):
+    import io
+    from unittest.mock import MagicMock
+
+    from websockets.exceptions import ConnectionClosedError
+    from websockets.frames import Close
+
+    from agentroute.shared_server import proxy_stdio
+
+    owner = MagicMock()
+    owner.__enter__.return_value = owner
+    closed = threading.Event()
+    owner.close.side_effect = closed.set
+
+    def messages():
+        assert closed.wait(5)
+        raise ConnectionClosedError(
+            Close(received, "") if received else None,
+            Close(sent, "") if sent else None,
+            True if received and sent else None,
+        )
+
+    owner.__iter__.side_effect = messages
+    monkeypatch.setattr("agentroute.shared_server.unix_connect", lambda *a, **k: owner)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("request\n"))
+    if expect_error:
+        with pytest.raises(ConnectionClosedError):
+            proxy_stdio(tmp_path / "test.sock")
+    else:
+        proxy_stdio(tmp_path / "test.sock")
+    owner.send.assert_called_once_with("request")
