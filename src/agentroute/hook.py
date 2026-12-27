@@ -36,7 +36,7 @@ from .profiles import (
     select_turn_profile,
 )
 from .providers import backend_readiness
-from .router import Router
+from .router import Router, _minimum_model_reasoning_effort, _stronger_reasoning_effort
 from .signals import (
     continues_previous_task,
     is_confirmation,
@@ -350,9 +350,33 @@ def _apply_profile_selection(
                 return
     decision.backend = "gpt"
     decision.model_provider = backend.codex_provider
+    # Account selection can change the target after the initial effort check.
+    # Record the floor for the model actually selected, including tier overrides.
+    effort = decision.requested_reasoning_effort or decision.reasoning_effort
+    if decision.reasoning_effort_source == "model_floor" and target.model != decision.model:
+        effort = decision.requested_reasoning_effort or target.reasoning_effort
+        decision.reasoning_effort_source = (
+            "manual" if decision.requested_reasoning_effort else "tier_default"
+        )
     decision.model = target.model
-    decision.reasoning_effort = (
-        decision.requested_reasoning_effort or decision.reasoning_effort or target.reasoning_effort
+    minimum = _minimum_model_reasoning_effort("gpt", target.model)
+    effort = effort or target.reasoning_effort
+    decision.reasoning_effort = _stronger_reasoning_effort(effort, minimum)
+    decision.contributions = [
+        item for item in decision.contributions if item.code != ReasonCode.MODEL_REASONING_FLOOR
+    ]
+    if decision.reasoning_effort != effort:
+        decision.reasoning_effort_source = "model_floor"
+        decision.contributions.append(
+            ScoreContribution(
+                code=ReasonCode.MODEL_REASONING_FLOOR,
+                weight=0,
+                detail=f"gpt Luna models require at least {minimum} reasoning",
+            )
+        )
+    decision.selection_receipt.setdefault("policy", {}).update(
+        minimum_model_reasoning_effort=minimum,
+        reasoning_effort_source=decision.reasoning_effort_source,
     )
     yolo_receipt = decision.selection_receipt.get("yolo")
     if decision.tier is Tier.YOLO and isinstance(yolo_receipt, dict):
