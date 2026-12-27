@@ -619,3 +619,25 @@ def test_state_access_check_reports_unwritable_state_and_the_fix(tmp_path, monke
     assert check.status == "warn"
     assert str(tmp_path / "agentroute") in check.detail
     assert "writable_roots" in check.detail
+
+
+@pytest.mark.parametrize("provider,expected", [("grok", "pass"), ("other", "fail")])
+def test_grok_doctor_waits_for_activation_and_checks_identity(
+    tmp_path, monkeypatch, provider, expected,
+):
+    from unittest.mock import Mock
+
+    config = _doctor_env(tmp_path, monkeypatch)
+    from agentroute.grok_bridge import ensure_backend
+    ensure_backend(config, 8092)
+    probe = Mock(side_effect=[
+        BridgeHealth("unreachable", "warming up"),
+        BridgeHealth("healthy", "ready", {"provider": provider}),
+    ])
+    monkeypatch.setattr("agentroute.bridge_service.probe_health", probe)
+    monkeypatch.setattr("agentroute.doctor.probe_health", probe)
+    checks = {item.name: item for item in run_doctor(config)}
+    assert probe.call_count == 2
+    assert probe.call_args_list[0].kwargs["response_timeout"] == 8
+    assert checks["grok-bridge"].status == expected
+    assert "grok install" not in checks["grok-bridge"].detail
