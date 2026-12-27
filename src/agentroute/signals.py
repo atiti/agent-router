@@ -78,6 +78,11 @@ CONTEXT_FOLLOWUP = re.compile(
     re.IGNORECASE,
 )
 MANUAL = re.compile(r"^\s*@(?P<tier>fast|normal|smart|max|yolo|auto)\b[: ]*", re.I)
+# A missing space before "is it/this/that" still leaves a recognizable question.
+# Keep ordinary handles, backend names, and YOLO opt-in on the strict grammar.
+JOINED_TIER_QUESTION = re.compile(
+    r"^\s*@(?P<tier>fast|normal|smart|max)(?=is[ \t]+(?:it|this|that)(?:\s|[?.!,]|$))", re.I
+)
 REASONING_EFFORT = re.compile(
     r"^\s*@(?P<effort>none|minimal|low|medium|high|xhigh|ultra|persistent)\b[: ]*",
     re.I,
@@ -195,7 +200,7 @@ def extract_signals(context: RouteContext) -> list[ScoreContribution]:
 
 
 def prompt_override(prompt: str) -> tuple[str | None, str]:
-    match = MANUAL.match(prompt)
+    match = MANUAL.match(prompt) or JOINED_TIER_QUESTION.match(prompt)
     if not match:
         return None, prompt
     return match.group("tier").lower(), prompt[match.end() :].lstrip()
@@ -252,6 +257,8 @@ def model_route_overrides(
         )
         tier_match = MANUAL.match(remaining)
         backend_match = backend_manual.match(remaining) if backend_manual else None
+        if not tier_match and not backend_match:
+            tier_match = JOINED_TIER_QUESTION.match(remaining)
         effort_match = REASONING_EFFORT.match(remaining)
         if profile_match:
             if profile is not None or backend not in (None, "claude"):
