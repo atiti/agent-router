@@ -145,6 +145,12 @@ next request. Check the result of a failed operation before asking for a retry.
 Put tags together at the start of the prompt. AgentRoute strips recognized tags
 before sending the task. Use at most one tag from each row.
 
+If you miss the space before `is it`, `is this` or `is that` on the same
+line, `@fast`, `@normal`, `@smart` and `@max` still work. For example,
+`@smartis it ready?` selects SMART and keeps `is it ready?` as the task.
+A configured backend named `smartis` takes precedence. Always separate
+`@yolo` and `@auto` from the question.
+
 | Choose | Tags |
 | --- | --- |
 | Tier or automatic routing | `@fast` `@normal` `@smart` `@max` `@yolo` `@auto` |
@@ -156,11 +162,6 @@ before sending the task. Use at most one tag from each row.
   skips automatic risk floors and switching delays. The policy cap still
   applies. [YOLO](yolo-tier.md) requires explicit admission and never changes
   tool permissions.
-  If you miss the space before `is it`, `is this` or `is that` on the same
-  line, `@fast`, `@normal`, `@smart` and `@max` still work. For example,
-  `@smartis it ready?` selects SMART and keeps `is it ready?` as the task.
-  A configured backend named `smartis` takes precedence. Always separate
-  `@yolo` and `@auto` from the question.
 - **Model.** A family tag first looks at the selected source's tier mappings.
   If several models match, specify the exact ID. An ambiguous or undeclared
   model stops the turn. Extra models go in `backends.<name>.models` or, for a
