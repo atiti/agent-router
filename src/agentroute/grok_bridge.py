@@ -322,8 +322,19 @@ class GrokServer(ThreadingHTTPServer):
             self.api_client_key = read_managed_credential(BRIDGE_KEY_ENV)
         except (OSError, ValueError):
             self.api_client_key = None
-        self.cli_version = credential.version()
+        self._version_lock = threading.Lock()
+        self._version_loaded = False
+        self._cli_version: str | None = None
         super().__init__(("127.0.0.1", port), GrokHandler)
+
+    @property
+    def cli_version(self) -> str | None:
+        """Only provider calls need the CLI version. Never cache a failed lookup."""
+        with self._version_lock:
+            if not self._version_loaded:
+                self._cli_version = self.credential.version()
+                self._version_loaded = True
+            return self._cli_version
 
 
 class GrokHandler(BaseHTTPRequestHandler):
@@ -400,7 +411,12 @@ class GrokHandler(BaseHTTPRequestHandler):
                     ),
                 )
             else:
-                self._json(200, fetch_usage(self.server.credential, self.server.cli_version))
+                try:
+                    version = self.server.cli_version
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    self._json(503, {"error": "Grok CLI version unavailable"})
+                    return
+                self._json(200, fetch_usage(self.server.credential, version))
         elif self.path == "/v1/models":
             models = getattr(self.server.credential, "models", MODELS)
             self._json(200, {"object": "list", "data": [{"id": m} for m in models]})

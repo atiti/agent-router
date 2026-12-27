@@ -258,9 +258,13 @@ this prevents tool completion events from clearing an answer that is still arriv
 
 Browser-origin requests and non-loopback host headers are rejected. Authenticated
 upstream requests do not follow redirects. Upstream HTTP codes are preserved
-without exposing upstream diagnostics or prompt content. `agentroute doctor`
-checks bridge health. `grok status` checks the local service without inference;
-it does not prove upstream authentication. A bounded `@grok @fast` file-read
+without exposing upstream diagnostics or prompt content.
+
+`agentroute doctor` and `agentroute grok status` allow eight seconds for a local
+Grok listener to start. A healthy result confirms that the bridge answers locally.
+The subscription bridge looks up the CLI version on the first usage or inference
+request and caches a successful result. If the lookup fails, the next request
+tries again. A bounded `@grok @fast` file-read
 prompt checks authentication, streaming and tool continuation together.
 
 Validated with Grok CLI 1.0.70 and AgentRoute's Codex 0.165 runtime. This integration

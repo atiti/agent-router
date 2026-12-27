@@ -261,22 +261,18 @@ def install(port: int = DEFAULT_PORT):
 def status(port: int | None = None):
     """Report service configuration and health without using subscription allowance."""
     path = unit_path()
-    if not path.exists() or port is not None:
-        health = wait_for_health(port or DEFAULT_PORT, timeout=2)
-        typer.echo(json.dumps({"service": None, "status": health.status, "health": health.payload}))
-        if health.status != "healthy" or (health.payload or {}).get("provider") != "grok":
-            raise typer.Exit(1)
-        return
-    if platform.system() == "Darwin":
-        args = plistlib.loads(path.read_bytes())["ProgramArguments"]
-    else:
-        line = next(row for row in path.read_text().splitlines() if row.startswith("ExecStart="))
-        args = shlex.split(line.removeprefix("ExecStart="))
-    port = int(args[args.index("--port") + 1])
-    health = wait_for_health(port, timeout=2)
-    typer.echo(
-        json.dumps({"service": str(path), "status": health.status, "health": health.payload})
-    )
+    service = None
+    if port is None and path.exists():
+        service = str(path)
+        if platform.system() == "Darwin":
+            args = plistlib.loads(path.read_bytes())["ProgramArguments"]
+        else:
+            lines = path.read_text().splitlines()
+            line = next(row for row in lines if row.startswith("ExecStart="))
+            args = shlex.split(line.removeprefix("ExecStart="))
+        port = int(args[args.index("--port") + 1])
+    health = wait_for_health(port or DEFAULT_PORT, timeout=8, allow_cold_start=True)
+    typer.echo(json.dumps({"service": service, "status": health.status, "health": health.payload}))
     if health.status != "healthy" or (health.payload or {}).get("provider") != "grok":
         raise typer.Exit(1)
 
