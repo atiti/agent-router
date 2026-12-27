@@ -184,6 +184,11 @@ class Router:
                 requested_model,
                 self.config.capacity.active_profile if backend_override == "gpt" else None,
             )
+        # Use the original turn's explicit choice even when scoring a prior task
+        # definition. A worker's automatic provider preference is not a pin.
+        provider_pin = backend_override or context.requested_backend or context.sticky_backend
+        if override == "auto":
+            provider_pin = None
         contributions = extract_signals(context)
         if reasoning_effort_override:
             contributions.append(
@@ -334,7 +339,9 @@ class Router:
                     classifier_task_type,
                     classifier_reason_hash,
                     classifier_reasoning_effort,
-                ) = self._maybe_classify(task_context, proposed, confidence, contributions)
+                ) = self._maybe_classify(
+                    task_context, proposed, confidence, contributions, provider_pin
+                )
                 task_context_used = True
                 contributions.append(
                     ScoreContribution(
@@ -368,7 +375,9 @@ class Router:
                 classifier_task_type,
                 classifier_reason_hash,
                 classifier_reasoning_effort,
-            ) = self._maybe_classify(context, proposed, confidence, contributions)
+            ) = self._maybe_classify(
+                context, proposed, confidence, contributions, provider_pin
+            )
 
         if interrupted_turn_affinity:
             contributions.append(
@@ -1500,6 +1509,7 @@ class Router:
         proposed: Tier,
         confidence: float,
         contributions: list[ScoreContribution],
+        provider_pin: str | None,
     ) -> tuple[Tier, float, str, float | None, str | None, str | None, str | None]:
         routing = self.config.routing
         if routing.mode == "heuristic" or self.classifier is None:
@@ -1520,6 +1530,19 @@ class Router:
             and proposed is Tier.FAST
             and confidence >= routing.classifier.jev_shadow.deterministic_fast_bypass_confidence
         ):
+            return proposed, confidence, "heuristic", None, None, None, None
+        skip_subscription = (
+            routing.classifier.respect_provider_pin
+            and routing.classifier.transport == "codex_subscription"
+            and provider_pin is not None
+            and provider_pin != routing.classifier.backend
+        )
+        if skip_subscription and routing.classifier.engine != "jev":
+            contributions.append(ScoreContribution(
+                code=ReasonCode.SUBSCRIPTION_CLASSIFIER_SKIPPED,
+                weight=0,
+                detail="subscription classifier differs from pinned provider",
+            ))
             return proposed, confidence, "heuristic", None, None, None, None
         try:
             result = self.classifier.classify(context)
@@ -1552,6 +1575,13 @@ class Router:
             self.classifier.source in {"local_jev", "cloud_jev"}
             and result.confidence < self.config.routing.classifier.jev_shadow.acceptance_threshold
         ):
+            if skip_subscription and self.fallback_classifier is not None:
+                contributions.append(ScoreContribution(
+                    code=ReasonCode.SUBSCRIPTION_CLASSIFIER_SKIPPED,
+                    weight=0,
+                    detail="subscription fallback differs from pinned provider",
+                ))
+            use_fallback = self.fallback_classifier is not None and not skip_subscription
             contributions.append(
                 ScoreContribution(
                     code=ReasonCode.JEV_LOW_CONFIDENCE,
@@ -1560,12 +1590,12 @@ class Router:
                         f"JEV confidence {result.confidence:.0%} below "
                         f"{self.config.routing.classifier.jev_shadow.acceptance_threshold:.0%}; "
                         "requesting configured LLM fallback"
-                        if self.fallback_classifier is not None
+                        if use_fallback
                         else "retained heuristic route"
                     ),
                 )
             )
-            if self.fallback_classifier is not None:
+            if use_fallback:
                 try:
                     fallback_result = self.fallback_classifier.classify(context)
                     self._last_classifier = self.fallback_classifier
