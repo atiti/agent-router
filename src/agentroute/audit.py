@@ -928,6 +928,84 @@ class AuditStore:
         row = self._latest_for_route(session_id, route_scope, agent_id)
         return Tier.parse(row["selected_tier"]) if row else None
 
+    def worker_binding_continues(
+        self, session_id: str, agent_id: str, backend: str, model: str, root_id: int, child_id: int
+    ) -> bool:
+        """Verify the last inherited choice through intervening root and worker turns."""
+        with self.connection() as connection:
+            rows = connection.execute(
+                "SELECT id, route_scope, turn_id, model, actual_model, backend, actual_backend, "
+                "sticky_backend, route_application_state, turn_outcome, capacity_blocked, "
+                "manual_override, selection_receipt, execution_receipt, reason_codes "
+                "FROM routing_decisions WHERE session_id=? AND turn_outcome!='rejected' "
+                "AND ((route_scope='root' AND agent_id IS NULL) OR "
+                "(route_scope='subagent' AND agent_id=?)) ORDER BY id DESC",
+                (session_id, agent_id),
+            )
+            # An execution receipt can still reference the original parent turn.
+            # Require that turn to be inside the same uninterrupted provider choice.
+            parents: set[str] = set()
+            references: set[str] = set()
+            bound = False
+            seen_child = False
+            for row in rows:
+                if row["capacity_blocked"]:
+                    return False
+                try:
+                    choice = json.loads(row["selection_receipt"])
+                    if not isinstance(choice, dict):
+                        return False
+                    if row["route_scope"] == "root":
+                        if (
+                            (not parents and row["id"] != root_id)
+                            or not row["turn_id"] or choice.get("explicit_provider") != backend
+                            or row["sticky_backend"] != backend or row["backend"] != backend
+                            or row["actual_backend"] not in (None, backend)
+                            or row["route_application_state"] not in ("pending", "applied")
+                            or row["turn_outcome"] not in ("completed", "pending", "superseded")
+                        ):
+                            return False
+                        parents.add(row["turn_id"])
+                        if bound:
+                            return references <= parents
+                        continue
+                    if bound:
+                        continue
+                    if (
+                        (not seen_child and row["id"] != child_id)
+                        or row["manual_override"] or row["sticky_backend"]
+                        or row["turn_outcome"] != "completed"
+                        or row["route_application_state"] != "applied"
+                        or choice.get("explicit_model") or choice.get("provider_reset")
+                    ):
+                        return False
+                    seen_child = True
+                    if choice.get("inherited_provider_choice"):
+                        if choice["inherited_provider_choice"] != backend:
+                            return False
+                        if (
+                            row["backend"] != backend
+                            or row["actual_backend"] not in (None, backend)
+                            or (row["actual_model"] or row["model"]) != model
+                        ):
+                            return False
+                        bound = True
+                        continue
+                    codes = json.loads(row["reason_codes"])
+                    origin = json.loads(row["execution_receipt"]).get("root_turn_id")
+                    if (
+                        not isinstance(codes, list) or "PROVIDER_SELECTION" not in codes
+                        or "PROVIDER_INHERITANCE" not in codes
+                        or "REASONING_EFFORT_OVERRIDE" in codes
+                        or row["actual_backend"] not in (None, row["backend"])
+                        or not isinstance(origin, str) or not origin
+                    ):
+                        return False
+                    references.add(origin)
+                except (ValueError, TypeError, AttributeError):
+                    return False
+        return False
+
     def previous_backend(
         self, session_id: str, route_scope: str = "root", agent_id: str | None = None
     ) -> str | None:

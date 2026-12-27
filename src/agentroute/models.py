@@ -68,6 +68,7 @@ class ReasonCode(str, Enum):
     TIER_AFFINITY = "TIER_AFFINITY"
     PROVIDER_INHERITANCE = "PROVIDER_INHERITANCE"
     PROVIDER_AFFINITY = "PROVIDER_AFFINITY"
+    WORKER_SETTINGS = "WORKER_SETTINGS"
     PROVIDER_SELECTION = "PROVIDER_SELECTION"
     PROVIDER_SELECTION_BLOCKED = "PROVIDER_SELECTION_BLOCKED"
     DOWNGRADE_HYSTERESIS = "DOWNGRADE_HYSTERESIS"
@@ -124,6 +125,7 @@ class RouteContext(BaseModel):
     previous_task_tier: Tier | None = None
     retained_tier: Tier | None = None
     retained_effort: str | None = None
+    retain_worker_settings: bool = False
     # Source recorded when the previous route entered YOLO; continuation keeps YOLO
     # only when this is present, so stale session affinity cannot enroll a task.
     previous_yolo_opt_in: str | None = None

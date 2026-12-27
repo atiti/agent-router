@@ -225,6 +225,20 @@ class Router:
                 code=ReasonCode.TIER_AFFINITY, weight=0,
                 detail=f"retained explicit {proposed} tier on {context.sticky_backend}",
             ))
+        elif (
+            context.retain_worker_settings and context.requested_backend_inherited
+            and context.route_scope == "subagent" and context.current_tier in ORDINARY_TIERS
+            and not (manual or override or reasoning_effort_override)
+        ):
+            # Start from the child's native model. Automatic floors, policy caps,
+            # provider admission and budget checks still apply below.
+            proposed = context.current_tier
+            confidence = 1.0
+            classification_source = "worker_settings"
+            contributions.append(ScoreContribution(
+                code=ReasonCode.WORKER_SETTINGS, weight=0,
+                detail="started from the bound worker's current model",
+            ))
         elif manual:
             matching_tiers = (
                 [
@@ -1454,7 +1468,7 @@ class Router:
             turn_id=context.turn_id,
             prompt_hash=digest,
             manual_override=manual and not retained,
-            inherited=inherited or retained,
+            inherited=inherited or retained or classification_source == "worker_settings",
             switched=(
                 proposed != comparison_tier
                 or backend.codex_provider != context.current_model_provider

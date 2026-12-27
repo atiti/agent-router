@@ -3161,3 +3161,182 @@ def test_child_with_own_qualified_model_is_not_moved_on_followup(
         adaptive_config, store, turn_id="child-turn-2", model_provider="agentroute-deepseek"
     )
     assert "PROVIDER_AFFINITY" not in followup["reason_codes"]
+
+
+@pytest.fixture
+def worker_config(adaptive_config):
+    cfg = adaptive_config
+    cfg.routing.keep_worker_settings = True
+    cfg.backends["azure"].tiers["smart"] = ModelTarget(
+        model="sample-smart", reasoning_effort="high",
+    )
+    return cfg
+
+
+def complete_worker_turn(store, row, root_turn):
+    requested = {"model": row["model"], "provider": row["model_provider"],
+                 "reasoning_effort": row["reasoning_effort"]}
+    actual = dict(requested, reasoning_effort=row["reasoning_effort"] or "xhigh")
+    store.record_execution(
+        row["session_id"], row["turn_id"], {"root_turn_id": root_turn},
+        row["route_scope"], row["agent_id"],
+    )
+    assert store.record_completion(
+        row["session_id"], row["turn_id"], row["model"], route_scope=row["route_scope"],
+        agent_id=row["agent_id"], actual_backend=row["backend"],
+        application_receipt={"requested": requested, "actual": actual, "status": "applied"},
+    )
+
+
+@pytest.mark.parametrize("backend", ["azure", "example"])
+def test_worker_retains_native_settings_across_parent_turns(tmp_path, worker_config, backend):
+    cfg = worker_config
+    target = cfg.backends.pop("azure")
+    target.codex_provider = f"agentroute-{backend}"
+    cfg.backends[backend] = target
+    cfg.routing.provider_selection.candidates = ["gpt", backend]
+    store = AuditStore(tmp_path / "audit.db")
+    for i in range(3):
+        invoke(cfg, store, f"@{backend} @smart inspect" if not i else "Next", turn_id=f"p{i}")
+        output, row = spawn(
+            cfg, store, model="sample-smart", model_provider=target.codex_provider,
+            inherited_model_provider=target.codex_provider if not i else None, turn_id=f"w{i}",
+        )
+        specific = output["hookSpecificOutput"]
+        assert specific["model"] == "sample-smart"
+        assert specific["modelProvider"] == target.codex_provider
+        assert specific["requireAppliedRoute"]
+        assert "reasoningEffort" not in specific
+        assert row["reasoning_effort"] is None and not row["manual_override"]
+        assert row["classifier_status"] == "skipped"
+        assert "WORKER_SETTINGS" in json.loads(row["reason_codes"])
+        complete_worker_turn(store, row, "p0")
+        completed = store.latest_route("same-thread", "subagent", "child-1")
+        assert completed["actual_reasoning_effort"] == "xhigh"
+        assert completed["route_application_state"] == "applied"
+        complete_worker_turn(store, store.latest_route("same-thread"), f"p{i}")
+
+
+@pytest.mark.parametrize("change", ["@auto reset", "@gpt switch", "other worker", "child reset"])
+def test_worker_binding_ends_at_boundary(tmp_path, worker_config, change):
+    cfg = worker_config
+    store = AuditStore(tmp_path / "audit.db")
+    invoke(cfg, store, "@azure @smart inspect", turn_id="first")
+    _, row = spawn(cfg, store, model="sample-smart")
+    complete_worker_turn(store, row, "first")
+    assert "WORKER_SETTINGS" in row["reason_codes"]
+    if change == "child reset":
+        _, reset = spawn(cfg, store, prompt="@auto reset", turn_id="clear")
+        complete_worker_turn(store, reset, "first")
+    elif change != "other worker":
+        invoke(cfg, store, change, turn_id="change")
+        invoke(cfg, store, "@azure @smart inspect", turn_id="next")
+    agent = "sibling" if change == "other worker" else "child-1"
+    spawn(cfg, store, model="sample-smart", inherited_model_provider=None,
+          agent=agent, turn_id="later")
+    final = store.latest_route("same-thread", "subagent", agent)
+    assert "WORKER_SETTINGS" not in final["reason_codes"]
+
+
+@pytest.mark.parametrize("override", [
+    {"prompt": "@fast inspect"}, {"prompt": "@auto inspect"}, {"prompt": "@high inspect"},
+    {"requested_backend": "gpt"}, {"spawn_model_explicit": True}, {"model": "unmapped"},
+    {"model_provider": "openai"}, {"inherited_model_provider": "openai"},
+])
+def test_worker_retention_requires_matching_unqualified_spawn(tmp_path, worker_config, override):
+    store = AuditStore(tmp_path / "audit.db")
+    invoke(worker_config, store, "@azure @smart inspect")
+    _, row = spawn(worker_config, store, **{"model": "sample-smart", **override})
+    assert "WORKER_SETTINGS" not in row["reason_codes"]
+
+
+def test_worker_settings_respect_policy_and_budget(tmp_path, worker_config):
+    cfg = worker_config
+    store = AuditStore(tmp_path / "audit.db")
+    invoke(cfg, store, "@azure @smart inspect")
+    cfg.policy.max_tier = "normal"
+    output, row = spawn(cfg, store, model="sample-smart")
+    assert row["selected_tier"] == "normal"
+    assert output["hookSpecificOutput"]["model"] != "sample-smart"
+    cfg.capacity.enabled = True
+    cfg.backends["azure"].daily_budget_usd = 1
+    with patch("agentroute.hook.backend_spend", return_value=({"azure": 1.5}, {})):
+        output, _ = spawn(cfg, store, agent="other", model="sample-smart")
+    assert output["continue"] is False
+    assert "daily budget" in output["stopReason"]
+
+
+@pytest.mark.parametrize("break_at", [
+    None, "unknown parent", "manual", "unknown receipt", "budget", "reset", "other model",
+])
+def test_worker_recovery_needs_continuous_evidence(tmp_path, worker_config, break_at):
+    cfg = worker_config
+    store = AuditStore(tmp_path / "audit.db")
+    invoke(cfg, store, "@azure @smart inspect", turn_id="original")
+    complete_worker_turn(store, store.latest_route("same-thread"), "original")
+    _, row = spawn(cfg, store, model="sample-smart", turn_id="first")
+    complete_worker_turn(store, row, "original")
+    # Simulate an older worker that lost its spawn metadata under adaptive routing.
+    cfg.routing.keep_explicit_provider = False
+    _, drift = spawn(cfg, store, model="sample-smart", turn_id="drift",
+                     inherited_model_provider=None)
+    assert drift["backend"] == "gpt"
+    complete_worker_turn(store, drift, "missing" if break_at == "unknown parent" else "original")
+    with store.connection() as db:
+        if break_at == "manual":
+            db.execute("UPDATE routing_decisions SET manual_override=1 WHERE id=?", (drift["id"],))
+        if break_at == "unknown receipt":
+            db.execute("UPDATE routing_decisions SET execution_receipt='[]' WHERE id=?",
+                       (drift["id"],))
+        if break_at == "budget":
+            db.execute("UPDATE routing_decisions SET capacity_blocked=1 WHERE id=?", (drift["id"],))
+    cfg.routing.keep_explicit_provider = True
+    if break_at == "reset":
+        invoke(cfg, store, "@auto reset", turn_id="reset")
+    invoke(cfg, store, "@azure @smart inspect", turn_id="next")
+    output, final = spawn(
+        cfg, store, model="gpt-5" if break_at == "other model" else "sample-smart",
+        inherited_model_provider=None, turn_id="resume",
+    )
+    if break_at is None:
+        assert final["backend"] == "azure"
+        assert output["hookSpecificOutput"]["model"] == "sample-smart"
+        assert "reasoningEffort" not in output["hookSpecificOutput"]
+    else:
+        assert "WORKER_SETTINGS" not in final["reason_codes"]
+
+
+def test_bound_worker_preserves_model_floor(tmp_path, worker_config):
+    cfg = worker_config
+    store = AuditStore(tmp_path / "audit.db")
+    cfg.backends["azure"].tiers["smart"].model = "gpt-6-luna"
+    invoke(cfg, store, "@azure @smart inspect")
+    output, row = spawn(cfg, store, model="gpt-6-luna")
+    assert output["hookSpecificOutput"]["reasoningEffort"] == "xhigh"
+    assert row["reasoning_effort"] == "xhigh"
+
+
+def test_worker_retention_alone_does_not_pin_provider(tmp_path, worker_config):
+    worker_config.routing.keep_explicit_provider = False
+    store = AuditStore(tmp_path / "audit.db")
+    invoke(worker_config, store, "@azure @smart inspect")
+    _, row = spawn(worker_config, store, model="sample-smart")
+    assert "WORKER_SETTINGS" not in row["reason_codes"]
+    assert row["backend"] == "gpt"
+
+
+def test_worker_preserves_availability_checks(tmp_path, worker_config, monkeypatch):
+    store = AuditStore(tmp_path / "audit.db")
+    invoke(worker_config, store, "@azure @smart inspect")
+    monkeypatch.delenv("AZURE_OPENAI_API_KEY")
+    output, row = spawn(worker_config, store, model="sample-smart")
+    assert not output["continue"]
+    assert row["capacity_blocked"]
+
+
+def test_worker_settings_are_opt_in(tmp_path, adaptive_config):
+    store = AuditStore(tmp_path / "audit.db")
+    invoke(adaptive_config, store, "@azure @smart inspect")
+    output, row = spawn(adaptive_config, store, model="gpt-5")
+    assert "WORKER_SETTINGS" not in row["reason_codes"]
+    assert output["hookSpecificOutput"]["reasoningEffort"]
