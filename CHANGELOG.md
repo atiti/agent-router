@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.5.101 — 2026-12-27
+
+- Avoid a spurious shared server traceback when Desktop closes its input normally.
+- Keep Grok health checks available during startup by deferring CLI version lookup until use.
+- Set `routing.classifier.respect_provider_pin` to skip subscription classification on a
+  different provider when the answer route is pinned.
+- Set `routing.keep_worker_settings` alongside `routing.keep_explicit_provider` to retain
+  a bound worker's model and reasoning effort on follow-up tasks.
+
 ## 0.5.100 — 2026-12-26
 
 - Set `routing.keep_explicit_provider` to keep a typed provider choice on delegated tasks that
