@@ -18,6 +18,7 @@ from .bridge_service import (
     probe_health,
     service_installed,
     service_port,
+    wait_for_health,
 )
 from .classifier import JevShadowClassifier, catalog_age_seconds, is_loopback_endpoint, read_api_key
 from .config import (
@@ -667,10 +668,11 @@ def run_doctor_report(
         from urllib.parse import urlparse
 
         endpoint = urlparse(grok.base_url or "")
-        health = probe_health(endpoint.port or 8092)
+        # The first loopback request can wake the socket-activated host.
+        health = wait_for_health(endpoint.port or 8092, timeout=8, allow_cold_start=True)
         ready = health.status == "healthy" and (health.payload or {}).get("provider") == "grok"
         checks.append(DoctorCheck("grok-bridge", "pass" if ready else "fail",
-                                  "healthy" if ready else "run agentroute grok install"))
+                                  "healthy" if ready else "check the Grok listener"))
 
     if platform.system() == "Darwin":
         destination = Path("/Applications/ChatGPT-Routed.app")

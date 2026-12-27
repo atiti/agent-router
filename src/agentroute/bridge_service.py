@@ -201,17 +201,24 @@ class BridgeHealth:
     payload: dict | None = None
 
 
-def probe_health(port: int = DEFAULT_BRIDGE_PORT, host: str = DEFAULT_BRIDGE_HOST) -> BridgeHealth:
+def probe_health(
+    port: int = DEFAULT_BRIDGE_PORT,
+    host: str = DEFAULT_BRIDGE_HOST,
+    *,
+    response_timeout: float = 2.0,
+) -> BridgeHealth:
     """Read the bridge's own health endpoint over loopback."""
     url = f"http://{host}:{port}/healthz"
     try:
-        with urllib.request.urlopen(url, timeout=2.0) as response:
+        with urllib.request.urlopen(url, timeout=response_timeout) as response:
             body = response.read().decode(errors="replace")
         try:
             payload = json.loads(body)
         except json.JSONDecodeError:
             payload = None
-        return BridgeHealth("healthy", "responds on loopback", payload)
+        return BridgeHealth(
+            "healthy", "responds on loopback", payload if isinstance(payload, dict) else None
+        )
     except urllib.error.HTTPError as error:
         return BridgeHealth("unhealthy", f"HTTP {error.code} from {url}", None)
     except urllib.error.URLError as error:
@@ -225,13 +232,25 @@ def wait_for_health(
     host: str = DEFAULT_BRIDGE_HOST,
     *,
     timeout: float = 20.0,
+    allow_cold_start: bool = False,
 ) -> BridgeHealth:
     """Poll the health endpoint until the bridge answers or the timeout expires."""
     deadline = time.monotonic() + timeout
-    health = probe_health(port, host)
+
+    # A socket-activated service may queue the first request until its worker starts.
+    # Keep that request alive and give retries only the remaining startup budget.
+    def check(remaining: float) -> BridgeHealth:
+        if allow_cold_start and remaining > 0:
+            return probe_health(port, host, response_timeout=remaining)
+        return probe_health(port, host)
+
+    health = check(timeout)
     while health.status != "healthy" and time.monotonic() < deadline:
         time.sleep(0.25)
-        health = probe_health(port, host)
+        remaining = deadline - time.monotonic()
+        if allow_cold_start and remaining <= 0:
+            break
+        health = check(remaining)
     return health
 
 

@@ -1253,6 +1253,31 @@ def test_retain_tier_keeps_budget_checks(tmp_path, tier_config):
     assert "daily budget" in output["stopReason"]
 
 
+def test_subscription_classifier_respects_root_and_child_pins_until_reset(tmp_path, tier_config):
+    tier_config.routing.keep_explicit_provider = True
+    tier_config.routing.mode = "llm"
+    classifier = tier_config.routing.classifier
+    classifier.enabled = True
+    classifier.transport = "codex_subscription"
+    classifier.respect_provider_pin = True
+    store = AuditStore(tmp_path / "audit.db")
+    with patch(
+        "agentroute.router.SubscriptionClassifier.classify", side_effect=TimeoutError
+    ) as call:
+        invoke(tier_config, store, "@azure @smart compare two palettes")
+        invoke(tier_config, store, "Describe a new color scheme", turn_id="second")
+        root = store.latest_route("same-thread")
+        assert root["backend"] == "azure"
+        assert "SUBSCRIPTION_CLASSIFIER_SKIPPED" in root["reason_codes"]
+        _, child = spawn(tier_config, store, turn_id="child")
+        assert child["backend"] == "azure"
+        assert "SUBSCRIPTION_CLASSIFIER_SKIPPED" in child["reason_codes"]
+        call.assert_not_called()
+        invoke(tier_config, store, "@auto Describe a new color scheme", turn_id="reset")
+        call.assert_called_once()
+        assert store.route_preference("same-thread") is None
+
+
 def test_explicit_backend_is_sticky_and_directive_is_hidden_from_model(tmp_path, monkeypatch):
     monkeypatch.setenv("AZURE_OPENAI_API_KEY", "test-key")
     config = default_config()
