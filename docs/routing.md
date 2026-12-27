@@ -359,6 +359,19 @@ agentroute classifier status
 With a subscription classifier, `agentroute classifier verify` sends a **real
 test request**. The subscription classifier defaults to `low` effort.
 
+To skip subscription classification when its backend differs from the one
+you pinned, set `routing.classifier.respect_provider_pin: true` (default
+`false`). For example, with a GPT subscription classifier, `@azure` and
+later tasks pinned to Azure use local scoring instead. The same rule applies
+to a worker bound to a provider by an explicit request or by
+`keep_explicit_provider`. Use `@auto` to clear the pin.
+
+The audit reason `SUBSCRIPTION_CLASSIFIER_SKIPPED` records a skipped
+subscription call, including a skipped fallback after low-confidence JEV.
+JEV itself, direct API classifiers and subscription calls on the pinned
+backend are unchanged. This checks backend names only. Profiles on the
+same backend can still use different accounts.
+
 ### Use JEV first
 
 For a running [local JEV service](https://github.com/amithgc/local-jev), use

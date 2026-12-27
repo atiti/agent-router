@@ -144,6 +144,7 @@ class ClassifierConfig(BaseModel):
     _fleet_managed: bool = PrivateAttr(default=False)
     transport: Literal["openai_compatible", "codex_subscription"] = "openai_compatible"
     backend: str = "gpt"
+    respect_provider_pin: bool = False
     chatgpt_profile: str | None = None
     codex_binary: Path | None = None
     engine: Literal["llm", "jev"] = "llm"
