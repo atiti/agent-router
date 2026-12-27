@@ -121,6 +121,52 @@ def test_unavailable_source_or_unknown_model_blocks_without_fallback(monkeypatch
     assert "unavailable" in disabled["stopReason"]
 
 
+@pytest.mark.parametrize("effort", ["high", "ultra"])
+def test_ordinary_family_wins_over_yolo_only_version(monkeypatch, tmp_path, effort):
+    config = configured(monkeypatch)
+    backend = config.backends["azure"]
+    backend.tiers["max"] = ModelTarget(model="gpt-6.3-astra", reasoning_effort="high")
+    backend.tiers["yolo"] = ModelTarget(model="gpt-6.2-astra", reasoning_effort="xhigh")
+    store = AuditStore(tmp_path / "routes.db")
+    result = invoke(config, store, f"@azure @astra @{effort} compare two palettes")
+    assert result["continue"], result
+    specific = result["hookSpecificOutput"]
+    assert specific["model"] == "gpt-6.3-astra"
+    assert specific["reasoningEffort"] == effort
+    assert store.latest()["selected_tier"] == "max"
+    assert resolve_model(config, "azure", "gpt-6.2-astra").model == "gpt-6.2-astra"
+
+
+def test_explicit_yolo_with_ambiguous_family_still_requires_exact_id(monkeypatch):
+    config = configured(monkeypatch)
+    backend = config.backends["azure"]
+    backend.tiers["max"] = ModelTarget(model="gpt-6.3-astra")
+    backend.tiers["yolo"] = ModelTarget(model="gpt-6.2-astra")
+    with pytest.raises(DirectModelError, match="ambiguous"):
+        Router(config).route(RouteContext(
+            session_id="example", latest_prompt="@azure @yolo @astra sample"
+        ))
+
+
+def test_family_match_without_ordinary_tier_keeps_existing_resolution(monkeypatch):
+    config = configured(monkeypatch)
+    backend = config.backends["azure"]
+    backend.tiers["max"] = ModelTarget(model="sample-sol")
+    backend.tiers["yolo"] = ModelTarget(model="sample-astra")
+    assert resolve_model(config, "azure", "astra").model == "sample-astra"
+
+
+def test_family_uses_ordinary_profile_mapping_before_yolo(monkeypatch):
+    config = configured(monkeypatch)
+    config.capacity.profiles["test"] = SubscriptionProfileConfig(tiers={
+        "max": ModelTarget(model="sample-astra"),
+        "yolo": ModelTarget(model="other-astra"),
+    })
+    config.backends["gpt"].tiers["yolo"] = ModelTarget(model="shared-astra")
+    assert resolve_model(config, "gpt", "astra", "test").model == "sample-astra"
+    assert resolve_model(config, "gpt", "other-astra", "test").model == "other-astra"
+
+
 def test_ambiguous_model_family_requires_exact_id(monkeypatch):
     config = configured(monkeypatch)
     config.backends["azure"].tiers["smart"] = ModelTarget(model="gpt-6-sol")

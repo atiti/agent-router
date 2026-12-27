@@ -312,7 +312,10 @@ def _apply_profile_selection(
     else:
         fallback = backend.target(decision.tier)
         target = (
-            resolve_model(config, "gpt", decision.requested_model, selection.selected.name)
+            resolve_model(
+                config, "gpt", decision.requested_model, selection.selected.name,
+                prefer_ordinary=decision.tier is not Tier.YOLO,
+            )
             if decision.requested_model
             else profile.target(decision.tier, fallback)
             if profile

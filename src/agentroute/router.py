@@ -183,6 +183,7 @@ class Router:
                 backend_override,
                 requested_model,
                 self.config.capacity.active_profile if backend_override == "gpt" else None,
+                prefer_ordinary=override != "yolo",
             )
         # Use the original turn's explicit choice even when scoring a prior task
         # definition. A worker's automatic provider preference is not a pin.
