@@ -991,6 +991,7 @@ def codex_user_prompt_submit(
         # An unqualified child keeps the root's typed provider only when its sender is
         # on that provider, so nested or concurrent workers elsewhere are unaffected.
         parent_choice = None
+        retain_worker = False
         if (
             config.enabled
             and config.routing.keep_explicit_provider
@@ -999,7 +1000,8 @@ def codex_user_prompt_submit(
             and not (spawn_model_explicit or requested_model or claude_profile)
             and sticky_backend is None
         ):
-            chosen = _explicit_provider(store.latest_route(session_id))
+            root = store.latest_route(session_id)
+            chosen = _explicit_provider(root)
             sender = str(
                 payload.get("inherited_model_provider")
                 or payload.get("model_provider", "openai")
@@ -1011,11 +1013,31 @@ def codex_user_prompt_submit(
                 and previous_route["backend"] != chosen
                 and "inherited_provider_choice" not in (previous_route["selection_receipt"] or "")
             )
-            if (
-                chosen and not own_route
-                and _backend_for_model_provider(config, sender) == chosen
-            ):
-                parent_choice = requested_backend = chosen
+            if chosen and _backend_for_model_provider(config, sender) == chosen:
+                if (
+                    config.routing.keep_worker_settings
+                    and not (goal_id or wake_id or failed_backends or interrupted_route)
+                    and not (tier_override or reasoning_effort_override or current_claude_profile)
+                    and payload.get("model_provider") == sender
+                    and root["turn_id"] and root["backend"] == chosen
+                    and not root["capacity_blocked"]
+                    and root["actual_backend"] in (None, chosen)
+                    and root["route_application_state"] in ("pending", "applied")
+                    and root["turn_outcome"] in ("completed", "pending")
+                    and current_tier != Tier.YOLO
+                    and (target := config.backends[chosen].tiers.get(str(current_tier)))
+                    and target.model == current_model
+                ):
+                    if previous_route is None:
+                        retain_worker = bool(payload.get("inherited_model_provider"))
+                    else:
+                        retain_worker = store.worker_binding_continues(
+                            session_id, agent_id, chosen, current_model,
+                            root["id"], previous_route["id"],
+                        )
+                if retain_worker or not own_route:
+                    parent_choice = requested_backend = chosen
+                    explicit_intent = explicit_intent or retain_worker
         if (
             requested_model is None
             and spawn_model_explicit
@@ -1111,6 +1133,7 @@ def codex_user_prompt_submit(
             explicit_backend=backend_override,
             requested_backend=requested_backend,
             requested_backend_inherited=parent_choice is not None,
+            retain_worker_settings=retain_worker and not agent_request,
             requested_reasoning_effort=reasoning_effort_override,
             requested_model=requested_model,
             inherited_yolo_model=inherited_yolo_model,
@@ -1395,6 +1418,19 @@ def codex_user_prompt_submit(
             # Re-read the root's choice on every child turn, so @auto there releases it.
             decision.sticky_backend = None
             decision.selection_receipt["inherited_provider_choice"] = parent_choice
+            if (
+                decision.classification_source == "worker_settings"
+                and not decision.capacity_blocked and decision.backend == parent_choice
+                and decision.model == current_model and decision.tier == current_tier
+                and decision.model_provider == context.current_model_provider
+                and not decision.selection_receipt["policy"]["minimum_model_reasoning_effort"]
+            ):
+                # The input has no native effort field. Omitting the output override
+                # preserves the worker's actual setting instead of guessing a preset.
+                decision.reasoning_effort = None
+                decision.reasoning_effort_source = "native_worker"
+                decision.selection_receipt["selected"]["reasoning_effort"] = None
+                decision.selection_receipt["policy"]["reasoning_effort_source"] = "native_worker"
         elif config.routing.keep_explicit_provider and route_scope == "root":
             chosen = typed_backend or _explicit_provider(previous_route)
             if chosen and tier_override != "auto" and decision.sticky_backend == chosen:
@@ -1402,6 +1438,8 @@ def codex_user_prompt_submit(
         # @auto clears affinity even though the router's ordinary backend choice may be GPT.
         if tier_override == "auto":
             decision.sticky_backend = None
+            if route_scope == "subagent" and config.routing.keep_worker_settings:
+                decision.selection_receipt["provider_reset"] = True
         related_context = ""
         if config.enabled and config.context.mode != "off" and not decision.capacity_blocked:
             try:

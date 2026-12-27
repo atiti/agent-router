@@ -231,6 +231,20 @@ on the parent ends the old binding for later child turns. Automatic provider
 selections never bind children. Enable the setting before typing the tag. The
 audit reason is `PROVIDER_AFFINITY`.
 
+To keep a bound worker's current model and reasoning settings, also enable
+`routing.keep_worker_settings` (off by default). The worker must start on the
+typed provider with a model mapped to an ordinary tier. The hook proposes that
+tier and leaves the native effort alone when the final model and tier still
+match. The audit records `WORKER_SETTINGS`. Risk floors, tier caps, model
+minimums and budgets still apply.
+
+Follow-ups can omit the spawn metadata. AgentRoute checks that worker's
+completed decisions and the intervening parent choices. It can recover from an
+automatic move to another provider when the worker still reports the original
+model and provider and each automatic move points to a parent turn in the same
+unbroken preference. Resets, explicit child choices or uncertain receipts
+prevent that recovery. The ordinary provider rules still apply.
+
 ### Send a subtask to a different provider
 
 A child gets a separate routing decision before its first model call. It
