@@ -8,7 +8,7 @@ resolution-markers = [
 
 [[package]]
 name = "agentroute"
-version = "0.5.101"
+version = "0.5.102"
 source = { editable = "." }
 dependencies = [
     { name = "cryptography" },
