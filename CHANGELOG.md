@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.5.102 — 2026-12-28
+
+- Keep the active route and pending request when a model selector is rejected.
+- Resolve a unique ordinary model family when another version is used only for YOLO.
+- Continue with the last applied model after a confirmed native route refusal.
+- Apply Luna's reasoning minimum after GPT profile selection and preserve its audit reason.
+
 ## 0.5.101 — 2026-12-27
 
 - Avoid a spurious shared server traceback when Desktop closes its input normally.
