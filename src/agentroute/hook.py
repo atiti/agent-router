@@ -353,6 +353,9 @@ def _apply_profile_selection(
     # Account selection can change the target after the initial effort check.
     # Record the floor for the model actually selected, including tier overrides.
     effort = decision.requested_reasoning_effort or decision.reasoning_effort
+    retained_floor = (
+        target.model == decision.model and decision.reasoning_effort_source == "model_floor"
+    )
     if decision.reasoning_effort_source == "model_floor" and target.model != decision.model:
         effort = decision.requested_reasoning_effort or target.reasoning_effort
         decision.reasoning_effort_source = (
@@ -365,7 +368,7 @@ def _apply_profile_selection(
     decision.contributions = [
         item for item in decision.contributions if item.code != ReasonCode.MODEL_REASONING_FLOOR
     ]
-    if decision.reasoning_effort != effort:
+    if decision.reasoning_effort != effort or retained_floor:
         decision.reasoning_effort_source = "model_floor"
         decision.contributions.append(
             ScoreContribution(

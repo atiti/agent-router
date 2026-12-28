@@ -348,6 +348,30 @@ def test_gpt_profile_keeps_final_model_effort_floor(
     )
 
 
+def test_profile_selection_retains_existing_luna_floor_reason(monkeypatch, tmp_path):
+    from unittest.mock import patch
+
+    from agentroute.capacity import CapacityState
+    from agentroute.profiles import ProfileStatus, TurnProfileSelection
+
+    config = configured(monkeypatch)
+    luna = ModelTarget(model="gpt-6-luna", reasoning_effort="low")
+    config.backends["gpt"].tiers["fast"] = luna
+    config.capacity.profiles["test"] = SubscriptionProfileConfig(tiers={"fast": luna})
+    status = ProfileStatus("test", str(tmp_path), 0, True, True, "hash",
+                           CapacityState("gpt", "healthy", "healthy"))
+    selected = TurnProfileSelection("test", status, status, False, "account_match", False)
+    store = AuditStore(tmp_path / "audit.db")
+
+    with patch("agentroute.hook.select_turn_profile", return_value=selected):
+        result = invoke(config, store, "@gpt @fast sample")
+
+    assert result["hookSpecificOutput"]["reasoningEffort"] == "xhigh"
+    row = store.latest()
+    assert "MODEL_REASONING_FLOOR" in json.loads(row["reason_codes"])
+    assert json.loads(row["selection_receipt"])["policy"]["reasoning_effort_source"] == "model_floor"
+
+
 def test_account_selection_precedes_direct_account_model_admission(monkeypatch, tmp_path):
     from unittest.mock import patch
 
