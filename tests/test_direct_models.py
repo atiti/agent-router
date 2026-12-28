@@ -369,7 +369,8 @@ def test_profile_selection_retains_existing_luna_floor_reason(monkeypatch, tmp_p
     assert result["hookSpecificOutput"]["reasoningEffort"] == "xhigh"
     row = store.latest()
     assert "MODEL_REASONING_FLOOR" in json.loads(row["reason_codes"])
-    assert json.loads(row["selection_receipt"])["policy"]["reasoning_effort_source"] == "model_floor"
+    receipt = json.loads(row["selection_receipt"])
+    assert receipt["policy"]["reasoning_effort_source"] == "model_floor"
 
 
 def test_account_selection_precedes_direct_account_model_admission(monkeypatch, tmp_path):
