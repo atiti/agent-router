@@ -304,13 +304,15 @@ def test_child_rejection_does_not_pollute_parent_history(monkeypatch, tmp_path):
                     subagent={"agent_id": "child", "agent_type": "worker"})
     assert output["continue"] is False
     assert store.latest_route("direct-session", "root", None) is None
-    row = store.latest_route("direct-session", "subagent", "child")
-    assert row["backend"] == "azure"
+    assert store.latest_route("direct-session", "subagent", "child") is None
+    row = store.latest("direct-session")
+    assert row["backend"] == "azure" and row["agent_id"] == "child"
     bad = invoke(config, store, "@terra @sol hello",
                  subagent={"agent_id": "parse-child", "agent_type": "worker"})
     assert bad["continue"] is False
     assert store.latest_route("direct-session", "root", None) is None
-    assert store.latest_route("direct-session", "subagent", "parse-child") is not None
+    assert store.latest_route("direct-session", "subagent", "parse-child") is None
+    assert store.latest("direct-session")["agent_id"] == "parse-child"
 
 
 def test_account_selection_precedes_direct_account_model_admission(monkeypatch, tmp_path):
@@ -386,3 +388,78 @@ def test_explicit_gpt_child_resolves_selected_profile_before_routing(
         assert result["hookSpecificOutput"]["requireAppliedRoute"] is True
     else:
         assert "not declared" in result["stopReason"]
+
+
+def test_rejected_steer_preserves_pending_turn_and_receipt(monkeypatch, tmp_path):
+    config = configured(monkeypatch)
+    config.routing.keep_explicit_tier = True
+    store = AuditStore(tmp_path / "routes.db")
+    prompt = "@azure @smart compare the palettes"
+    invoke(config, store, prompt, turn_id="one")
+    first = store.latest()
+    for bad in ("@model:missing blue", "@terra @sol blue"):
+        output = invoke(config, store, bad, turn_id="one")
+        assert not output["continue"]
+        assert store.route_preference("direct-session") == "azure"
+        assert store.previous_tier("direct-session") == Tier.SMART
+        assert store.latest_route("direct-session")["id"] == first["id"]
+        assert store.latest_route("direct-session")["turn_outcome"] == "pending"
+    store.record_execution("direct-session", "one", {"count": 1}, "root", None)
+    assert json.loads(store.latest_route("direct-session")["execution_receipt"]) == {"count": 1}
+    route = {"model": first["model"], "provider": first["model_provider"],
+             "reasoning_effort": first["reasoning_effort"]}
+    assert store.record_completion(
+        "direct-session", "one", first["model"], actual_backend="azure",
+        application_receipt={"status": "applied", "requested": route, "actual": route},
+    )
+    assert store.latest_route("direct-session")["route_application_state"] == "applied"
+    assert store.latest_route("direct-session")["turn_outcome"] == "completed"
+    assert store.latest()["turn_outcome"] == "rejected"
+    assert store.latest()["reported_answer_model"] is None
+    assert store.latest()["prompt"] is None
+    assert invoke(config, store, "continue", turn_id="two")["hookSpecificOutput"][
+        "modelProvider"
+    ] == "agentroute-azure"
+    assert store.latest()["selected_tier"] == "smart"
+    invoke(config, store, "@auto reset", turn_id="three")
+    assert store.route_preference("direct-session") is None
+
+
+def test_rejection_on_upgraded_database_does_not_change_prior_route(monkeypatch, tmp_path):
+    config = configured(monkeypatch)
+    store = AuditStore(tmp_path / "audit.db")
+    invoke(config, store, "@azure compare colors", turn_id="first")
+    with store.connection() as db:
+        db.execute("DROP TRIGGER supersede_pending_routing_decisions")
+        db.execute("""
+            CREATE TRIGGER supersede_pending_routing_decisions
+            AFTER INSERT ON routing_decisions
+            BEGIN
+                UPDATE routing_decisions SET turn_outcome='superseded'
+                WHERE id < NEW.id AND turn_outcome='pending' AND session_id=NEW.session_id;
+            END
+        """)
+        db.execute("PRAGMA user_version = 1")
+    before = dict(store.latest())
+    store = AuditStore(store.path)
+    assert not invoke(config, store, "@gpt @model:missing blue", turn_id="bad")["continue"]
+    assert dict(store.latest_route("direct-session")) == before
+    assert not store.record_completion("direct-session", "bad", "missing")
+    assert store.latest()["turn_outcome"] == "rejected"
+    invoke(config, store, "continue", turn_id="next")
+    assert store.history("direct-session")[2]["turn_outcome"] == "superseded"
+
+
+def test_rejected_selector_does_not_capture_interrupt_or_label_feedback(monkeypatch, tmp_path):
+    config = configured(monkeypatch)
+    store = AuditStore(tmp_path / "routes.db")
+    invoke(config, store, "Compare two palettes", turn_id="one")
+    first = store.latest()
+    assert not first["manual_override"]
+    assert not invoke(config, store, "@model:missing sample", turn_id="one")["continue"]
+    assert store.record_interruption("direct-session", "one")
+    active = store.latest_route("direct-session")
+    assert active["id"] == first["id"]
+    assert active["turn_outcome"] == "interrupted"
+    assert active["next_manual_override_tier"] is None
+    assert store.latest()["turn_outcome"] == "rejected"
