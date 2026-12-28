@@ -180,6 +180,10 @@ the interrupted route, with any new tags changing their respective settings.
 Use `@auto` to clear the route preference and interrupted-turn state. Omit
 explicit model tags when using `@auto`.
 
+An invalid model selector stops the request. The audit records the rejected
+attempt, and the previous route keeps its provider preference and any pending
+completion. Correct the selector before resubmitting.
+
 To keep the tier and any explicit effort for replies on a pinned provider,
 set `keep_explicit_tier: true` under `routing` in your configuration. The
 default is off. For example, after `@azure @smart compare two palettes`,
