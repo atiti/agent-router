@@ -157,7 +157,9 @@ before sending the task. Use at most one tag from each row.
   applies. [YOLO](yolo-tier.md) requires explicit admission and never changes
   tool permissions.
 - **Model.** A family tag first looks at the selected source's tier mappings.
-  If several models match, specify the exact ID. An ambiguous or undeclared
+  Without `@yolo`, a unique ordinary tier match takes precedence over a
+  version used only for YOLO. When multiple matches remain, specify the
+  exact ID. An ambiguous or undeclared
   model stops the turn. Extra models go in `backends.<name>.models` or, for a
   GPT profile, `capacity.profiles.<name>.models`. Use the exact ID as the key,
   set `model` to that same ID and supply the verified `context_window` and
@@ -179,6 +181,10 @@ keep the explicit model and effort. After an interruption, a correction inherits
 the interrupted route, with any new tags changing their respective settings.
 Use `@auto` to clear the route preference and interrupted-turn state. Omit
 explicit model tags when using `@auto`.
+
+An invalid model selector stops the request. The audit records the rejected
+attempt, and the previous route keeps its provider preference and any pending
+completion. Correct the selector before resubmitting.
 
 To keep the tier and any explicit effort for replies on a pinned provider,
 set `keep_explicit_tier: true` under `routing` in your configuration. The

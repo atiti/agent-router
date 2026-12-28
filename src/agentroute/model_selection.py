@@ -30,7 +30,8 @@ def source_models(
 
 
 def resolve_model(
-    config: AppConfig, backend_name: str, selector: str, profile_name: str | None = None
+    config: AppConfig, backend_name: str, selector: str, profile_name: str | None = None,
+    *, prefer_ordinary: bool = True,
 ) -> ModelTarget:
     models = source_models(config, backend_name, profile_name)
     backend = config.backends[backend_name]
@@ -47,17 +48,17 @@ def resolve_model(
             for model in models
             if re.search(rf"(?:^|[-_/]){re.escape(family)}(?:$|[-_/])", model, re.I)
         ]
-        # Configured deployment aliases take precedence over extra admitted versions.
-        backend = config.backends[backend_name]
-        profile = (
-            config.capacity.profiles.get(profile_name or "") if backend_name == "gpt" else None
-        )
-        tier_models = {
-            (profile.target(Tier.parse(name), target) if profile else target).model
+        # A different version configured only for the opt-in YOLO tier must
+        # not make a unique ordinary family ambiguous. Keep exact IDs above.
+        tiers = {
+            name: (profile.target(Tier.parse(name), target) if profile else target).model
             for name, target in backend.tiers.items()
         }
-        configured = [model for model in matches if model in tier_models]
+        ordinary = {model for name, model in tiers.items() if name != str(Tier.YOLO)}
+        configured = [model for model in matches if model in tiers.values()]
         matches = configured or matches
+        if prefer_ordinary:
+            matches = [model for model in matches if model in ordinary] or matches
         if len(matches) == 1:
             return models[matches[0]]
         if matches:
