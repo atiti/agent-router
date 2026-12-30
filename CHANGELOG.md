@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Allow explicit model selection after a portable compaction that retains encrypted reasoning.
+  Codex still enforces provider and account ownership for opaque checkpoints.
+
 ## 0.5.102 — 2026-12-28
 
 - Keep the active route and pending request when a model selector is rejected.

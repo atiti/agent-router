@@ -7,16 +7,17 @@ from test_hook import invoke
 from agentroute.audit import AuditStore
 from agentroute.capacity import CapacityState
 from agentroute.checkpoints import Checkpoint, latest_checkpoint
-from agentroute.config import default_config
+from agentroute.config import ModelTarget, default_config
 from agentroute.profiles import ProfileStatus, TurnProfileSelection, account_hash
 
 
-def write_checkpoint(path, provider="openai", *, portable=False):
+def write_checkpoint(path, provider="openai", *, portable=False, retained=()):
     items = (
         [{"type": "message", "role": "user", "content": []}]
         if portable
         else [{"type": "compaction", "id": "cmp_test"}]
     )
+    items.extend(retained)
     path.write_text(
         "\n".join(
             json.dumps(x)
@@ -27,7 +28,9 @@ def write_checkpoint(path, provider="openai", *, portable=False):
                     "timestamp": "2026-01-01T01:00:00Z",
                     "payload": {
                         "replacement_history": items,
-                        "replacement_history_metadata": [{"model_provider_id": provider}],
+                        "replacement_history_metadata": [
+                            {"model_provider_id": provider} for _ in items
+                        ],
                     },
                 },
                 {"type": "token_usage_record", "payload": {"response_id": "resp_verified"}},
@@ -156,6 +159,43 @@ def test_plaintext_replacement_releases_checkpoint_constraint(tmp_path):
         )
     assert result["continue"] is True
     assert "CHECKPOINT OWNER RETAINED" not in result["hookSpecificOutput"]["routeMessage"]
+
+
+@pytest.mark.parametrize("portable", [True, False])
+def test_checkpoint_with_retained_reasoning_obeys_native_route_boundary(
+    tmp_path, monkeypatch, portable,
+):
+    config, store, path, _ = setup_route(tmp_path)
+    write_checkpoint(path, "agentroute-azure", portable=portable, retained=[
+        {
+            "type": "reasoning",
+            "id": "rs_fixture",
+            "summary": [],
+            "encrypted_content": "synthetic reasoning",
+        },
+    ])
+    config.backends["azure"].enabled = True
+    config.backends["azure"].base_url = "https://example.openai.azure.com/openai/v1"
+    config.backends["azure"].tiers["smart"] = ModelTarget(
+        model="gpt-6.2-sol", reasoning_effort="max",
+    )
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "test-key")
+
+    result = invoke(
+        config, store, "@azure @sol continue", transcript_path=path,
+        model_provider="openai", account_id="test-account",
+    )
+
+    if portable:
+        assert result["continue"] is True, result
+        specific = result["hookSpecificOutput"]
+        assert specific["model"] == "gpt-6.2-sol"
+        assert specific["modelProvider"] == "agentroute-azure"
+        assert specific["requireAppliedRoute"] is True
+        assert specific["stripProviderState"] is True
+    else:
+        assert_tag_not_applied(result)
+        assert "hookSpecificOutput" not in result
 
 
 def test_reader_ignores_partial_final_write(tmp_path):
@@ -288,7 +328,10 @@ def test_encrypted_portable_history_is_not_assumed_safe(tmp_path):
                     "type": "compacted",
                     "timestamp": "2026-01-01T01:00:00Z",
                     "payload": {
-                        "replacement_history": [{"type": "message", "encrypted_content": "opaque"}]
+                        "replacement_history": [{
+                            "type": "message", "role": "user", "content": [],
+                            "encrypted_content": "opaque",
+                        }]
                     },
                 },
             ]
