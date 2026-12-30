@@ -135,8 +135,17 @@ def _checkpoint(event: dict) -> Checkpoint | None:
         i for i, item in enumerate(history) if item["type"] in {"compaction", "context_compaction"}
     ]
     if not indices:
+        # Native Codex filters retained provider-bound reasoning separately
+        # from opaque compaction items that hold the saved conversation.
         if any(
-            item.get("encrypted_content") or item.get("encrypted_function_args") for item in history
+            item.get("encrypted_function_args")
+            or (
+                item.get("encrypted_content")
+                and not (
+                    item["type"] == "reasoning" and isinstance(item["encrypted_content"], str)
+                )
+            )
+            for item in history
         ):
             return Checkpoint(None, "")
         return None
