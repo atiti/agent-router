@@ -142,9 +142,28 @@ def _read(path: Path) -> list[dict[str, Any]]:
 
 
 def _write(path: Path, waits: list[dict[str, Any]]) -> None:
+    # Keep the display index and authoritative waits in the same atomic snapshot.
+    # Native terminals read just the first line. Older readers ignore the index.
+    by_thread: dict[str, list[dict[str, Any]]] = {}
+    for wait in waits:
+        state = wait.get("state")
+        if state in ("delivered", "cancelled"):
+            continue
+        thread = wait.get("thread_id")
+        if not isinstance(thread, str):
+            continue
+        display = {key: wait[key] for key in ("thread_id", "state", "kind", "deadline_at")
+                   if key in wait}
+        if state == "fired":
+            display["delivery"] = {"state": (wait.get("delivery") or {}).get("state")}
+        by_thread.setdefault(thread, []).append(display)
     temporary = path.with_suffix(".tmp")
     with temporary.open("w") as stream:
-        json.dump({"version": 1, "waits": waits}, stream, separators=(",", ":"))
+        stream.write('{"version":1,"status":')
+        json.dump(by_thread, stream, separators=(",", ":"))
+        stream.write(',\n"waits":')
+        json.dump(waits, stream, separators=(",", ":"))
+        stream.write("}")
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(temporary, path)

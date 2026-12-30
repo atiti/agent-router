@@ -100,6 +100,28 @@ def pr(checks: list[dict[str, Any]], state: str = "OPEN") -> dict[str, Any]:
     }
 
 
+def test_registry_snapshot_has_compact_thread_index(tmp_path):
+    path = tmp_path / "waits.json"
+    records = [
+        {"thread_id": "a", "state": "fired", "delivery": {"state": "unknown", "attempts": 4},
+         "note": "long diagnostics", "observations": ["expanded diagnostics"]},
+        {"thread_id": "b", "state": "pending", "kind": "timer", "deadline_at": 123.0},
+        {"thread_id": "a", "state": "delivered"},
+        {"thread_id": "c", "state": "undeliverable"},
+    ]
+    waits._write(path, records)
+
+    with path.open() as stream:
+        first = stream.readline()
+    display = json.loads(first.rstrip().removesuffix(",") + "}")["status"]
+    assert display == {
+        "a": [{"thread_id": "a", "state": "fired", "delivery": {"state": "unknown"}}],
+        "b": [{"thread_id": "b", "state": "pending", "kind": "timer", "deadline_at": 123.0}],
+        "c": [{"thread_id": "c", "state": "undeliverable"}],
+    }
+    assert waits._read(path) == records
+
+
 def test_durations_and_pull_request_references():
     assert [waits.parse_duration(v) for v in ("90s", "20m", "6h", "2d", "45")] == [
         90,
@@ -853,7 +875,7 @@ def test_prune_archives_only_settled_finished_waits_past_retention():
     archived = {w["id"] for w in waits.load_archive()}
     assert archived == {cancelled["id"], delivered["id"]}
     raw = (waits.waits_dir() / "waits.json").read_text()
-    assert json.loads(raw)["version"] == 1 and "\n" not in raw
+    assert json.loads(raw)["version"] == 1 and raw.count("\n") == 1
 
 
 def test_recent_receipt_keeps_a_finished_wait_and_keyed_requests_stay_a_week():

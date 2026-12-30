@@ -87,8 +87,9 @@ The older [v0.5.96 source installer](https://github.com/atiti/agent-router/blob/
 also needs Node.js and npm for its packaged companion. See [runtime history](codex-fork.md)
 for how these components fit together.
 
-The default Cargo profile is `dev-small`. Set `AGENTROUTE_BUILD_PROFILE=release`
-for an optimized build if you have extra time and disk space. Only override
+The default profile for source installs is `dev-small`. Packaged releases use
+the optimized `release` profile. Set `AGENTROUTE_BUILD_PROFILE=release`
+to optimize a source install as well. Only override
 `AGENTROUTE_CODE_MODE_HOST` with a verified compatible executable.
 
 On macOS, run source upgrades from an interactive login when a shared server is running.

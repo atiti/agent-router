@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Build packaged Codex runtimes with compiler optimizations.
+- Publish a compact wait-status index alongside the full registry so terminals can refresh
+  their status without decoding delivery records.
+
 ## 0.5.102 — 2026-12-28
 
 - Keep the active route and pending request when a model selector is rejected.
